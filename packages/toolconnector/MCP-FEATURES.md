@@ -99,7 +99,7 @@ coverage in `tests/stdio-protocol.test.ts`.
 
 | # | Feature | Spec Ref | Status | Location | Notes |
 |---|---------|----------|--------|----------|-------|
-| 7.1 | `-32602` Invalid Params → `resource_not_found` | SEP-2164 | ✅ | `errors.ts` | Mapped to `resource_not_found`. (`-32002` is not handled in this repo.) |
+| 7.1 | `-32602` Invalid Params → `resource_not_found` | SEP-2164 | ✅ | `errors.ts`, `tools.ts` | Mapped to `resource_not_found`. In `mcp_server` `tools/call`, the tool list decides: `tool_not_found` (+ `available_tools`) or `invalid_arguments` (+ `expected_input`). (`-32002` is not handled in this repo.) |
 | 7.2 | `-32020` HeaderMismatch error | — | ✅ | `errors.ts` | Mapped to `header_mismatch`. |
 | 7.3 | `-32021` MissingRequiredClientCapability error | — | ➖ | — | Translated by SDK 
 | 7.4 | `-32022` UnsupportedProtocolVersion error | — | ✅ | `errors.ts` | Mapped to `unsupported_protocol_version`. |

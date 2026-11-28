@@ -8,6 +8,12 @@ Package versions are independent; each version heading identifies its package an
 
 ## [Unreleased]
 
+### Fixed
+
+- **Toolhub:** semantic search has a time budget (`TOOLHUB_SEMANTIC_BUDGET_MS`, default 2000) with a lexical fallback, and the embedding model loads at startup.
+- **Toolhub:** ONNX Runtime's CPU memory arena is off by default (`TOOLHUB_ONNX_MEM_ARENA=on` restores it). It held several GB after bulk indexing. `TOOLHUB_ONNX_THREADS` now applies to the node backend (it only set the wasm backend before).
+- **Toolhub, Toolpanel:** lockfiles refreshed to hono 4.13.23 and @hono/node-server 2.1.11 (Toolpanel also zod 4.6.7).
+
 ### Changed
 
 - **Toolhub:** indexing swaps retain the active index on failure; embedding requests use bounded chunks, pooling, and retry handling.
@@ -16,6 +22,19 @@ Package versions are independent; each version heading identifies its package an
 - Baseline-update workflows check out `main` and rebase before pushing their generated changes.
 - Toolhub bounds search/cache work and concurrent index mutations, improves service-name matching, and isolates custom catalogs' tool indexes and embedding metadata.
 - Contributor setup commands, branch links, and user-facing npm commands now use the current public layout and `@latest` where appropriate.
+
+## [`@toolrator/toolconnector` 0.4.5](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.4.5) - 2026-11-28
+
+### Fixed
+
+- `search_mcp_ecosystem` returns a compact, call-ready summary for Toolrator/toolhub engines by default (ranked servers with `target`, `auth`, `health` and up to 3 relevant tools with their inputs). A 5-result query went from ~80 KB to ~10 KB of model context; `detail: "full"` keeps the raw response.
+- `search_mcp_ecosystem` accepts `{ query, limit, offset }` directly; `engine` defaults to the first engine. The flattened call models often make used to fail validation.
+- `mcp_server` `tools/call` errors are actionable: an unknown tool returns `tool_not_found` with `available_tools` (it used to say `resource_not_found` and point at `resources/list`), rejected arguments return `invalid_arguments` with `expected_input`, `auth_required` names the exact `start_oauth` call with the server's URL, and unreachable hosts get a plain cause. A tool result with `isError: true` now marks the `mcp_server` result as an error.
+- The stdio server exits when the host closes stdin (MCP stdio shutdown); it used to keep running as an orphan process.
+
+### Security
+
+- Lockfile refreshed to zod 4.6.7 (GHSA-mrhx-c7xc-m3w5) and the patched Hono releases. Fresh installs of earlier versions already resolved these through their version ranges.
 
 ## [`@toolrator/toolconnector` 0.4.4](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.4.4) - 2026-10-23
 

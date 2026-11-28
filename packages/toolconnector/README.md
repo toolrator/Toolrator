@@ -74,11 +74,13 @@ graph TD
 The `toolconnector` exposes exactly **3 client-facing tools** to your AI agent:
 
 ### 1. `search_mcp_ecosystem`
-* **Purpose**: Search the configured search ecosystem (and any custom search engines) for tools, resources, or prompts.
-* **Parameters**:
-  * `engine` (enum, required): Which configured search engine to query (see [Pluggable Search Engines](#-pluggable-search-engines)). When no custom engines are set, the implicit `${CONNECTOR_PRODUCT_NAME}-default` engine (default id `toolconnector-default`) is pre-registered and must be selected explicitly; if no engines exist at all, the enum is `["none"]`.
-  * `arguments` (record, required): Engine-specific search arguments, passed through to the engine as-is. The engine's schema (`schemaUrl`) is fetched and surfaced in the tool description to guide argument construction, but arguments are not validated at runtime.
-* **Returns**: Search results in the shape defined by the selected engine's schema.
+* **Purpose**: Find MCP servers and tools for a capability the agent does not have (e.g. "send an email"), across the configured search engines.
+* **Parameters** (all optional; `{ query: "send an email", limit: 5 }` is a complete call):
+  * `engine` (enum): Which configured search engine to query (see [Pluggable Search Engines](#-pluggable-search-engines)). Defaults to the first engine — the implicit `${CONNECTOR_PRODUCT_NAME}-default` (default id `toolconnector-default`) when no custom engines are set; if no engines exist at all, the enum is `["none"]`.
+  * `arguments` (record): Engine-specific search arguments, passed through to the engine as-is. The engine's schema (`schemaUrl`) is fetched and surfaced in the tool description to guide argument construction, but arguments are not validated at runtime.
+  * `query`, `limit`, `offset`: shortcuts for the same keys inside `arguments` (models often flatten the call).
+  * `detail` (`"compact"` | `"full"`): `compact` is the default.
+* **Returns**: For Toolrator/toolhub engines, a compact, call-ready summary by default: ranked servers, each with `target` (the URL to pass to `mcp_server`), `auth`, `health`, `tool_count`, and up to 3 `relevant_tools` with a one-line `input` signature, plus `other_matching_tools`, `next_offset` and a `how_to_use` line. A 5-result query that returned ~80 KB raw returns ~10 KB this way. `detail: "full"` returns the engine's raw response; engines with another response shape are always passed through unchanged.
 
 ### 2. `mcp_server`
 * **Purpose**: Generic JSON-RPC passthrough to any external MCP server — list tools/resources/prompts, call tools, fetch content, and manage long-running tasks by supplying the protocol `method` + `params`. The server's raw response is returned.
@@ -90,8 +92,9 @@ The `toolconnector` exposes exactly **3 client-facing tools** to your AI agent:
   * `tools/list` responses with more than 6 tools are summarized transparently (each tool shows a `param_hint` listing its parameters) to save context; smaller listings return full `inputSchema`s.
   * Long-running `tools/call` responses may carry `_meta.task_id` — poll it with `tasks/get`.
   * Elicitation (`resultType: "input_required"`) is supported: retry `tools/call` with `params { requestState, inputResponses }`.
-  * Unknown methods are forwarded raw; errors are classified into structured error types (`auth_required`, `resource_not_found`, `header_mismatch`, etc.).
-* **Returns**: The server's raw response envelope (with trust-level and prompt-injection warning).
+  * Unknown methods are forwarded raw; errors are classified into structured error types (`auth_required`, `resource_not_found`, `header_mismatch`, etc.) and say what to do next. For `tools/call`, the connector checks the server's tool list to tell an unknown tool (`tool_not_found` + `available_tools`) from rejected arguments (`invalid_arguments` + `expected_input`); `auth_required` names the exact `manage_auth` call with the server's URL; unreachable hosts get a plain cause. The upstream text is kept in `upstream_message`.
+  * A tool result with `isError: true` makes the whole `mcp_server` result an error, and carries the tool's `expected_input` when the failure looks like an argument problem.
+* **Returns**: The server's response envelope (with trust-level and prompt-injection warning). Transport bookkeeping (`_meta` server identity, `ttlMs`, `cacheScope`) is dropped.
 
 ### 3. `manage_auth`
 * **Purpose**: Manage authentication — OAuth 2.1 login against the Toolrator cloud (or any MCP server that fronts an OAuth 2.1 authorization server), plus status/logout for the API-key machine credential.
@@ -166,8 +169,9 @@ When a tool execution against an upstream MCP server fails, `mcp_server` with `m
 Standard error codes:
 * `auth_required` (401 — upstream server requires authentication)
 * `server_not_found` (404 — lookup error)
-* `tool_not_found` (-32601 — unknown tool name)
+* `tool_not_found` (-32601, or -32602 from `tools/call` when the tool is missing — carries `available_tools`)
 * `resource_not_found` (-32602 — unknown resource)
+* `invalid_arguments` (-32602 from `tools/call` for a tool that exists — carries `expected_input`)
 * `unsupported_protocol_version` (-32022 — MCP version mismatch)
 * `header_mismatch` (-32020 — HTTP header validation failure)
 * `execution_failed` (catch-all for upstream errors)

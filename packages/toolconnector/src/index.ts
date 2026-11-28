@@ -382,6 +382,22 @@ async function main(): Promise<void> {
     clearInterval(activeRefreshLoop);
     telemetry.stop();
   });
+
+  // MCP stdio shutdown: the host closes our stdin and waits for us to exit.
+  // The refresh loop and pollers would otherwise keep this process alive as
+  // an orphan (with `npx` on Windows the host's kill often misses the node
+  // grandchild).
+  let shuttingDown = false;
+  const shutdown = (reason: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.info(`Shutting down (${reason})`);
+    process.exit(0);
+  };
+  process.stdin.once("end", () => shutdown("stdin closed"));
+  process.stdin.once("close", () => shutdown("stdin closed"));
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  process.once("SIGINT", () => shutdown("SIGINT"));
 }
 
 // Start only when this module is the entry point (the published bin / dev

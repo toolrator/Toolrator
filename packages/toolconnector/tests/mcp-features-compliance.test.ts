@@ -184,6 +184,27 @@ function createMockUpstreamServer(): Hono {
             error: { code: -32022, message: "Unsupported protocol version" }
           });
         }
+        if (errType === "validation_result") {
+          // 2026-07-28: input validation failures are tool execution errors.
+          return c.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              resultType: "complete",
+              content: [{ type: "text", text: "Input validation error: error_type: expected one of invalid_params, header_mismatch" }],
+              isError: true
+            }
+          });
+        }
+      }
+
+      // Unknown tool: the spec answers tools/call for a missing tool with -32602.
+      if (toolName !== "elicit_tool" && toolName !== "error_tool") {
+        return c.json({
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: `Tool ${toolName} not found` }
+        });
       }
     }
 
@@ -562,7 +583,10 @@ describe("MCP Feature Compliance Test Suite", () => {
 
   // --- 5. Error Code Classifications ---
 
-  test("mcp_server tools/call maps -32602 to resource_not_found", async () => {
+  // In tools/call, -32602 means "unknown tool" or "invalid arguments" (never a
+  // missing resource). The connector asks tools/list which one it is so the
+  // model gets an actionable error. (Was resource_not_found until 2026-11.)
+  test("mcp_server tools/call maps -32602 for an existing tool to invalid_arguments with its input", async () => {
     const res = await client.callTool({
       name: "mcp_server",
       arguments: {
@@ -573,7 +597,42 @@ describe("MCP Feature Compliance Test Suite", () => {
     });
     assert(res.isError === true, "Expected tool execution to report error");
     const structErr = JSON.parse((res as any).content[0].text);
-    assert(structErr.error_code === "resource_not_found", `Expected resource_not_found, got: ${structErr.error_code}`);
+    assert(structErr.error_code === "invalid_arguments", `Expected invalid_arguments, got: ${structErr.error_code}`);
+    assert.equal(structErr.expected_input, "{ error_type: string }");
+    assert.equal(structErr.upstream_message?.includes("Invalid params"), true);
+  });
+
+  test("mcp_server tools/call of an unknown tool returns tool_not_found with the real tool names", async () => {
+    const res = await client.callTool({
+      name: "mcp_server",
+      arguments: { target: MODERN_URL, method: "tools/call", params: { name: "no_such_tool", arguments: {} } }
+    });
+    assert(res.isError === true);
+    const structErr = JSON.parse((res as any).content[0].text);
+    assert.equal(structErr.error_code, "tool_not_found");
+    assert.deepEqual(structErr.available_tools, ["elicit_tool", "error_tool"]);
+  });
+
+  test("mcp_server marks a failed tool result as an error and attaches the expected input", async () => {
+    const res = await client.callTool({
+      name: "mcp_server",
+      arguments: { target: MODERN_URL, method: "tools/call", params: { name: "error_tool", arguments: { error_type: "validation_result" } } }
+    });
+    assert.equal(res.isError, true, "a tool's own isError must reach the host");
+    const body = JSON.parse((res as any).content[0].text);
+    assert.equal(body.expected_input, "{ error_type: string }");
+    assert.equal(body.result.isError, true);
+    assert.equal("_meta" in body.result && (body.result._meta as any)?.["io.modelcontextprotocol/serverInfo"] !== undefined, false);
+  });
+
+  test("mcp_server explains a server name passed instead of a URL", async () => {
+    const res = await client.callTool({
+      name: "mcp_server",
+      arguments: { target: "toolrator-registry/example", method: "tools/list" }
+    });
+    assert(res.isError === true);
+    const structErr = JSON.parse((res as any).content[0].text);
+    assert.match(structErr.required_step, /'target' field of a search_mcp_ecosystem result/);
   });
 
   test("mcp_server tools/call maps -32020 to header_mismatch", async () => {

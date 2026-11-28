@@ -125,7 +125,7 @@ This repository publishes the open-source client and discovery infrastructure fo
 
 | Tool | Purpose | Key Parameters |
 | :--- | :--- | :--- |
-| `search_mcp_ecosystem` | Search registry for tools, resources, prompts | `engine`, `arguments` |
+| `search_mcp_ecosystem` | Find servers and tools for a capability; compact, call-ready results | `query` (or `engine` + `arguments`), `detail` |
 | `mcp_server` | Generic JSON-RPC passthrough to any external MCP (list, call, fetch, tasks) | `target`, `method`, `params` |
 | `manage_auth` | OAuth login, status, and logout | `action`, `target`, `redirect_url` |
 | — | **MRTR support**, **Tasks extension**, **Pluggable search engines** | |

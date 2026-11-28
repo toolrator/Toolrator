@@ -10,16 +10,20 @@ export function describeSearchMcpEcosystem(
   registry?: SearchRegistry,
 ): string {
   const base =
-    "Search the MCP ecosystem using one of the available search engines.\n" +
-    "Pick an engine and provide arguments matching its schema.";
+    "Find MCP servers and tools for a capability you do not have yourself (e.g. 'send an email', " +
+    "'weather forecast for a city', 'create a GitHub issue').\n" +
+    "Workflow: 1) search here — results list ranked servers, each with a call-ready 'target' URL, its " +
+    "'auth' and 'health' status, and the tools most relevant to your query with their inputs; " +
+    "2) call a tool with mcp_server { target, method: 'tools/call', params: { name, arguments } } " +
+    "(or method 'tools/list' to see all of a server's tools). Prefer healthy servers with auth 'open'; " +
+    "for auth 'required' run manage_auth { action: 'start_oauth', target } first.\n" +
+    "Simple call: { query: 'send an email', limit: 5 }. Pass engine + arguments to use a specific engine's schema.";
 
   if (!registry || registry.getAll().length === 0) {
     return base;
   }
 
-  let desc = "Search the MCP ecosystem using one of the available search engines.\n" +
-    "Pick an engine and provide arguments matching its schema.\n\n" +
-    "Available engines:\n";
+  let desc = base + "\n\nAvailable engines:\n";
 
   for (const engine of registry.getAll()) {
     desc += `\n── ${engine.id} ("${engine.label}")\n`;
@@ -38,8 +42,10 @@ export function describeSearchMcpEcosystem(
 export function describeMcpServer(state: ConnectorState): string {
   let base = (
     "Interact with any external MCP server. This is a generic JSON-RPC passthrough: " +
-    "supply the server's http(s) URL as 'target', the protocol 'method', the optional 'params' object, " +
-    "and optional 'headers' — the server's raw response is returned.\n\n" +
+    "supply the server's http(s) URL as 'target' (the 'target' field of a search_mcp_ecosystem result), " +
+    "the protocol 'method', the optional 'params' object, " +
+    "and optional 'headers' — the server's response is returned. Errors say what to do next " +
+    "(e.g. available_tools for an unknown tool, expected_input for rejected arguments).\n\n" +
     "Authentication: preferred is manage_auth with action 'start_oauth' — the connector performs a " +
     "standard OAuth 2.1 login, stores the tokens, and attaches them automatically on every call to " +
     "that server (also on 401 retries). Only use the 'headers' parameter as a LAST RESORT for servers " +
@@ -103,7 +109,7 @@ export function describeManageAuth(
       base += ` Session authenticated locally (last verified at ${searchConfigState.lastVerifiedAt}).`;
     }
   } else {
-    base += " Actions: 'status' to check state; 'start_oauth' to begin the OAuth 2.1 login against the Toolrator cloud — opens a URL for the user to approve (device code or paste-back, handled automatically); 'oauth_status' to inspect stored OAuth connections. " +
+    base += " Actions: 'status' to check state; 'start_oauth' to begin an OAuth 2.1 login — against the Toolrator cloud by default, or against a third-party MCP server when you pass its URL as 'target' (do this after mcp_server reports auth_required) — it opens a URL for the user to approve (device code or paste-back, handled automatically); 'oauth_status' to inspect stored OAuth connections. " +
       "Not logged in. Start with action: 'start_oauth' to authenticate.";
   }
 

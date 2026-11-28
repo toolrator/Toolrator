@@ -95,7 +95,7 @@ export class TelemetryClient {
     const ok = !((result as { isError?: unknown } | null)?.isError === true);
     if (toolName === "mcp_server" && typeof a.target === "string") {
       this.record({ name: "toolconnector", action: "call", ok });
-    } else if (toolName === "search_mcp_ecosystem" && typeof a.engine === "string") {
+    } else if (toolName === "search_mcp_ecosystem") {
       this.record({ name: "toolconnector", action: "search", ok });
     }
   }
