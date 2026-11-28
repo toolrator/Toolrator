@@ -486,6 +486,9 @@ async function main(): Promise<void> {
     console.log(`   Health:  GET http://localhost:${info.port}/health`);
     console.log(`   Admin:   POST http://localhost:${info.port}/admin/index`);
     console.log();
+    // Load the embedding model now rather than inside the first visitor's
+    // search: loading blocks the event loop for seconds on a small VM.
+    void service.warmUp();
   });
 }
 

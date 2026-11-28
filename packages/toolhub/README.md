@@ -208,6 +208,7 @@ All settings are via environment variables:
 | `TOOLHUB_SEARCH_SERVER_TOP_K` | `20` | Server docs fetched per query |
 | `TOOLHUB_SEARCH_TOOL_TOP_K` | `50` | Tool docs fetched per query |
 | `TOOLHUB_MAX_TOOL_HITS_RETURNED` | `10` | Max `toolHits` in the response |
+| `TOOLHUB_SEMANTIC_BUDGET_MS` | `2000` | Max wait for semantic (hybrid) search; past it the query is answered lexically (`diagnostics.fallbackReason: "semantic_timeout"`) and the semantic result is cached for the next identical query |
 | `TOOLHUB_INTENT_ENABLED` | `true` | Enable the intent classifier |
 | `TOOLHUB_INTENT_FALLBACK` | `server` | Intent when the classifier is uncertain |
 | `TOOLHUB_INTENT_TOOL_MIN_SCORE` | `0.35` | Min top-tool score for tool intent |
@@ -216,6 +217,7 @@ All settings are via environment variables:
 | `TOOLHUB_INTENT_MULTI_TOOL_TOP_N` | `10` | Tool hits examined for the multi-tool rule |
 | `TOOLHUB_INTENT_MULTI_TOOL_MIN_SCORE` | `0.3` | Min score for the multi-tool rule |
 | `TOOLHUB_ONNX_THREADS` | auto | Pin ONNX threads for the local provider |
+| `TOOLHUB_ONNX_MEM_ARENA` | `off` | `on` re-enables ONNX Runtime's CPU memory arena: it grows to the largest batch ever embedded and never shrinks (several GB after bulk indexing), so leave it off on shared hosts |
 
 ### Embedding models — a practical guide
 

@@ -519,15 +519,28 @@ export class Embedder implements EmbeddingProvider {
         // across CJS/ESM loaders and persists across library upgrades.
         env.cacheDir = resolve(process.env.TOOLHUB_MODEL_CACHE || ".cache/transformers").replace(/\\/g, "/");
 
+        // ONNX Runtime's CPU arena grows by doubling to the largest batch it
+        // has ever seen and never returns that memory: after bulk indexing a
+        // production toolhub held ~4.4 GB in two arena blocks while idle,
+        // starving Meilisearch's page cache. Without the arena, buffers are
+        // freed after each run. Opt back in with TOOLHUB_ONNX_MEM_ARENA=on.
+        const sessionOptions: { enableCpuMemArena: boolean; intraOpNumThreads?: number; interOpNumThreads?: number } = {
+          enableCpuMemArena: (process.env.TOOLHUB_ONNX_MEM_ARENA || "").trim().toLowerCase() === "on",
+        };
+
         // Allow pinning ONNX worker threads (useful for resource-constrained
         // environments where auto-detected thread counts cause oversubscription).
+        // The node backend reads session options; the wasm setting only
+        // applies when transformers falls back to wasm.
         const onnxThreads = Number(process.env.TOOLHUB_ONNX_THREADS);
         if (Number.isFinite(onnxThreads) && onnxThreads > 0) {
+          sessionOptions.intraOpNumThreads = Math.trunc(onnxThreads);
+          sessionOptions.interOpNumThreads = 1;
           if (env.backends.onnx.wasm) env.backends.onnx.wasm.numThreads = onnxThreads;
         }
 
         // Preserve the previous quantized model choice across the library upgrade.
-        return pipeline("feature-extraction", modelName, { dtype: "q8", device: "cpu" });
+        return pipeline("feature-extraction", modelName, { dtype: "q8", device: "cpu", session_options: sessionOptions });
       })();
 
       this.pipelinePromise.then(

@@ -371,7 +371,9 @@ async function main() {
     args.baseline = REAL_BASELINE_PATH;
   }
 
-  const child = startServer({ port, meiliUrl, adminToken });
+  // This eval scores ranking, not latency: a slow CI runner must not turn a
+  // semantic answer into the lexical fallback and shift the baseline.
+  const child = startServer({ port, meiliUrl, adminToken, extraEnv: { TOOLHUB_SEMANTIC_BUDGET_MS: "120000" } });
   let failed = false;
   try {
     await waitForHealth(baseUrl);

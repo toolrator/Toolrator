@@ -1031,4 +1031,71 @@ describe("Search launch safeguards", () => {
     const { service } = makeService();
     await assert.rejects(service.search("github", { offset: 1_000_000 }), RangeError);
   });
+
+  /** Memory adapter that pretends to do vector search and is slow at it. */
+  async function slowSemanticService(semanticDelayMs: number) {
+    const { adapter, service } = makeService({ TOOLHUB_SEMANTIC_BUDGET_MS: "40" });
+    Object.defineProperty(adapter, "vectorSearchEnabled", { value: true });
+    await service.indexer.indexBatch([
+      { mcp_name: "official/github", display_name: "GitHub", description: "Search and manage repositories" },
+    ]);
+    const calls = { semantic: 0, lexical: 0 };
+    const delay = () => new Promise((resolve) => setTimeout(resolve, semanticDelayMs));
+    const search = adapter.search.bind(adapter);
+    adapter.search = async (query, options) => {
+      if (options?.vector) { calls.semantic++; await delay(); } else calls.lexical++;
+      return search(query, options);
+    };
+    const searchTools = adapter.searchTools.bind(adapter);
+    adapter.searchTools = async (query, options) => {
+      if (options?.vector) await delay();
+      return searchTools(query, options);
+    };
+    return { service, calls };
+  }
+
+  test("a semantic search past its budget is answered lexically instead of hanging", async () => {
+    const { service, calls } = await slowSemanticService(300);
+    const started = Date.now();
+    const result = await service.search("manage repositories");
+    assert.ok(Date.now() - started < 250, "caller must not wait for the slow semantic search");
+    assert.strictEqual(result.hits[0]?.mcp_name, "official/github");
+    assert.strictEqual(result.diagnostics?.fallbackReason, "semantic_timeout");
+    assert.ok(calls.lexical >= 1);
+
+    // The semantic search keeps running and caches its result; the lexical
+    // fallback is never cached, so the next identical query gets the full answer.
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const again = await service.search("manage repositories");
+    assert.strictEqual(again.diagnostics?.fallbackReason, undefined);
+    assert.strictEqual(again.processingTimeMs, 0, "second answer comes from the semantic result cache");
+    assert.strictEqual(calls.semantic, 1, "the slow semantic search runs once, not once per caller");
+  });
+
+  test("a semantic search inside its budget is returned unchanged", async () => {
+    const { service } = await slowSemanticService(0);
+    const result = await service.search("manage repositories");
+    assert.strictEqual(result.diagnostics?.fallbackReason, undefined);
+    assert.strictEqual(result.hits[0]?.mcp_name, "official/github");
+  });
+
+  test("warm-up loads the embedder only when semantic search is possible, and never throws", async () => {
+    const calls: string[] = [];
+    const failing: EmbeddingProvider = { ...fakeEmbedder(), async embedQuery(text: string) { calls.push(text); throw new Error("model download failed"); } };
+    const vectorAdapter = new MemorySearchAdapter();
+    Object.defineProperty(vectorAdapter, "vectorSearchEnabled", { value: true });
+    const config = loadConfig({ SEARCH_BACKEND: "memory", SEARCH_ADMIN_TOKEN: "test-token" });
+    const quiet = { info() {}, warn() {}, error() {} };
+    await new SearchService(vectorAdapter, config, quiet, failing).warmUp();
+    assert.strictEqual(calls.length, 1, "warm-up embeds one query when vectors are enabled");
+    await new SearchService(new MemorySearchAdapter(), config, quiet, failing).warmUp();
+    assert.strictEqual(calls.length, 1, "no vector search, no model load");
+  });
+
+  test("single-word queries never wait on the semantic budget", async () => {
+    const { service, calls } = await slowSemanticService(300);
+    const result = await service.search("github");
+    assert.strictEqual(result.diagnostics?.fallbackReason, undefined);
+    assert.strictEqual(calls.semantic, 0);
+  });
 });

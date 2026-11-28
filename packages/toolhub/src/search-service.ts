@@ -174,6 +174,21 @@ export class SearchService {
   }
 
   /**
+   * Load the query embedder ahead of the first search. Never throws: a
+   * failure here only means the first semantic search loads it instead.
+   */
+  async warmUp(): Promise<void> {
+    if (!this.shouldRunSemanticSearch("warm up embedder")) return;
+    const t0 = Date.now();
+    try {
+      await this.embedder.embedQuery("warm up embedder");
+      this.logger.info(`[search] Embedder warm in ${Date.now() - t0}ms`);
+    } catch (err) {
+      this.logger.warn("[search] Embedder warm-up failed; the first semantic search will retry:", err);
+    }
+  }
+
+  /**
    * Determine if the query warrants semantic vector search.
    */
   private shouldRunSemanticSearch(query: string): boolean {
@@ -220,15 +235,63 @@ export class SearchService {
     }
 
     const inFlight = this.pendingResults.get(cacheKey);
-    if (inFlight) return inFlight;
+    if (inFlight) return this.withSemanticBudget(inFlight, query, sanitizedOptions, limit, offset, cacheKey);
     if (this.pendingResults.size >= 32) throw new SearchBusyError();
     const pending = this.searchUncached(query, sanitizedOptions, limit, offset, cacheKey, this.cacheGeneration);
     this.pendingResults.set(cacheKey, pending);
-    try {
-      return await pending;
-    } finally {
+    // Cleared when the search settles, not when the caller returns: a search
+    // that outlived its budget keeps coalescing duplicates until it finishes.
+    const clear = () => {
       if (this.pendingResults.get(cacheKey) === pending) this.pendingResults.delete(cacheKey);
+    };
+    pending.then(clear, clear);
+    return this.withSemanticBudget(pending, query, sanitizedOptions, limit, offset, cacheKey);
+  }
+
+  /**
+   * Bound how long a caller waits for a semantic search. On a cold or
+   * memory-starved index a hybrid query can take many seconds while the
+   * lexical query takes well under one. Past the budget the caller gets the
+   * lexical result (not cached, marked `semantic_timeout`); the semantic
+   * search continues and caches its result for the next identical query.
+   */
+  private async withSemanticBudget(
+    pending: Promise<SearchResult>,
+    query: string,
+    sanitizedOptions: SearchOptions,
+    limit: number,
+    offset: number,
+    cacheKey: string,
+  ): Promise<SearchResult> {
+    const budget = this.config.semanticBudgetMs;
+    if (sanitizedOptions.lexicalOnly || !this.shouldRunSemanticSearch(query)) return pending;
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = Symbol("semantic-timeout");
+    const deadline = new Promise<typeof timedOut>((resolve) => {
+      timer = setTimeout(() => resolve(timedOut), budget);
+      timer.unref?.();
+    });
+    let outcome: SearchResult | typeof timedOut;
+    try {
+      outcome = await Promise.race([pending, deadline]);
+    } finally {
+      clearTimeout(timer);
     }
+    if (outcome !== timedOut) return outcome;
+
+    this.logger.warn(`[search] Semantic search exceeded ${budget}ms — answering lexically for: "${query}"`);
+    const lexical = await this.searchUncached(query, sanitizedOptions, limit, offset, cacheKey, this.cacheGeneration, false);
+    return {
+      ...lexical,
+      diagnostics: {
+        serverHits: lexical.hits.length,
+        toolHits: lexical.toolHits?.length ?? 0,
+        usedToolIndex: false,
+        ...lexical.diagnostics,
+        fallbackReason: lexical.diagnostics?.fallbackReason ?? "semantic_timeout",
+      },
+    };
   }
 
   private async searchUncached(
@@ -238,12 +301,13 @@ export class SearchService {
     offset: number,
     cacheKey: string,
     cacheGeneration: number,
+    semantic = true,
   ): Promise<SearchResult> {
 
     // Calculate query vector if query warrants it (embedded ONCE for both indexes)
     let vector: number[] | undefined = undefined;
-    let capacityFallback = false;
-    if (!sanitizedOptions.lexicalOnly && this.shouldRunSemanticSearch(query) && await this.canUseCurrentVectors()) {
+    let capacityFallback = !semantic;
+    if (semantic && !sanitizedOptions.lexicalOnly && this.shouldRunSemanticSearch(query) && await this.canUseCurrentVectors()) {
       const cachedVector = this.embeddingCache.get(query);
       if (cachedVector) {
         vector = cachedVector;
