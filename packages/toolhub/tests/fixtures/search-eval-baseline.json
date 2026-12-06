@@ -1,9 +1,9 @@
 {
-  "updatedAt": "2026-12-06T15:44:40.845Z",
+  "updatedAt": "2026-12-06T15:46:33.379Z",
   "local": {
-    "weighted": 79,
+    "weighted": 81,
     "precisionAt1": 0.7188,
-    "precisionAt3": 0.875,
+    "precisionAt3": 0.9063,
     "queries": 32,
     "toolWeighted": 86,
     "toolPrecisionAt1": 0.75,
@@ -13,12 +13,6 @@
     "toolEvidenceRate": 100,
     "falseToolRate": 0,
     "__history": [
-      {
-        "weighted": 78,
-        "precisionAt3": 0.875,
-        "toolPrecisionAt3": 0.9375,
-        "intentAccuracy": 63
-      },
       {
         "weighted": 80,
         "precisionAt3": 0.875,
@@ -70,6 +64,12 @@
       {
         "weighted": 79,
         "precisionAt3": 0.875,
+        "toolPrecisionAt3": 0.9375,
+        "intentAccuracy": 63
+      },
+      {
+        "weighted": 81,
+        "precisionAt3": 0.9063,
         "toolPrecisionAt3": 0.9375,
         "intentAccuracy": 63
       }
