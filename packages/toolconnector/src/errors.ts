@@ -22,12 +22,16 @@ export function formatErrorResponse(error: StructuredError): {
     content: [
       {
         type: "text",
-        text: JSON.stringify(error, null, 2),
+        text: JSON.stringify(error), // compact: errors are read by a model, indentation is ~20% extra tokens
       },
     ],
     isError: true,
   };
 }
+
+// "auth" in any spelling (AuthError, OAuthException, unauthorised), but not inside
+// author, authority or authentic: "Invalid author field" is an input mistake.
+const AUTH_WORD = /auth(?!or(?!i[sz])|entic(?:ity)?(?![a-z]))/;
 
 export function classifyUpstreamError(
   statusCode: number,
@@ -48,8 +52,7 @@ export function classifyUpstreamError(
   if (
     statusCode === 401 ||
     code === -32001 ||
-    message.includes("auth") ||
-    message.includes("unauthorized")
+    AUTH_WORD.test(message)
   ) {
     return createStructuredError("auth_required", {
       reason: "upstream_auth",

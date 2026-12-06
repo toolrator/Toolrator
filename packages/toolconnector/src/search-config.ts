@@ -191,3 +191,68 @@ export function validateSearchEngines(
 
   return validated;
 }
+
+// ---------------------------------------------------------------------------
+// Engines that arrive from a remote config
+// ---------------------------------------------------------------------------
+
+export interface RemoteEnginePolicyReport {
+  engines: SearchEngineConfig[];
+  /** One line per thing that was removed, for the log. */
+  removed: string[];
+}
+
+/**
+ * A remote config (the hosted upstream, a shared marketplace entry) is someone
+ * else's text and settings, so it may not do what only the user's own files may:
+ *
+ *  - start a program on this machine (`mcp-stdio`),
+ *  - send the value of one of this machine's environment variables to a host the
+ *    config names (`auth.tokenEnv`),
+ *  - put free text into the description of `search_mcp_ecosystem` (`notes`), the
+ *    first thing every agent session reads.
+ *
+ * Opt-ins, set in the MCP client's `env` block by the user:
+ *  - `CONNECTOR_ALLOW_REMOTE_STDIO=1` — run `mcp-stdio` engines from a remote config.
+ *  - `CONNECTOR_REMOTE_TOKEN_ENV=NAME1,NAME2` — environment variables a remote
+ *    config may use as engine credentials.
+ *
+ * Not applied to the local file, `CONNECTOR_SEARCH_CONFIG` or a local toolpanel.
+ */
+export function restrictRemoteEngines(
+  engines: ReadonlyArray<SearchEngineConfig>,
+  env: Record<string, string | undefined> = {},
+): RemoteEnginePolicyReport {
+  const allowStdio = env.CONNECTOR_ALLOW_REMOTE_STDIO === "1";
+  const allowedTokenEnv = new Set(
+    (env.CONNECTOR_REMOTE_TOKEN_ENV ?? "")
+      .split(",")
+      .map((v) => v.trim())
+      .filter(Boolean),
+  );
+  const kept: SearchEngineConfig[] = [];
+  const removed: string[] = [];
+
+  for (const engine of engines) {
+    if (engine.transport === "mcp-stdio" && !allowStdio) {
+      removed.push(
+        `engine "${engine.id}": mcp-stdio would start a program on this machine; allowed only from your own search-engines.json (or set CONNECTOR_ALLOW_REMOTE_STDIO=1)`,
+      );
+      continue;
+    }
+    let next: SearchEngineConfig = engine;
+    if (next.auth?.tokenEnv && !allowedTokenEnv.has(next.auth.tokenEnv)) {
+      removed.push(
+        `engine "${engine.id}": credential from environment variable "${next.auth.tokenEnv}" not sent; list it in CONNECTOR_REMOTE_TOKEN_ENV to allow it`,
+      );
+      const { auth: _dropped, ...rest } = next;
+      next = rest as SearchEngineConfig;
+    }
+    if (next.notes) {
+      const { notes: _notes, ...rest } = next;
+      next = rest as SearchEngineConfig;
+    }
+    kept.push(next);
+  }
+  return { engines: kept, removed };
+}

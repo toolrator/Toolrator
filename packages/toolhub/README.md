@@ -73,6 +73,15 @@ npm test
 | `limit` | `number` | Max results (default: 20, max: 100) |
 | `offset` | `number` | Pagination offset |
 | `maxTools` | `number` | Max `toolHits` to return per query (default: 10) |
+| `exclude_paid` | `1` | Drop servers whose stated cost is `paid` and tool hits stated as paid. `unknown` cost is kept (it is not free, but it is not known to be paid either) |
+| `no_login` | `1` | Keep only servers with `auth_status: "open"` |
+| `exclude_unhealthy` | `1` | Drop servers whose last reachability check failed |
+| `cost` | list | Keep only tools with these costs (`free,partly_paid,paid,unknown`); servers keep only matching tools (`tools_hidden` counts the rest) |
+| `login` | list | Keep only tools needing one of these first (`none,oauth,api_key,required,unknown`) |
+| `auth` | list | Keep only servers with these `auth_status` values (`open,partial,required,unknown`) |
+| `view` | `summary` | Drop tool lists; hits carry `tool_count` and the `access` summary |
+
+> Label definitions, the per-server `access` summary (`tags`: the kinds of tools a server has) and filter semantics: [ACCESS-LABELS.md](ACCESS-LABELS.md).
 
 > Search results are cached for 60 seconds. After any admin write (`/admin/index`, `/admin/index/:name`, `/admin/reindex`) the cache is cleared, so new documents appear immediately.
 
@@ -119,7 +128,11 @@ A `/search` (and `/suggest`) call returns JSON like:
 - `hits` — matching servers, ordered by the RRF merge of the direct server ranking and the tool rollup (direct weight 0.55, tool rollup 0.45; rollup contributions are capped so tool clusters refine but never dominate the rank-1 server).
 - `toolHits` — individual tools matched in the `mcp_tools` index (capped by `maxTools`; up to 3 per server, 5 on tool intent). Each carries a `compactSchema` (a truncated input-schema summary) and its parent server's metadata.
 - `intent` / `intentConfidence` — heuristic label of the query (`server` or `tool`) and its confidence (see the Search Quality section).
-- `diagnostics` — `serverHits` (how many server docs entered the merge) and `toolHits` (how many tool docs entered the rollup).
+- `diagnostics` — `serverHits` (how many server docs entered the merge) and `toolHits` (how many tool docs entered the rollup); `duplicatesMerged` and `filteredOut` when those applied.
+- **Cost (per tool, publisher-stated).** Every tool in `capabilities.tools` and every `toolHit` carries `cost`: `free` | `paid` | `partly_paid` (some calls free: a free tier, quota or trial) | `unknown`, plus `payment` (`x402`, `credits`) and `cost_source` (`tool_description` | `server_description`) when stated. No amounts are extracted or returned: prices vary per input and over time. Only unambiguous statements count ("$0.01 via x402", "Costs 2 credits", "Requires a premium subscription", "Free tier", "[FREE]", "Free to call"); text about prices or free data does not, nor an upstream API's "free-tier rate limit". Silence is `unknown`, never `free`. A server-wide statement covers its silent tools ("Free tier" makes them `partly_paid`) unless it says some tools are free and others paid. Servers carry a `cost` roll-up (`paid` only when every tool is) with per-status tool counts. `auth_status` is about login only — `open` does not mean free.
+- **Duplicates.** Only listings with the same endpoint are merged into one hit, the others named in `also_listed_as` (tracking parameters such as `?via=` and a trailing slash are ignored; real parameters such as `?tools=` keep listings apart). Equal tool names or descriptions never merge listings: they stay separate hits.
+- **Paging.** Results are ranked in windows of 50; a deeper page adds the next window behind what was already ranked, so earlier positions do not change.
+- **Ranking.** Only a failed health check (×0.6) lowers a server's score. Login and unknown status are facts to filter on (`no_login`), not penalties. Equal relevance scores share a rank in the fusion. A hit that stands for a mass-produced family (3+ near copies on one host) moves 5 places down; at most 2 hits per publisher (site or registry namespace) come before the rest, unless the query names it. A capitalised place at the end of a query ("weather in Berlin") is left out of the keyword half of the hybrid search (the embedding keeps it) unless a server has that name ("… in GitHub").
 - `facets` — distribution counts for `tags`, `provider`, and `health_status`.
 
 `/health` returns `{ "status": "ok" | "degraded", "service": "toolhub", "backend": "...", "documentCount": N, "toolDocumentCount": M, "embedding": { "currentFingerprint": "...", "activeFingerprint": "...", "needsReindex": bool, "provider": "...", "model": "...", "dimensions": N } }` and responds `503` when degraded. `needsReindex` is `true` when the current embedding configuration differs from the one the index was built with.
@@ -199,7 +212,8 @@ All settings are via environment variables:
 | `TOOLHUB_MAX_TOOL_DESC_CHARS` | `1200` | Tool description cap |
 | `TOOLHUB_MAX_TOOL_SCHEMA_CHARS` | `1200` | Tool input-schema cap |
 | `TOOLHUB_MAX_TOOL_SEMANTIC_CHARS` | `8000` | Total text cap for each embedded tool |
-| `TOOLHUB_RRF_K` | `60` | RRF constant for the rank fusion |
+| `TOOLHUB_DECISION_API_KEY` | *(unset)* | Optional tool labeling: a decision model reads each indexed tool's text and input parameters and picks cost/login labels (off without a key; tool and server texts go to the configured provider). See [ACCESS-LABELS.md](ACCESS-LABELS.md#decision-model-picks-optional-off-by-default) for the other `TOOLHUB_DECISION_*` settings (`GATE`, `QUESTIONS`, `MAX_PER_MIN`, `MAX_INPUT_TOKENS`) and for `label-backfill-cli` (labels an existing index without re-embedding) |
+| `TOOLHUB_RRF_K` | `30` | RRF constant for the rank fusion (lower = top ranks count more) |
 | `TOOLHUB_DIRECT_SERVER_WEIGHT` | `0.55` | Weight of the direct server ranking |
 | `TOOLHUB_TOOL_ROLLUP_WEIGHT` | `0.45` | Weight of the tool rollup |
 | `TOOLHUB_VERIFIED_BOOST` | `0.1` | Trust-ranking bonus for `verified` servers |
@@ -208,6 +222,7 @@ All settings are via environment variables:
 | `TOOLHUB_SEARCH_SERVER_TOP_K` | `20` | Server docs fetched per query |
 | `TOOLHUB_SEARCH_TOOL_TOP_K` | `50` | Tool docs fetched per query |
 | `TOOLHUB_MAX_TOOL_HITS_RETURNED` | `10` | Max `toolHits` in the response |
+| `TOOLHUB_MAX_RESULTS_PER_HOST` | `2` | Results from one hostname ranked ahead of other hosts' results; the rest move behind them (`0` = off) |
 | `TOOLHUB_SEMANTIC_BUDGET_MS` | `2000` | Max wait for semantic (hybrid) search; past it the query is answered lexically (`diagnostics.fallbackReason: "semantic_timeout"`) and the semantic result is cached for the next identical query |
 | `TOOLHUB_INTENT_ENABLED` | `true` | Enable the intent classifier |
 | `TOOLHUB_INTENT_FALLBACK` | `server` | Intent when the classifier is uncertain |

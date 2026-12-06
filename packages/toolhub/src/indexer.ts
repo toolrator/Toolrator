@@ -26,6 +26,16 @@ import {
   type ToolBuildOptions,
 } from "./tool-indexer.js";
 import { generateCompactSchema } from "./compact-schema.js";
+import {
+  carryOverLabels,
+  mergePrevious,
+  previousFromServerDocs,
+  previousFromToolDocs,
+  type PreviousLabels,
+  type ToolLabeler,
+} from "./labeling/index.js";
+import { sanitizeDecided } from "./labeling/types.js";
+import { cleanPublisherText, cleanPublisherTextDeep } from "./text-clean.js";
 
 /** Allowed characters in mcp_name: lowercase alphanumeric, hyphens, underscores, dots, and slashes. */
 const MCP_NAME_REGEXP = /^[a-z0-9][a-z0-9._\/-]{0,127}$/;
@@ -145,6 +155,10 @@ function serverToolShape(tool: unknown): unknown {
   }
   const compact = generateCompactSchema(src.inputSchema, SERVER_TOOL_COMPACT_SCHEMA_CHARS);
   if (compact) out.compact_schema = compact;
+  // The decision model's pick is small (at most five fields) and is what
+  // search reads from a server card.
+  const decided = sanitizeDecided(src.decided);
+  if (decided) out.decided = decided;
   return out;
 }
 
@@ -167,6 +181,12 @@ export interface IndexerOptions {
   toolBuildOptions?: ToolBuildOptions;
   /** Field budget for the tool list stored in a server document. */
   serverDocumentFieldBudget?: number;
+  /**
+   * Decides cost and login of the tools being indexed (see labeling/).
+   * Without one, answers already stored in the index are carried over and
+   * nothing is sent anywhere.
+   */
+  labeler?: ToolLabeler | null;
 }
 
 function envPositiveInt(name: string, fallback: number): number {
@@ -237,6 +257,8 @@ export class Indexer {
       return { indexed: 0, indexedWithoutVector: 0, skipped, toolsIndexed: 0 };
     }
 
+    await this.labelDocuments(valid, false);
+
     // Embed everything in one batched call
     const vectors = await this.embedTexts(
       valid.map((doc) => doc.semantic_text ?? ""),
@@ -285,6 +307,7 @@ export class Indexer {
     }
 
     doc.semantic_text = this.buildSemanticText(doc);
+    await this.labelDocuments([doc], false);
     const vector = (await this.embedTexts([doc.semantic_text], "document"))[0];
     if (vector) {
       doc._vectors = { default: vector };
@@ -330,6 +353,8 @@ export class Indexer {
     if (valid.length === 0) {
       throw new Error("Reindex contains no valid documents; existing indexes were kept");
     }
+
+    await this.labelDocuments(valid, true);
 
     // Embed + index server documents (one batched call).
     let indexedWithoutVector = 0;
@@ -387,26 +412,70 @@ export class Indexer {
   }
 
   /**
+   * Put the decision model's picks on the tools of these documents. The
+   * previous picks come from the live index: the state lives there, so a
+   * re-index of an unchanged tool costs no request. Never throws: indexing
+   * must not depend on a third-party API.
+   */
+  private async labelDocuments(docs: SearchDocument[], full: boolean): Promise<void> {
+    try {
+      if (!docs.some((d) => Array.isArray((d.capabilities as { tools?: unknown } | undefined)?.tools))) return;
+      const previous = await this.loadPreviousLabels(docs, full);
+      if (this.options.labeler) await this.options.labeler.labelServers(docs, previous);
+      else carryOverLabels(docs, previous);
+    } catch (err) {
+      this.logger.warn(`[indexer] Labeling skipped: ${(err as Error)?.message ?? err}`);
+      // A document must never go in carrying a pick that is not ours.
+      carryOverLabels(docs);
+    }
+  }
+
+  private async loadPreviousLabels(docs: SearchDocument[], full: boolean): Promise<PreviousLabels> {
+    try {
+      if (full) {
+        // The tool documents are the complete list (a server copy may be trimmed).
+        return this.adapter.toolIndexEnabled
+          ? previousFromToolDocs(await this.adapter.getAllToolDocuments())
+          : previousFromServerDocs(await this.adapter.getAllDocuments());
+      }
+      const previous: PreviousLabels = new Map();
+      const names = docs.map((d) => d.mcp_name);
+      for (let i = 0; i < names.length; i += 8) {
+        const found = await Promise.all(names.slice(i, i + 8).map((name) => this.adapter.getByName(name).catch(() => null)));
+        mergePrevious(previous, previousFromServerDocs(found));
+      }
+      return previous;
+    } catch (err) {
+      this.logger.warn(`[indexer] Could not read stored labels, tools are asked again: ${(err as Error)?.message ?? err}`);
+      return new Map();
+    }
+  }
+
+  /**
    * Validate + normalize a batch and build semantic texts. Shared by the
    * incremental and full-reindex paths.
    */
   private validateAll(rawDocuments: unknown[]): { valid: SearchDocument[]; skipped: number } {
-    const valid: SearchDocument[] = [];
+    // One document per mcp_name: the same name twice in a batch stored one
+    // document but reported two. The later copy wins, like an upsert would.
+    const byName = new Map<string, SearchDocument>();
     for (let i = 0; i < rawDocuments.length; i++) {
       const raw = rawDocuments[i];
       const doc = this.normalizeDocument(raw, i);
       if (doc) {
         doc.semantic_text = this.buildSemanticText(doc);
-        valid.push(doc);
+        byName.delete(doc.mcp_name);
+        byName.set(doc.mcp_name, doc);
       }
     }
+    const valid = [...byName.values()];
     return { valid, skipped: rawDocuments.length - valid.length };
   }
 
   /**
-   * Rebuilds tool documents for the given server documents: deletes the
-   * server's existing tool docs and re-creates them from capabilities,
-   * embedding all tool texts in one batched call.
+   * Rebuilds tool documents for the given server documents from their
+   * capabilities (all tool texts embedded in one batched call): upserts the
+   * current tools, then deletes the tools the servers no longer have.
    */
   private async rebuildToolsForServers(servers: SearchDocument[]): Promise<number> {
     const perServer = servers.map((server) => ({
@@ -430,12 +499,18 @@ export class Indexer {
       }
     }
 
-    // One removal + one upsert for the whole batch. The previous per-server
-    // loop issued two MeiliSearch task round-trips per server — ~500 waits for
-    // a 250-document batch — which could not fit the caller's request budget
-    // and failed full rebuilds at registry scale (prod, 2026-10-16).
-    await this.adapter.removeToolsByServers(perServer.map((entry) => entry.server.mcp_name));
+    // Upsert first, then delete only the tools that are gone. Tool ids are
+    // deterministic (server + tool name), so the upsert overwrites the
+    // current tools in place. Deleting first left a server with no tools in
+    // the index whenever the upsert failed (and between the two tasks).
+    // Batched for the whole set: per-server round-trips could not fit the
+    // caller's request budget at registry scale (prod, 2026-10-16).
+    const names = perServer.map((entry) => entry.server.mcp_name);
+    const before = await this.adapter.listToolIdsByServers(names);
     await this.adapter.indexTools(allDocs);
+    const current = new Set(allDocs.map((doc) => doc.id));
+    const stale = before.filter((id) => !current.has(id));
+    if (stale.length > 0) await this.adapter.deleteTools(stale);
     return allDocs.length;
   }
 
@@ -482,7 +557,8 @@ export class Indexer {
   // Validation & Normalization
   // ---------------------------------------------------------------------------
 
-  private normalizeDocument(raw: unknown, index: number): SearchDocument | null {
+  private normalizeDocument(input: unknown, index: number): SearchDocument | null {
+    const raw = wellFormed(input);
     if (!isRecord(raw)) {
       this.logger.warn(`[indexer] Document at index ${index} is not an object, skipping`);
       return null;
@@ -510,7 +586,7 @@ export class Indexer {
       homepage_url: sanitizeUrl(nonEmptyString(raw.homepage_url)),
       base_url: sanitizeUrl(nonEmptyString(raw.base_url)),
       protocol_version: nonEmptyString(raw.protocol_version),
-      capabilities: isRecord(raw.capabilities) ? raw.capabilities : undefined,
+      capabilities: isRecord(raw.capabilities) ? cleanPublisherTextDeep(raw.capabilities) : undefined,
       health_status: normalizeHealthStatus(raw.health_status),
       auth_status: normalizeAuthStatus(raw.auth_status),
       auth_source: normalizeAuthSource(raw.auth_source),
@@ -626,13 +702,40 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function nonEmptyString(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
+  // Every publisher text passes here: hidden characters and HTML comments stay out of
+  // the index, the embeddings and the decision model (see text-clean.ts).
+  const trimmed = cleanPublisherText(value).trim();
   return trimmed || undefined;
 }
 
 function truncate(value: string | undefined, max: number): string | undefined {
   if (!value) return undefined;
-  return value.length > max ? value.slice(0, max) : value;
+  if (value.length <= max) return value;
+  // Never cut between the two halves of a surrogate pair: a lone surrogate
+  // serializes as "\ud83d" and MeiliSearch rejects the WHOLE batch.
+  const end = isHighSurrogate(value.charCodeAt(max - 1)) ? max - 1 : max;
+  return value.slice(0, end);
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+const HAS_LONE_SURROGATE = new RegExp(LONE_SURROGATE.source); // no /g: .test() must not keep lastIndex
+
+/**
+ * Replace lone surrogates (malformed UTF-16 from a crawler or an earlier bad
+ * cut) with U+FFFD everywhere in a document, keys included. One malformed
+ * string used to fail every document in its batch.
+ */
+export function wellFormed(value: unknown, depth = 0): unknown {
+  if (typeof value === "string") return HAS_LONE_SURROGATE.test(value) ? value.replace(LONE_SURROGATE, "\uFFFD") : value;
+  if (depth > 64 || value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((v) => wellFormed(v, depth + 1));
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[wellFormed(k) as string] = wellFormed(v, depth + 1);
+  return out;
 }
 
 function truncateCodePoints(value: string, max: number): string {
@@ -686,7 +789,11 @@ function sanitizeUrl(value: string | undefined): string | undefined {
   if (!value) return undefined;
   try {
     let url = value;
-    if (!url.startsWith("http://") && !url.startsWith("https://")) {
+    if (url.startsWith("//")) {
+      url = "https:" + url; // protocol-relative
+    } else if (/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) {
+      if (!/^https?:\/\//i.test(url)) return undefined; // ftp://, ws://, …: not an MCP endpoint
+    } else {
       url = "http://" + url;
     }
     const parsed = new URL(url);
@@ -706,6 +813,9 @@ function sanitizeUrl(value: string | undefined): string | undefined {
  */
 export function computeContentHash(doc: SearchDocument): string {
   const { semantic_text, _vectors, content_hash, has_vector, id, updated_at, ...rest } = doc;
+  // The decision model's picks (capabilities.tools[].decided) ARE part of it:
+  // search memoizes the cost/login labels per content_hash, so a document
+  // whose labels changed must not keep its old hash.
   return createHash("sha256")
     .update(JSON.stringify(canonicalize(rest)))
     .digest("hex")

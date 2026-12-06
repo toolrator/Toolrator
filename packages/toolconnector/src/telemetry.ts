@@ -1,5 +1,6 @@
 // ---------------------------------------------------------------------------
-// toolconnector — opt-in aggregate usage telemetry
+// toolconnector — opt-in aggregate usage telemetry (follows the user's
+// data-sharing answer, see data-sharing.ts)
 // ---------------------------------------------------------------------------
 //
 // Counts connector call/search success without identifying external services:
@@ -16,7 +17,7 @@
 // Abuse rules: the queue is bounded (oldest events dropped), batches are
 // capped, failures are dropped (never retried into an unbounded backlog), and
 // the whole thing is fire-and-forget — telemetry must never block or fail a
-// tool call. Kill switch: TOOLRATOR_TELEMETRY=off|false|0|no.
+// tool call. Nothing is recorded before the user said yes.
 
 export interface TelemetryEvent {
   /** Fixed product identifier; never an endpoint or engine ID. */
@@ -28,7 +29,8 @@ export interface TelemetryEvent {
 export interface TelemetryOptions {
   /** Full endpoint URL (e.g. https://toolrator.org/api/usage/events). */
   endpoint: string;
-  enabled: boolean;
+  /** Asked at every record and flush: the user's answer can change while running. */
+  enabled: boolean | (() => boolean);
   /** Connector version, sent as `v` for skew analysis. */
   version: string;
   logger?: { warn?: (message: string, ...args: unknown[]) => void };
@@ -39,11 +41,6 @@ export interface TelemetryOptions {
   maxBatch?: number;
   /** Flush cadence (default 60s). */
   flushIntervalMs?: number;
-}
-
-/** Explicit opt-in; unknown values fail closed. */
-export function telemetryEnabledFromEnv(raw: string | undefined): boolean {
-  return ["on", "true", "1", "yes"].includes(raw?.trim().toLowerCase() ?? "");
 }
 
 export class TelemetryClient {
@@ -62,7 +59,8 @@ export class TelemetryClient {
   }
 
   get enabled(): boolean {
-    return this.options.enabled;
+    const e = this.options.enabled;
+    return typeof e === "function" ? e() : e;
   }
 
   /** Current queue depth (tests/diagnostics). */
@@ -71,7 +69,7 @@ export class TelemetryClient {
   }
 
   record(event: TelemetryEvent): void {
-    if (!this.options.enabled) return;
+    if (!this.enabled) return;
     if (event.name !== "toolconnector" || (event.action !== "call" && event.action !== "search")) return;
     if (this.queue.length >= this.maxQueue) this.queue.shift();
     this.queue.push(event);
@@ -90,7 +88,7 @@ export class TelemetryClient {
    * auth flows, arguments, results — is ignored by design.
    */
   recordFromToolCall(toolName: string, args: unknown, result: unknown): void {
-    if (!this.options.enabled) return;
+    if (!this.enabled) return;
     const a = (args ?? {}) as Record<string, unknown>;
     const ok = !((result as { isError?: unknown } | null)?.isError === true);
     if (toolName === "mcp_server" && typeof a.target === "string") {
@@ -102,7 +100,8 @@ export class TelemetryClient {
 
   /** POST one batch. Best-effort: failures drop the batch (bounded memory). */
   async flush(): Promise<void> {
-    if (!this.options.enabled || this.queue.length === 0) return;
+    if (this.queue.length === 0) return;
+    if (!this.enabled) { this.queue.length = 0; return; }
     const batch = this.queue.splice(0, this.maxBatch);
     try {
       const doFetch = this.options.fetchImpl ?? fetch;

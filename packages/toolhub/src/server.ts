@@ -18,6 +18,7 @@ import { SearchService, SearchBusyError } from "./search-service.js";
 import { MemorySearchAdapter } from "./adapters/memory.js";
 import { MeiliSearchAdapter } from "./adapters/meilisearch.js";
 import { embeddingDimensions } from "./embedder.js";
+import { ToolLabeler } from "./labeling/index.js";
 import type { SearchAdapter, SearchOptions } from "./adapters/types.js";
 
 // ---------------------------------------------------------------------------
@@ -139,7 +140,11 @@ export function createApp(
 
   /**
    * GET /search?q=...&tags=...&provider=...&limit=...&offset=...
-   * Full-text search with optional filters and pagination.
+   *   &exclude_paid=1&no_login=1&exclude_unhealthy=1
+   *   &cost=free,partly_paid&login=none,oauth&auth=open&view=summary
+   * Full-text search with optional filters and pagination. Every tool carries
+   * its publisher-stated `cost` (free | paid | unknown); servers carry a
+   * `cost` roll-up; identical tool sets listed twice are merged.
    */
   app.get("/search", async (c) => {
     const url = new URL(c.req.url);
@@ -194,6 +199,13 @@ export function createApp(
       tags: Array.isArray(record.tags) ? record.tags.filter((t: unknown) => typeof t === "string") : undefined,
       provider: typeof record.provider === "string" ? record.provider : undefined,
       maxTools: typeof record.maxTools === "number" ? record.maxTools : undefined,
+      excludePaid: flag(record.exclude_paid ?? record.excludePaid),
+      noLogin: flag(record.no_login ?? record.noLogin),
+      excludeUnhealthy: flag(record.exclude_unhealthy ?? record.excludeUnhealthy),
+      cost: listBody(record.cost) as SearchOptions["cost"],
+      login: listBody(record.login) as SearchOptions["login"],
+      auth: listBody(record.auth),
+      view: record.view === "summary" ? "summary" : undefined,
     };
 
     const result = await service.search(query, options);
@@ -201,11 +213,18 @@ export function createApp(
   });
 
   /**
-   * GET /mcp/:name
-   * Get a single MCP server by name.
+   * GET /mcp/<name>
+   * Get a single MCP server by name. Registry names contain slashes
+   * ("toolrator-registry/io.github.x/y"), so the rest of the path is the
+   * name; an encoded "%2F" works too.
    */
-  app.get("/mcp/:name", async (c) => {
-    const name = c.req.param("name");
+  app.get("/mcp/*", async (c) => {
+    let name: string;
+    try {
+      name = decodeURIComponent(c.req.path.slice("/mcp/".length));
+    } catch {
+      return c.json({ error: "mcp server not found" }, 404);
+    }
     const doc = await service.getByName(name);
     if (!doc) {
       return c.json({ error: "mcp server not found" }, 404);
@@ -258,8 +277,14 @@ export function createApp(
       return c.json({ error: "no documents provided" }, 400);
     }
 
-    const result = await service.indexer.indexBatch(docs, true);
-    service.clearCache();
+    // A batch that fails half-way may already have written: drop cached
+    // results either way.
+    let result: Awaited<ReturnType<typeof service.indexer.indexBatch>>;
+    try {
+      result = await service.indexer.indexBatch(docs, true);
+    } finally {
+      service.clearCache();
+    }
     return c.json({
       success: true,
       ...result,
@@ -314,7 +339,13 @@ export function createApp(
       return c.json({ error: "nothing to sync (provide upsert and/or delete)" }, 400);
     }
 
-    const result = await service.indexer.indexBatch(upsert, true);
+    let result: Awaited<ReturnType<typeof service.indexer.indexBatch>>;
+    try {
+      result = await service.indexer.indexBatch(upsert, true);
+    } catch (err) {
+      service.clearCache(); // partial writes are possible
+      throw err;
+    }
     const deleted: string[] = [];
     for (const name of deleteNames) {
       try {
@@ -336,8 +367,14 @@ export function createApp(
    * DELETE /admin/index/:name
    * Remove a document from the index by mcp_name.
    */
-  admin.delete("/index/:name", async (c) => {
-    const name = c.req.param("name");
+  admin.delete("/index/*", async (c) => {
+    // Registry names contain slashes: the rest of the path is the name.
+    let name: string;
+    try {
+      name = decodeURIComponent(c.req.path.replace(/^.*?\/index\//, ""));
+    } catch {
+      return c.json({ error: "invalid name" }, 400);
+    }
     try {
       await service.indexer.remove(name);
       service.clearCache();
@@ -471,13 +508,21 @@ async function main(): Promise<void> {
   }
   if (weakToken) {
     console.warn(
-      "[search] WARNING: running with no SEARCH_ADMIN_TOKEN — admin endpoints are unprotected. " +
+      (config.adminToken
+        ? "[search] WARNING: SEARCH_ADMIN_TOKEN is the public dev default — anyone who can reach this port can write the index. "
+        : "[search] WARNING: no SEARCH_ADMIN_TOKEN — admin endpoints reject every request (indexing is disabled). ") +
         "Set a unique SEARCH_ADMIN_TOKEN in production.",
     );
   }
 
   const adapter = await createAdapter(config);
-  const service = new SearchService(adapter, config, createServiceLogger(config.logLevel));
+  const serviceLogger = createServiceLogger(config.logLevel);
+  // Labeling is off (and nothing leaves this process) unless TOOLHUB_DECISION_API_KEY is set.
+  const labeler = ToolLabeler.fromEnv(process.env, serviceLogger);
+  if (labeler) {
+    console.log(`[search] Tool labels: the decision model "${labeler.config.model}" reads tool texts while indexing (TOOLHUB_DECISION_*).`);
+  }
+  const service = new SearchService(adapter, config, serviceLogger, undefined, labeler);
   const app = createApp(service, config);
 
   serve({ fetch: app.fetch, port: config.port, hostname: config.host }, (info) => {
@@ -532,7 +577,34 @@ function parseSearchParams(params: URLSearchParams): SearchOptions {
     tags: tagsRaw ? tagsRaw.split(",").map((t) => t.trim()).filter(Boolean) : undefined,
     provider,
     maxTools: maxToolsRaw ? Number(maxToolsRaw) : undefined,
+    excludePaid: flag(params.get("exclude_paid")),
+    noLogin: flag(params.get("no_login")),
+    excludeUnhealthy: flag(params.get("exclude_unhealthy")),
+    // Lists: ?cost=free,partly_paid&login=none&auth=open,partial (unknown words are ignored)
+    cost: listParam(params, "cost") as SearchOptions["cost"],
+    login: listParam(params, "login") as SearchOptions["login"],
+    auth: listParam(params, "auth"),
+    view: params.get("view") === "summary" ? "summary" : undefined,
   };
+}
+
+/** `?cost=free,paid` or `?cost=free&cost=paid`; validated against the vocabulary by the search service. */
+function listParam(params: URLSearchParams, name: string): string[] | undefined {
+  const values = params.getAll(name).flatMap((v) => v.split(",")).map((v) => v.trim()).filter(Boolean).slice(0, 10);
+  return values.length > 0 ? values : undefined;
+}
+
+/** A JSON body list: an array of strings or one comma-separated string. */
+function listBody(raw: unknown): string[] | undefined {
+  const values = Array.isArray(raw) ? raw.filter((v): v is string => typeof v === "string") : typeof raw === "string" ? raw.split(",") : [];
+  const out = values.map((v) => v.trim()).filter(Boolean).slice(0, 10);
+  return out.length > 0 ? out : undefined;
+}
+
+/** "1" / "true" / "yes" → true; anything else (incl. absent) → undefined. */
+function flag(raw: unknown): true | undefined {
+  if (raw === true) return true;
+  return typeof raw === "string" && /^(1|true|yes)$/i.test(raw.trim()) ? true : undefined;
 }
 
 function extractDocuments(body: unknown): unknown[] {

@@ -21,6 +21,9 @@ import { encodeServerId } from "../tool-indexer.js";
 import type {
   EmbeddingMeta,
   IndexListEntry,
+  LabelStore,
+  BackfillLease,
+  LabelToolDoc,
   SearchAdapter,
   SearchDocument,
   SearchHit,
@@ -59,7 +62,7 @@ export interface MeiliSearchAdapterConfig {
 }
 
 /** Attributes that users can filter on. */
-const FILTERABLE_ATTRIBUTES = ["tags", "provider", "health_status"];
+const FILTERABLE_ATTRIBUTES = ["tags", "provider", "health_status", "auth_status"];
 
 /** Attributes that appear in facet distributions. */
 const FACET_ATTRIBUTES = ["tags", "provider", "health_status"];
@@ -95,6 +98,7 @@ const TOOL_SORTABLE_ATTRIBUTES = ["updated_at"];
 
 const META_INDEX_NAME = "toolhub_meta";
 const META_DOC_ID = "embedding";
+const BACKFILL_LEASE_ID = "label_backfill";
 
 /**
  * Meilisearch `userProvided` embedder opt-out.
@@ -112,6 +116,30 @@ const META_DOC_ID = "embedding";
  * `removeToolsByServers` had already deleted the servers' tools, silently
  * wiping them from the index on each incremental sync.
  */
+/** Engine-side filter expressions for the server-level access filters. */
+export function serverAccessFilters(options?: { excludeUnhealthy?: boolean; noLogin?: boolean; auth?: string[] }): string[] {
+  const out: string[] = [];
+  if (options?.excludeUnhealthy) out.push(`health_status != "unhealthy"`);
+  if (options?.noLogin) out.push(`auth_status = "open"`);
+  const auth = (options?.auth ?? []).filter((v) => /^[a-z_]+$/.test(v));
+  if (auth.length > 0) {
+    const known = auth.filter((v) => v !== "unknown");
+    const parts: string[] = [];
+    if (known.length > 0) parts.push(`auth_status IN [${known.map((v) => `"${v}"`).join(", ")}]`);
+    // Never probed: stored as no auth_status at all (or as "unknown").
+    if (auth.includes("unknown")) parts.push(`auth_status NOT EXISTS`, `auth_status = "unknown"`);
+    out.push(parts.length === 1 ? parts[0] : `(${parts.join(" OR ")})`);
+  }
+  return out;
+}
+
+function isNotFilterableError(err: unknown): boolean {
+  const e = err as { code?: unknown; cause?: { code?: unknown }; message?: unknown };
+  const code = e?.cause?.code ?? e?.code;
+  const message = typeof e?.message === "string" ? e.message : "";
+  return code === "invalid_search_filter" && /not filterable/i.test(message) || /attribute `?auth_status`? is not filterable/i.test(message);
+}
+
 function withVectorOptOut<T extends Record<string, any>>(docs: T[]): T[] {
   return docs.map((doc) => {
     const vectors = doc._vectors as Record<string, unknown> | undefined;
@@ -147,14 +175,26 @@ function toolSettings(dimensions: number): Record<string, unknown> {
       "id", "server_mcp_name", "server_display_name", "tool_name",
       "tool_description", "compact_schema", "provider", "tags", "health_status",
       "server_base_url", "server_health_last_checked", "server_verified",
-      "server_popularity", "updated_at",
+      "server_popularity", "updated_at", "decided",
     ],
     typoTolerance: { enabled: true, minWordSizeForTypos: { oneTypo: 4, twoTypos: 8 } },
     ...(dimensions > 0 ? { embedders: { default: { source: "userProvided", dimensions } } } : {}),
   };
 }
 
-export class MeiliSearchAdapter implements SearchAdapter {
+/**
+ * Every stored server field except semantic_text (the embedding input, up to
+ * 16k chars, never shown) and _vectors. Ranking needs whole candidates
+ * (tools, auth, health) for a pool of 50+, so the bytes Meili serializes per
+ * search matter.
+ */
+const SERVER_RESULT_ATTRIBUTES = [
+  "id", "mcp_name", "display_name", "description", "tags", "provider", "docs_url", "homepage_url", "base_url",
+  "protocol_version", "capabilities", "content_hash", "has_vector", "health_status", "auth_status", "auth_source",
+  "auth_methods", "verified", "popularity", "updated_at",
+];
+
+export class MeiliSearchAdapter implements SearchAdapter, LabelStore {
   readonly toolIndexEnabled: boolean;
   readonly vectorSearchEnabled: boolean;
   private searchClient: MeiliSearch;
@@ -294,13 +334,18 @@ export class MeiliSearchAdapter implements SearchAdapter {
       limit,
       offset,
       facets: FACET_ATTRIBUTES,
-      attributesToRetrieve: ["*"],
+      attributesToRetrieve: SERVER_RESULT_ATTRIBUTES,
       showRankingScore: true,
     };
     if (options?.identityOnly) searchParams.attributesToSearchOn = ["display_name"];
 
-    if (filters.length > 0) {
-      searchParams.filter = filters;
+    // Server-level access filters run in the engine, so a page of filtered
+    // results is filled from every match, not from a post-filtered top-K
+    // (B10: "no_login" kept 14 of 20 when ~35% of servers are open). The
+    // service still applies the same filters afterwards.
+    const accessFilters = serverAccessFilters(options);
+    if (filters.length + accessFilters.length > 0) {
+      searchParams.filter = [...filters, ...accessFilters];
     }
 
     if (options?.vector) {
@@ -308,7 +353,7 @@ export class MeiliSearchAdapter implements SearchAdapter {
 
       // Determine semantic weight adaptively based on query length/words
       let semanticRatio = 0.5;
-      const wordCount = query.trim().split(/\s+/).length;
+      const wordCount = (options.semanticQuery ?? query).trim().split(/\s+/).length;
       if (wordCount <= 2) {
         semanticRatio = 0.3;
       } else if (wordCount >= 5) {
@@ -322,10 +367,20 @@ export class MeiliSearchAdapter implements SearchAdapter {
     }
 
     let response: SearchResponse<SearchDocument>;
+    let accessFiltered = accessFilters.length > 0;
     try {
       response = await this.searchWithRetry(index, query || null, searchParams);
     } catch (err: unknown) {
-      if (searchParams.vector || searchParams.hybrid) {
+      if (accessFilters.length > 0 && isNotFilterableError(err)) {
+        accessFiltered = false;
+        // An index whose settings predate auth_status being filterable:
+        // search without the engine-side access filters (the service still
+        // filters the results, pages may just come back short).
+        console.warn(`[meili] Access filters not filterable yet (${err instanceof Error ? err.message : String(err)}) — filtering after retrieval`);
+        searchParams.filter = filters.length > 0 ? filters : undefined;
+        if (!searchParams.filter) delete searchParams.filter;
+        response = await this.searchWithRetry(index, query || null, searchParams);
+      } else if (searchParams.vector || searchParams.hybrid) {
         console.warn(`[meili] Vector search failed (${err instanceof Error ? err.message : String(err)}) — falling back to lexical search`);
         delete searchParams.vector;
         delete searchParams.hybrid;
@@ -339,6 +394,26 @@ export class MeiliSearchAdapter implements SearchAdapter {
       ...hit,
     }));
 
+    // In hybrid search Meili's estimatedTotalHits counts the semantic side
+    // too, and semantic search "matches" every document with a vector
+    // ("xqzv blorpt" → 1000; in production tens of thousands; also when every
+    // hit on the page matched words). Count the word matches instead (a
+    // limit-0 lexical query: no ranking work, ~1 ms) and never report fewer
+    // than the results actually returned.
+    let total = response.estimatedTotalHits ?? response.hits.length;
+    if (searchParams.hybrid) {
+      try {
+        const lexical = await this.searchWithRetry(index, query || null, {
+          limit: 0,
+          ...(searchParams.filter ? { filter: searchParams.filter } : {}),
+          ...(searchParams.attributesToSearchOn ? { attributesToSearchOn: searchParams.attributesToSearchOn } : {}),
+        });
+        total = Math.max(lexical.estimatedTotalHits ?? 0, offset + hits.length);
+      } catch {
+        // Keep Meili's estimate.
+      }
+    }
+
     // Transform facet distribution
     const facets: Record<string, Record<string, number>> = {};
     if (response.facetDistribution) {
@@ -349,27 +424,28 @@ export class MeiliSearchAdapter implements SearchAdapter {
 
     return {
       hits,
-      total: response.estimatedTotalHits ?? response.hits.length,
+      total,
       offset,
       limit,
       processingTimeMs: response.processingTimeMs ?? 0,
       facets,
+      ...(accessFiltered ? { accessFiltered } : {}),
     };
   }
 
   async getByName(mcpName: string): Promise<SearchDocument | null> {
     const index = this.getSearchIndex();
     try {
-      const doc = await index.getDocument<SearchDocument>(encodeDocumentId(mcpName));
+      const doc = await index.getDocument<SearchDocument>(encodeDocumentId(mcpName), { fields: SERVER_RESULT_ATTRIBUTES } as never);
       return doc ?? null;
     } catch (err: unknown) {
-      // MeiliSearch throws when document is not found
+      // Only "not found" means null; any other error (timeout, auth, a
+      // broken index) must surface instead of looking like a missing server.
+      const e = err as { code?: unknown; cause?: { code?: unknown }; httpStatus?: unknown; response?: { status?: unknown } };
+      const code = e?.cause?.code ?? e?.code;
+      const status = e?.httpStatus ?? e?.response?.status;
       const message = err instanceof Error ? err.message : String(err);
-      if (
-        message.includes("not found") ||
-        message.includes("Document") ||
-        message.includes("404")
-      ) {
+      if (code === "document_not_found" || code === "index_not_found" || status === 404 || /not found/i.test(message)) {
         return null;
       }
       throw err;
@@ -573,6 +649,32 @@ export class MeiliSearchAdapter implements SearchAdapter {
     await this.waitForSuccess(task.taskUid, "remove tools");
   }
 
+  async listToolIdsByServers(mcpNames: string[]): Promise<string[]> {
+    if (mcpNames.length === 0) return [];
+    const index = this.adminClient.index(this.toolIndexName);
+    const ids: string[] = [];
+    // Filters are bounded in size: list in groups of servers.
+    const GROUP = 100;
+    for (let g = 0; g < mcpNames.length; g += GROUP) {
+      const values = mcpNames.slice(g, g + GROUP).map((name) => `"${sanitizeFilterValue(name.toLowerCase())}"`);
+      const filter = `server_mcp_name IN [${values.join(", ")}]`;
+      let offset = 0;
+      while (true) {
+        const { results } = await this.getDocumentsWithRetry<ToolDocument>(index, {
+          limit: this.LISTING_PAGE_SIZE,
+          offset,
+          fields: ["id"],
+          filter,
+        });
+        if (results.length === 0) break;
+        for (const doc of results) ids.push(doc.id);
+        offset += results.length;
+        if (results.length < this.LISTING_PAGE_SIZE) break;
+      }
+    }
+    return ids;
+  }
+
   async searchTools(query: string, options?: ToolSearchOptions): Promise<ToolSearchResult> {
     const index = this.searchClient.index<ToolDocument>(this.toolIndexName);
     const limit = options?.limit ?? 20;
@@ -671,6 +773,26 @@ export class MeiliSearchAdapter implements SearchAdapter {
     });
   }
 
+  async listEndpoints(): Promise<Array<{ mcp_name: string; base_url?: string }>> {
+    return this.coalesceListing("listEndpoints", async () => {
+      const index = this.adminClient.index(this.indexName);
+      const entries: Array<{ mcp_name: string; base_url?: string }> = [];
+      let offset = 0;
+      while (true) {
+        const { results } = await this.getDocumentsWithRetry<SearchDocument>(index, {
+          limit: this.LISTING_PAGE_SIZE,
+          offset,
+          fields: ["mcp_name", "base_url"],
+        });
+        if (results.length === 0) break;
+        for (const doc of results) entries.push({ mcp_name: doc.mcp_name, base_url: doc.base_url });
+        offset += results.length;
+        await MeiliSearchAdapter.yieldBetweenPages();
+      }
+      return entries;
+    });
+  }
+
   async getIndexList(): Promise<IndexListEntry[]> {
     return this.coalesceListing("getIndexList", async () => {
       const index = this.adminClient.index(this.indexName);
@@ -763,6 +885,150 @@ export class MeiliSearchAdapter implements SearchAdapter {
 
   private getSearchIndex(): Index<SearchDocument> {
     return this.searchClient.index<SearchDocument>(this.indexName);
+  }
+
+  // -------------------------------------------------------------------------
+  // Label backfill (LabelStore): partial reads and partial updates only
+  // -------------------------------------------------------------------------
+
+  async readBackfillLease(): Promise<BackfillLease | null> {
+    try {
+      const doc = await this.adminClient.index(this.metaIndexName).getDocument<BackfillLease & { id: string }>(BACKFILL_LEASE_ID);
+      const { id: _id, ...lease } = doc;
+      return lease;
+    } catch (err: unknown) {
+      // Only "there is none" means free. Anything else must not read as "nobody is running".
+      const code = (err as { cause?: { code?: string } } | undefined)?.cause?.code;
+      if (code === "document_not_found" || code === "index_not_found") return null;
+      throw err;
+    }
+  }
+
+  async writeBackfillLease(lease: BackfillLease): Promise<void> {
+    const task = await this.adminClient.index(this.metaIndexName).addDocuments([{ id: BACKFILL_LEASE_ID, ...lease }]);
+    await this.waitForSuccess(task.taskUid, "write backfill lease");
+  }
+
+  async clearBackfillLease(): Promise<void> {
+    const task = await this.adminClient.index(this.metaIndexName).deleteDocument(BACKFILL_LEASE_ID);
+    await this.waitForSuccess(task.taskUid, "clear backfill lease");
+  }
+
+  async labelServerCount(): Promise<number> {
+    return (await this.adminClient.index(this.indexName).getStats()).numberOfDocuments;
+  }
+
+  async listServersForLabeling(offset: number, limit: number): Promise<SearchDocument[]> {
+    const { results } = await this.getDocumentsWithRetry<SearchDocument>(this.getAdminIndex(), {
+      offset,
+      limit,
+      fields: ["id", "mcp_name", "display_name", "description", "auth_status", "auth_methods", "content_hash", "capabilities"],
+    });
+    return results;
+  }
+
+  async listToolDocsForLabeling(mcpNames: string[]): Promise<LabelToolDoc[]> {
+    if (mcpNames.length === 0) return [];
+    const index = this.adminClient.index<ToolDocument>(this.toolIndexName);
+    const out: LabelToolDoc[] = [];
+    const GROUP = 50;
+    for (let g = 0; g < mcpNames.length; g += GROUP) {
+      const values = mcpNames.slice(g, g + GROUP).map((name) => `"${sanitizeFilterValue(name.toLowerCase())}"`);
+      const filter = `server_mcp_name IN [${values.join(", ")}]`;
+      let offset = 0;
+      while (true) {
+        const { results } = await this.getDocumentsWithRetry<ToolDocument>(index, {
+          limit: this.LISTING_PAGE_SIZE,
+          offset,
+          fields: ["id", "server_mcp_name", "tool_name", "tool_description", "compact_schema", "decided"],
+          filter,
+        });
+        for (const doc of results) out.push(doc as LabelToolDoc);
+        offset += results.length;
+        if (results.length < this.LISTING_PAGE_SIZE) break;
+      }
+    }
+    return out;
+  }
+
+  async patchServerCapabilities(items: Array<{ mcp_name: string; capabilities: Record<string, unknown>; expectHash?: string }>): Promise<{ written: number; skipped: number; failed: number }> {
+    const index = this.getAdminIndex();
+    const live: typeof items = [];
+    let skipped = 0;
+    for (const item of items) {
+      if (item.expectHash !== undefined) {
+        const current = await this.readContentHash(index, encodeDocumentId(item.mcp_name));
+        if (current !== item.expectHash) { skipped++; continue; }
+      }
+      live.push(item);
+    }
+    const docs = live.map((i) => ({ id: encodeDocumentId(i.mcp_name), capabilities: i.capabilities }));
+    const { written, failed } = await this.patchWithSplit(index, docs, "label servers");
+    return { written, skipped, failed };
+  }
+
+  async patchToolDecided(items: Array<{ id: string; decided: object | null }>): Promise<{ written: number; failed: number }> {
+    const index = this.adminClient.index(this.toolIndexName);
+    return this.patchWithSplit(index, items.map((i) => ({ id: i.id, decided: i.decided })), "label tools");
+  }
+
+  async readVectors(kind: "servers" | "tools", ids: string[]): Promise<Map<string, number[] | null>> {
+    const uid = kind === "servers" ? this.indexName : this.toolIndexName;
+    const out = new Map<string, number[] | null>();
+    for (const id of ids) {
+      const res = await fetch(`${this.host}/indexes/${encodeURIComponent(uid)}/documents/${encodeURIComponent(id)}?retrieveVectors=true&fields=id,_vectors`, {
+        headers: this.adminKey ? { Authorization: `Bearer ${this.adminKey}` } : {},
+      });
+      if (!res.ok) { out.set(id, null); continue; }
+      const body = (await res.json()) as { _vectors?: { default?: { embeddings?: unknown } } };
+      const emb = body._vectors?.default?.embeddings;
+      const first = Array.isArray(emb) && Array.isArray(emb[0]) ? (emb[0] as number[]) : Array.isArray(emb) && typeof emb[0] === "number" ? (emb as number[]) : null;
+      out.set(id, first && first.length > 0 ? first : null);
+    }
+    return out;
+  }
+
+  private async readContentHash(index: Index<SearchDocument>, id: string): Promise<string | undefined> {
+    try {
+      const doc = await index.getDocument<SearchDocument>(id, { fields: ["content_hash"] } as never);
+      return typeof doc.content_hash === "string" ? doc.content_hash : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Partial update (updateDocuments merges fields into the stored document; addDocuments would replace it
+   * and drop its vector). A rejected chunk — a document over MeiliSearch's field limit fails the whole
+   * task — is split down to single documents so one bad document costs only itself.
+   */
+  private async patchWithSplit<T extends Record<string, any>>(index: Index<any>, docs: T[], action: string): Promise<{ written: number; failed: number }> {
+    if (docs.length === 0) return { written: 0, failed: 0 };
+    const CHUNK = 500;
+    let written = 0, failed = 0;
+    const submit = async (batch: T[]): Promise<void> => {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          const task = await index.updateDocuments(batch);
+          await this.waitForSuccess(task.taskUid, action);
+          written += batch.length;
+          return;
+        } catch (err) {
+          if (isTransientMeiliError(err) && attempt < 3) { await new Promise((r) => setTimeout(r, 1_000 * attempt)); continue; }
+          if (batch.length > 1) {
+            const mid = Math.ceil(batch.length / 2);
+            await submit(batch.slice(0, mid));
+            await submit(batch.slice(mid));
+            return;
+          }
+          failed++;
+          console.warn(`[meili] ${action}: document ${String(batch[0]?.id)} not updated (${err instanceof Error ? err.message : String(err)})`);
+          return;
+        }
+      }
+    };
+    for (let i = 0; i < docs.length; i += CHUNK) await submit(docs.slice(i, i + CHUNK));
+    return { written, failed };
   }
 
   private getAdminIndex(): Index<SearchDocument> {

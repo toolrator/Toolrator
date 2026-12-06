@@ -8,6 +8,8 @@
 // tools are searchable without bloating the embedding input.
 // ---------------------------------------------------------------------------
 
+import { cleanPublisherText } from "./text-clean.js";
+
 const MAX_DEPTH = 3;
 
 /**
@@ -15,7 +17,12 @@ const MAX_DEPTH = 3;
  *   input: { owner: string(required), repo: string(required), labels: string[] }
  * Safe for embedding; never throws (malformed input yields a short marker).
  */
-export function generateCompactSchema(
+export function generateCompactSchema(inputSchema: unknown, maxChars = 1200): string {
+  // Parameter descriptions are publisher text (see text-clean.ts).
+  return cleanPublisherText(buildCompactSchema(inputSchema, maxChars));
+}
+
+function buildCompactSchema(
   inputSchema: unknown,
   maxChars = 1200,
 ): string {

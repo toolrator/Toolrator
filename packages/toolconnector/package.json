@@ -1,6 +1,7 @@
 {
   "name": "@toolrator/toolconnector",
-  "version": "0.4.5",
+  "version": "0.5.0",
+  "mcpName": "org.toolrator/toolconnector",
   "type": "module",
   "description": "Local stdio MCP bridge connecting AI agents to search-engine backends (via toolpanel or any compatible upstream).",
   "keywords": [
@@ -53,15 +54,15 @@
     "node": ">=20"
   },
   "dependencies": {
-    "@modelcontextprotocol/client": "2.3.1",
-    "@modelcontextprotocol/server": "2.3.1",
+    "@modelcontextprotocol/client": "2.4.0",
+    "@modelcontextprotocol/server": "2.4.0",
     "zod": "^4.6.5"
   },
   "devDependencies": {
     "@hono/node-server": "^2.1.1",
-    "@types/node": "^26.5.1",
+    "@types/node": "^26.6.11",
     "hono": "^4.6.11",
-    "tsx": "^4.23.13",
+    "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   }
 }

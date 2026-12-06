@@ -199,6 +199,24 @@ describe("GET /mcp/:name", () => {
     assert.equal(body.mcp_server.base_url, "https://github.example.com/mcp");
   });
 
+  test("registry names with slashes resolve, raw or encoded", async () => {
+    const admin = { Authorization: "Bearer e2e-admin-token" };
+    const slashed = "toolrator-registry/io.github.acme/slashed";
+    await post("/admin/index", { documents: [makeDoc({ mcp_name: slashed, display_name: "Slashed Name", tags: [] })] }, admin);
+    try {
+      for (const path of ["/mcp/toolrator-registry/io.github.acme/slashed", "/mcp/toolrator-registry%2Fio.github.acme%2Fslashed"]) {
+        const res = await get(path);
+        assert.equal(res.status, 200, path);
+        const body = (await res.json()) as { mcp_server: { mcp_name: string } };
+        assert.equal(body.mcp_server.mcp_name, slashed);
+      }
+    } finally {
+      const del = await app.request(`/admin/index/${slashed}`, { method: "DELETE", headers: admin });
+      assert.equal(del.status, 200, "a raw slashed name deletes too");
+    }
+    assert.equal((await get(`/mcp/${slashed}`)).status, 404);
+  });
+
   test("unknown name → 404 envelope", async () => {
     const res = await get("/mcp/does-not-exist");
     assert.equal(res.status, 404);

@@ -54,6 +54,16 @@ export class HttpSearchEngine implements SearchEngine {
       const limit = typeof args.limit === "number" ? args.limit : 10;
       const offset = typeof args.offset === "number" ? args.offset : 0;
       const params = new URLSearchParams({ q: query, limit: String(limit), offset: String(offset) });
+      // Access filters the upstream understands (unknown cost is kept, never treated as free).
+      for (const flag of ["exclude_paid", "no_login", "exclude_unhealthy"]) {
+        if (args[flag] === true) params.set(flag, "1");
+      }
+      // Label lists (cost / login / auth): engines that predate them ignore the
+      // parameter; the connector applies the same filters to the result locally.
+      for (const list of ["cost", "login", "auth"]) {
+        const value = args[list];
+        if (Array.isArray(value) && value.length > 0) params.set(list, value.map(String).join(","));
+      }
       const base = this.config.endpoint.replace(/\/+$/, "").replace(/\/api\/search$/, "");
       const url = `${base}/api/search?${params.toString()}`;
 

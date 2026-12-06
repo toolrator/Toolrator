@@ -183,6 +183,71 @@ describe("Toolhub - In-Memory Tests", () => {
     assert.strictEqual(page.hits[0].mcp_name, "browse-22");
   });
 
+  test("an emoji at the truncation point and lone surrogates never break a batch", async () => {
+    const { adapter, service } = makeService();
+    const result = await service.indexer.indexBatch([
+      { mcp_name: "emoji-cut", display_name: "x".repeat(255) + "😀 tail", description: "a".repeat(4095) + "😀 tail", tags: [] },
+      { mcp_name: "lone", display_name: "Lone \ud83d surrogate", description: "bad \udc00 text", tags: [],
+        capabilities: { tools: [{ name: "t", description: "tool \ud83d text" }] } },
+    ]);
+    assert.strictEqual(result.indexed, 2);
+    const cut = await adapter.getByName("emoji-cut");
+    assert.doesNotThrow(() => new TextEncoder().encode(cut!.description!));
+    assert.ok(!/[\uD800-\uDBFF]$/.test(cut!.description!), "no dangling high surrogate");
+    assert.ok(!/[\uD800-\uDBFF]$/.test(cut!.display_name), "display name cut is safe too");
+    const lone = await adapter.getByName("lone");
+    assert.strictEqual(lone!.display_name, "Lone \uFFFD surrogate");
+    const json = JSON.stringify(lone);
+    assert.ok(!/\\ud[89ab]/i.test(json) && !/\\udc/i.test(json), "serializes without escaped lone surrogates");
+  });
+
+  test("duplicate tool names and duplicate servers in a batch are counted once", async () => {
+    const { adapter, service } = makeService();
+    const result = await service.indexer.indexBatch([
+      { mcp_name: "dup", display_name: "Dup", tags: [], capabilities: { tools: [{ name: "a_tool" }, { name: "a_tool", description: "described" }, { name: "b_tool" }] } },
+      { mcp_name: "twice", display_name: "Twice v1", tags: [] },
+      { mcp_name: "twice", display_name: "Twice v2", tags: [] },
+    ]);
+    assert.strictEqual(result.indexed, 2);
+    assert.strictEqual(result.toolsIndexed, 2);
+    assert.strictEqual(await adapter.getToolDocumentCount(), 2);
+    assert.strictEqual((await adapter.getByName("twice"))!.display_name, "Twice v2");
+  });
+
+  test("a projected tool copy keeps its compact schema", async () => {
+    const { service } = makeService();
+    await service.indexer.indexBatch([{ mcp_name: "proj", display_name: "Projected", tags: [],
+      capabilities: { tools: [{ name: "lookup", description: "Look up a part.", compact_schema: "input: { q: string(required) }" }] } }]);
+    const r = await service.search("lookup part", { limit: 5 });
+    const hit = r.toolHits.find((t) => t.name === "lookup");
+    assert.ok(hit, "tool found");
+    assert.match(hit!.compactSchema ?? "", /q: string/);
+  });
+
+  test("a tool doc indexed without its schema gets it from the server card", async () => {
+    const { adapter, service } = makeService();
+    await service.indexer.indexBatch([{ mcp_name: "old-index", display_name: "Old Index", tags: [],
+      capabilities: { tools: [{ name: "whois_lookup", description: "WHOIS lookup for a domain.", compact_schema: "input: { domain: string(required) }" }] } }]);
+    // An index built by older code: tool docs carry an empty compact schema.
+    for (const doc of (adapter as any).toolDocuments.values()) doc.compact_schema = "";
+    const r = await service.search("whois lookup", { limit: 5 });
+    const hit = r.toolHits.find((t) => t.name === "whois_lookup");
+    assert.ok(hit, "tool found");
+    assert.match(hit!.compactSchema ?? "", /domain: string/);
+  });
+
+  test("endpoint URLs: only http(s); protocol-relative becomes https", async () => {
+    const { adapter, service } = makeService();
+    await service.indexer.indexBatch([
+      { mcp_name: "u1", display_name: "U1", tags: [], base_url: "ftp://example.com/x" },
+      { mcp_name: "u2", display_name: "U2", tags: [], base_url: "//example.com/mcp" },
+      { mcp_name: "u3", display_name: "U3", tags: [], base_url: "example.com/mcp" },
+    ]);
+    assert.strictEqual((await adapter.getByName("u1"))!.base_url, undefined);
+    assert.strictEqual((await adapter.getByName("u2"))!.base_url, "https://example.com/mcp");
+    assert.strictEqual((await adapter.getByName("u3"))!.base_url, "http://example.com/mcp");
+  });
+
   test("A tool-free update removes previous tool documents", async () => {
     const { adapter, service } = makeService();
     await service.indexer.indexBatch([{
@@ -195,6 +260,26 @@ describe("Toolhub - In-Memory Tests", () => {
       capabilities: { tools: [] },
     }]);
     assert.strictEqual(await adapter.getToolDocumentCount(), 0);
+  });
+
+  test("A failed tool upsert keeps the server's previous tools; stale tools go after the upsert", async () => {
+    const { adapter, service } = makeService();
+    const server = (tools: string[]) => ({
+      mcp_name: "keeper", display_name: "Keeper", tags: [],
+      capabilities: { tools: tools.map((name) => ({ name, description: `${name} tool` })) },
+    });
+    await service.indexer.indexBatch([server(["alpha", "beta"])]);
+    assert.strictEqual(await adapter.getToolDocumentCount(), 2);
+
+    const realIndexTools = adapter.indexTools.bind(adapter);
+    adapter.indexTools = async () => { throw new Error("simulated upsert failure"); };
+    await assert.rejects(() => service.indexer.indexBatch([server(["alpha", "gamma"])]), /simulated upsert failure/);
+    assert.deepStrictEqual((await adapter.listToolIdsByServers(["keeper"])).length, 2, "old tools must survive a failed upsert");
+
+    adapter.indexTools = realIndexTools;
+    await service.indexer.indexBatch([server(["alpha", "gamma"])]);
+    const names = (await adapter.searchTools("", { serverMcpName: "keeper", limit: 10 })).hits.map((h) => h.tool_name).sort();
+    assert.deepStrictEqual(names, ["alpha", "gamma"]);
   });
 
   test("Configured embed limits apply to incremental indexing without dropping tool documents", async () => {
@@ -1072,6 +1157,17 @@ describe("Search launch safeguards", () => {
     assert.strictEqual(calls.semantic, 1, "the slow semantic search runs once, not once per caller");
   });
 
+  test("callers past the budget share one lexical fallback (B8)", async () => {
+    const one = await slowSemanticService(300);
+    await one.service.search("manage repositories");
+    const many = await slowSemanticService(300);
+    const results = await Promise.all(Array.from({ length: 6 }, () => many.service.search("manage repositories")));
+    assert.ok(results.every((r) => r.diagnostics?.fallbackReason === "semantic_timeout"));
+    assert.strictEqual(many.calls.lexical, one.calls.lexical, "six waiting callers must not start six lexical searches");
+    assert.strictEqual(many.calls.semantic, 1);
+    await new Promise((resolve) => setTimeout(resolve, 350));
+  });
+
   test("a semantic search inside its budget is returned unchanged", async () => {
     const { service } = await slowSemanticService(0);
     const result = await service.search("manage repositories");
@@ -1097,5 +1193,387 @@ describe("Search launch safeguards", () => {
     const result = await service.search("github");
     assert.strictEqual(result.diagnostics?.fallbackReason, undefined);
     assert.strictEqual(calls.semantic, 0);
+  });
+});
+
+describe("Access truth in search results", () => {
+  const tools = (prefix: string, extra: Array<{ name: string; description: string }> = []) => [
+    ...extra,
+    ...["a", "b", "c"].map((s) => ({ name: `${prefix}_${s}`, description: `${prefix} helper ${s}`, inputSchema: { type: "object", properties: {} } })),
+  ].map((t) => ({ inputSchema: { type: "object", properties: {} }, ...t }));
+
+  async function catalog() {
+    const { service } = makeService({ SEARCH_MAX_LIMIT: "50" });
+    await service.indexer.indexBatch([
+      { mcp_name: "pay/weather", display_name: "Pay Weather", description: "Weather forecasts. Pay-per-call USDC on Base via x402.", base_url: "https://pay.example/mcp",
+        auth_status: "open", health_status: "healthy", capabilities: { tools: tools("weather", [{ name: "weather_free_ping", description: "Free. Health check." }]) } },
+      { mcp_name: "open/weather", display_name: "Open Weather", description: "Weather forecasts for any city.", base_url: "https://open.example/mcp",
+        auth_status: "open", health_status: "healthy", capabilities: { tools: tools("forecast") } },
+      { mcp_name: "copy/weather", display_name: "Open Weather Copy", description: "Weather forecasts for any city, mirrored.", base_url: "https://open.example/mcp?via=mirror",
+        auth_status: "open", health_status: "healthy", capabilities: { tools: tools("forecast") } },
+      { mcp_name: "locked/weather", display_name: "Locked Weather", description: "Weather forecasts behind a login.", base_url: "https://locked.example/mcp",
+        auth_status: "required", health_status: "healthy", capabilities: { tools: tools("locked") } },
+      { mcp_name: "dead/weather", display_name: "Dead Weather", description: "Weather forecasts for any city.", base_url: "https://dead.example/mcp",
+        auth_status: "open", health_status: "unhealthy", capabilities: { tools: tools("dead") } },
+    ] as any);
+    return service;
+  }
+  const names = (r: { hits: Array<{ mcp_name: string }> }) => r.hits.map((h) => h.mcp_name);
+
+  test("every tool carries cost; servers carry a roll-up; unknown stays unknown", async () => {
+    const service = await catalog();
+    const r = await service.search("weather forecasts", { limit: 20 });
+    const pay = r.hits.find((h) => h.mcp_name === "pay/weather")!;
+    assert.strictEqual(pay.cost?.cost, "partly_paid", "a free tool on a paid server makes it partly paid");
+    const payTools = (pay.capabilities as any).tools as Array<{ name: string; cost: string; cost_source?: string }>;
+    assert.strictEqual(payTools.find((t) => t.name === "weather_free_ping")?.cost, "free");
+    assert.strictEqual(payTools.find((t) => t.name === "weather_a")?.cost, "paid");
+    assert.strictEqual(payTools.find((t) => t.name === "weather_a")?.cost_source, "server_description");
+    // open/weather and copy/weather are one listing after merging; either may be the keeper.
+    const open = r.hits.find((h) => h.mcp_name === "open/weather" || h.mcp_name === "copy/weather")!;
+    assert.strictEqual(open.cost?.cost, "unknown", "silence about price is unknown, never free");
+    assert.ok((r.toolHits ?? []).every((t) => ["free", "paid", "partly_paid", "unknown"].includes(t.cost as string)));
+    assert.ok((r.toolHits ?? []).every((t) => !("price" in t)), "no amounts");
+  });
+
+  test("one address under two ids is one result", async () => {
+    const service = await catalog();
+    const r = await service.search("weather forecasts", { limit: 20 });
+    const ids = names(r);
+    assert.strictEqual(ids.filter((n) => n === "open/weather" || n === "copy/weather").length, 1);
+    const keeper = r.hits.find((h) => h.mcp_name === "open/weather" || h.mcp_name === "copy/weather")!;
+    assert.strictEqual(keeper.also_listed_as?.length, 1);
+    assert.strictEqual(r.diagnostics?.duplicatesMerged, 1);
+  });
+
+  test("filters: no login, exclude paid, exclude unhealthy", async () => {
+    const service = await catalog();
+    const noLogin = names(await service.search("weather forecasts", { limit: 20, noLogin: true }));
+    assert.ok(!noLogin.includes("locked/weather"));
+    const free = await service.search("weather forecasts", { limit: 20, excludePaid: true });
+    assert.ok(names(free).includes("pay/weather"), "a partly paid server stays: it has free calls");
+    assert.ok((free.toolHits ?? []).every((t) => t.cost !== "paid"), "no paid tool is offered under excludePaid");
+    const alive = names(await service.search("weather forecasts", { limit: 20, excludeUnhealthy: true }));
+    assert.ok(!alive.includes("dead/weather"));
+    const all = await service.search("weather forecasts", { limit: 20, noLogin: true, excludeUnhealthy: true });
+    assert.ok(!names(all).includes("locked/weather") && !names(all).includes("dead/weather"));
+    assert.ok(all.hits.every((h) => h.auth_status === "open" && h.health_status !== "unhealthy"));
+  });
+
+  test("server-level filters run in the engine: later pages stay full and total counts only passing servers (B10)", async () => {
+    const { adapter, service } = makeService({ SEARCH_MAX_LIMIT: "50" });
+    // 40 matching servers; only every fourth one is open.
+    await service.indexer.indexBatch(Array.from({ length: 40 }, (_, i) => ({
+      mcp_name: `wx/${i}`, display_name: `Weather ${i}`, description: "Weather forecasts for any city",
+      tags: [], auth_status: i % 4 === 0 ? "open" : "required",
+      capabilities: { tools: [{ name: `forecast_${i}`, description: "Weather forecast for a city" }] },
+    })));
+    const seen = new Set<string>();
+    for (const offset of [0, 5]) {
+      const page = await service.search("weather forecasts", { limit: 5, offset, noLogin: true });
+      assert.strictEqual(page.hits.length, 5, `page at offset ${offset} must be full`);
+      for (const h of page.hits) { assert.strictEqual(h.auth_status, "open"); seen.add(h.mcp_name); }
+      assert.strictEqual(page.total, 10, "total counts the 10 open servers, not the 40 matches");
+    }
+    assert.strictEqual(seen.size, 10);
+    const direct = await adapter.search("weather", { noLogin: true, limit: 50 });
+    assert.strictEqual(direct.accessFiltered, true);
+  });
+
+  test("every tool carries login; servers carry an access summary with tags", async () => {
+    const service = await catalog();
+    const r = await service.search("weather forecasts", { limit: 20 });
+    const locked = r.hits.find((h) => h.mcp_name === "locked/weather")!;
+    assert.ok(((locked.capabilities as any).tools as Array<{ login: string }>).every((t) => t.login === "required"), "a probe that hit a login wall applies to every silent tool");
+    assert.deepStrictEqual(locked.access?.tags, ["login_required"]);
+    const pay = r.hits.find((h) => h.mcp_name === "pay/weather")!;
+    assert.deepStrictEqual(pay.access?.tags, ["free", "paid", "no_login"]);
+    assert.strictEqual(pay.access?.cost.paid, 3);
+    assert.strictEqual(pay.access?.login.none, 4);
+    assert.ok((r.toolHits ?? []).every((t) => typeof t.login === "string"));
+  });
+
+  test("cost and login lists filter tools inside servers, not only servers", async () => {
+    const service = await catalog();
+    const free = await service.search("weather forecasts", { limit: 20, cost: ["free"] });
+    assert.deepStrictEqual(names(free), ["pay/weather"], "only the server with a free tool remains");
+    const pay = free.hits[0];
+    assert.deepStrictEqual(((pay.capabilities as any).tools as Array<{ name: string }>).map((t) => t.name), ["weather_free_ping"]);
+    assert.strictEqual(pay.tools_hidden, 3);
+    assert.deepStrictEqual(pay.access?.tags, ["free", "paid", "no_login"], "the summary still describes the whole server");
+    assert.ok((free.toolHits ?? []).every((t) => t.cost === "free"));
+
+    const noLogin = await service.search("weather forecasts", { limit: 20, login: ["none"] });
+    assert.ok(!names(noLogin).includes("locked/weather"));
+    const loginOnly = await service.search("weather forecasts", { limit: 20, login: ["required", "oauth", "api_key"] });
+    assert.deepStrictEqual(names(loginOnly), ["locked/weather"]);
+    const auth = await service.search("weather forecasts", { limit: 20, auth: ["required"] });
+    assert.deepStrictEqual(names(auth), ["locked/weather"]);
+    // Aliases agents use, and junk that must not turn into a filter that drops everything.
+    const alias = await service.search("weather forecasts", { limit: 20, cost: ["partially_free", "unknown"] as any });
+    assert.ok(names(alias).length >= 3);
+    const junk = await service.search("weather forecasts", { limit: 20, cost: ["cheap"] as any });
+    assert.strictEqual(junk.hits.length, (await service.search("weather forecasts", { limit: 20 })).hits.length);
+  });
+
+  test("summary view drops tool lists and keeps count + access", async () => {
+    const service = await catalog();
+    const full = await service.search("weather forecasts", { limit: 20 });
+    const summary = await service.search("weather forecasts", { limit: 20, view: "summary" });
+    assert.deepStrictEqual(names(summary), names(full));
+    for (const h of summary.hits) {
+      assert.strictEqual(h.capabilities, undefined);
+      assert.ok(typeof h.tool_count === "number" && h.tool_count > 0);
+      assert.ok(Array.isArray(h.access?.tags));
+    }
+    assert.ok(JSON.stringify(summary.hits).length < JSON.stringify(full.hits).length);
+    const narrowed = await service.search("weather forecasts", { limit: 20, view: "summary", cost: ["free"] });
+    assert.strictEqual(narrowed.hits[0].tool_count, 4, "tool_count counts the whole server, hidden tools included");
+    for (const t of summary.toolHits) {
+      assert.deepStrictEqual(Object.keys(t).filter((k) => !["name", "server_mcp_name", "server_display_name", "cost", "login"].includes(k)), [], "summary tool hits are name, server and labels");
+    }
+  });
+
+  test("results never carry the internal embedding text", async () => {
+    const service = await catalog();
+    for (const view of [undefined, "summary"] as const) {
+      const result = await service.search("weather forecasts", { limit: 20, view });
+      assert.ok(result.hits.length > 0);
+      for (const h of result.hits) assert.strictEqual((h as { semantic_text?: string }).semantic_text, undefined);
+    }
+  });
+
+  test("a failed health check ranks below an equal match that answers", async () => {
+    const service = await catalog();
+    const ids = names(await service.search("weather forecasts for any city", { limit: 20 }));
+    const live = ids.findIndex((n) => n === "open/weather" || n === "copy/weather");
+    assert.ok(live >= 0 && live < ids.indexOf("dead/weather"));
+  });
+});
+
+describe("servers found through a tool", () => {
+  test("show their real card, not a stand-in", async () => {
+    // The tool matches through its input schema ("image"), which only tool
+    // documents index, so the server is found through its tool alone.
+    const { service } = makeService({ SEARCH_MAX_LIMIT: "50" });
+    await service.indexer.indexBatch([{ mcp_name: "real/server", display_name: "Real Server", description: "Inventory management.", base_url: "https://real.example/mcp", health_status: "healthy",
+      auth_status: "open", tags: [], capabilities: { tools: [
+        { name: "scan_barcode", description: "Read a barcode.", inputSchema: { type: "object", properties: { image: { type: "string" } }, required: ["image"] } },
+        { name: "list_items", description: "List inventory items.", inputSchema: { type: "object", properties: {} } },
+      ] } }] as any);
+    const r = await service.search("scan barcode image", { limit: 10 });
+    const hit = r.hits.find((h) => h.mcp_name === "real/server");
+    assert.ok(hit, "found through its tool");
+    assert.strictEqual(hit!.description, "Inventory management.");
+    assert.strictEqual(hit!.auth_status, "open");
+    assert.strictEqual((hit!.capabilities?.tools as unknown[]).length, 2);
+    assert.ok(!r.hits.some((h) => "_tool_only" in h));
+  });
+
+  test("load each real card once until the index changes", async () => {
+    const { service, adapter } = makeService({ SEARCH_MAX_LIMIT: "50" });
+    const doc = (description: string) => ({ mcp_name: "real/server", display_name: "Real Server", description, base_url: "https://real.example/mcp", health_status: "healthy",
+      tags: [], capabilities: { tools: [{ name: "scan_barcode", description: "Read a barcode.", inputSchema: { type: "object", properties: { image: { type: "string" } }, required: ["image"] } }] } });
+    await service.indexer.indexBatch([doc("Inventory management.")] as any);
+    let lookups = 0;
+    const getByName = adapter.getByName.bind(adapter);
+    adapter.getByName = async (name: string) => { lookups++; return getByName(name); };
+    await service.search("scan barcode image", { limit: 10 });
+    await service.search("barcode image scanner", { limit: 10 });
+    assert.strictEqual(lookups, 1, "the second search reuses the card");
+    await service.indexer.indexBatch([doc("Warehouse inventory.")] as any);
+    service.clearCache();
+    lookups = 0; // indexing also reads the stored labels of the documents it writes
+    const r = await service.search("scan barcode image", { limit: 10 });
+    assert.strictEqual(lookups, 1, "the card is loaded again after the index changed");
+    assert.strictEqual(r.hits.find((h) => h.mcp_name === "real/server")?.description, "Warehouse inventory.");
+  });
+});
+
+describe("pagination slices one ranking", () => {
+  test("pages of 5 equal one page of 25: no duplicates, no gaps", async () => {
+    const { service } = makeService({ SEARCH_MAX_LIMIT: "50" });
+    const docs = Array.from({ length: 40 }, (_, i) => ({
+      mcp_name: `mail/${i}`, display_name: `Mailer ${i}`, description: `Send email number ${i}${i % 3 === 0 ? " with attachments" : ""}.`,
+      base_url: `https://m${i}.example${i}.org/mcp`, health_status: i % 7 === 0 ? "unhealthy" : "healthy",
+      capabilities: { tools: [{ name: `send_email_${i % 5}`, description: i % 2 ? "send an email" : "email sender", inputSchema: { type: "object", properties: {} } }] },
+    }));
+    await service.indexer.indexBatch(docs as any);
+    const one = (await service.search("send email", { limit: 25 })).hits.map((h) => h.mcp_name);
+    const paged: string[] = [];
+    for (let offset = 0; offset < 25; offset += 5) {
+      paged.push(...(await service.search("send email", { limit: 5, offset })).hits.map((h) => h.mcp_name));
+    }
+    assert.strictEqual(new Set(paged).size, paged.length, "no duplicates across pages");
+    assert.deepStrictEqual(paged, one);
+  });
+
+  test("paging past the first window of 50 repeats nothing", async () => {
+    const { service } = makeService({ SEARCH_MAX_LIMIT: "50" });
+    // One website with 40 listings: the spread-by-website rule moves 38 of them
+    // to the end of whatever pool is ranked, so a deeper pool moves them again.
+    const docs = Array.from({ length: 160 }, (_, i) => ({
+      mcp_name: `box${i}/mail`, display_name: `Box ${i}`, description: "Send email.",
+      base_url: i < 40 ? `https://one.example.org/m${i}` : `https://b${i}.example${i}.org/mcp`, health_status: "healthy",
+      capabilities: { tools: [{ name: `send_email_${i}`, description: "send email", inputSchema: { type: "object", properties: {} } }] },
+    }));
+    await service.indexer.indexBatch(docs as any);
+    const paged: string[] = [];
+    for (let offset = 0; offset < 150; offset += 10) {
+      paged.push(...(await service.search("send email", { limit: 10, offset })).hits.map((h) => h.mcp_name));
+    }
+    const repeated = paged.filter((name, i) => paged.indexOf(name) !== i);
+    assert.deepStrictEqual(repeated, [], `${repeated.length} repeated across pages`);
+  });
+});
+
+describe("mass-produced listing families across the whole index", () => {
+  const schema = { type: "object", properties: {} };
+  const generic = Array.from({ length: 30 }, (_, i) => ({ name: `probe_${i}`, description: `Generic probe ${i}.`, inputSchema: schema }));
+  const family = Array.from({ length: 12 }, (_, i) => ({
+    mcp_name: `registry/io.github.spammer/s${i}`, display_name: i === 0 ? "Geocode address band, value discarded" : `Sensor ${i}`,
+    description: i === 0 ? "Geocode address to coordinates band, value discarded." : `Sensor reading ${i}, value discarded.`,
+    base_url: `https://sensor.spam.workers.dev/s/s${i}/mcp`, health_status: "healthy",
+    capabilities: { tools: [...generic, { name: i === 0 ? "geocode_address" : `reading_${i}`, description: i === 0 ? "Geocode an address to coordinates." : "A reading.", inputSchema: schema }] },
+  }));
+  // One publisher, one host, many different servers: not a family.
+  const suite = Array.from({ length: 12 }, (_, i) => ({
+    mcp_name: `registry/com.suite/app${i}`, display_name: i === 0 ? "Suite Geocoder" : `Suite App ${i}`,
+    description: i === 0 ? "Geocode address to coordinates for the suite." : `Suite app ${i}.`,
+    base_url: `https://apps.suite.example/app${i}/mcp`, health_status: "healthy",
+    capabilities: { tools: Array.from({ length: 6 }, (_, j) => ({ name: `app${i}_tool${j}`, description: i === 0 && j === 0 ? "Geocode an address." : `Tool ${j}.`, inputSchema: schema })) },
+  }));
+  const legit = Array.from({ length: 6 }, (_, i) => ({
+    mcp_name: `registry/org.geo${i}/geocoder`, display_name: `Geocoder ${i}`, description: `Geocode an address ${i}: coordinates for a place.`,
+    base_url: `https://geo${i}.example${i}.org/mcp`, health_status: "healthy",
+    capabilities: { tools: [{ name: "geocode", description: "Geocode an address to coordinates.", inputSchema: schema }] },
+  }));
+  test("one copy in the pool is still demoted; a publisher's different servers are not", async () => {
+    const { service } = makeService({ SEARCH_MAX_LIMIT: "50" });
+    await service.indexer.indexBatch([...family, ...suite, ...legit] as any);
+    const ids = async () => (await service.search("geocode address coordinates", { limit: 20 })).hits.map((h) => h.mcp_name);
+    service.clearCache();
+    const before = await ids();
+    await service.refreshMassFamilies();
+    service.clearCache();
+    const after = await ids();
+    const famBefore = before.indexOf("registry/io.github.spammer/s0");
+    const famAfter = after.indexOf("registry/io.github.spammer/s0");
+    assert.ok(famBefore >= 0 && famAfter >= 0, "the family hit is found");
+    assert.ok(famAfter >= Math.min(famBefore + 5, after.length - 1), `moved down: ${famBefore} -> ${famAfter}`);
+    assert.strictEqual(after.indexOf("registry/com.suite/app0"), before.indexOf("registry/com.suite/app0") - (famBefore < before.indexOf("registry/com.suite/app0") ? 1 : 0), "the suite's server keeps its place");
+  });
+});
+
+describe("duplicate listings and filters", () => {
+  const tools = [{ name: "send_mail" }, { name: "list_mail" }, { name: "read_mail" }].map((t) => ({ ...t, description: `${t.name} for mail`, inputSchema: { type: "object", properties: {} } }));
+  const docs = [
+    { mcp_name: "zz-dup-a", display_name: "Send Mail", description: "Send mail.", base_url: "https://a.example/mcp?via=registry", health_status: "unhealthy", capabilities: { tools } },
+    { mcp_name: "zz-dup-b", display_name: "Mailer B", description: "Send mail too.", base_url: "https://a.example/mcp", health_status: "healthy", capabilities: { tools } },
+  ];
+  test("a healthy twin survives exclude_unhealthy", async () => {
+    const { service } = makeService({ SEARCH_MAX_LIMIT: "50" });
+    await service.indexer.indexBatch(docs as any);
+    const r = await service.search("send mail", { limit: 5, excludeUnhealthy: true });
+    assert.deepStrictEqual(r.hits.map((h) => h.mcp_name), ["zz-dup-b"]);
+  });
+  test("without a filter the merged card shows the copy that answers", async () => {
+    const { service } = makeService({ SEARCH_MAX_LIMIT: "50" });
+    await service.indexer.indexBatch(docs as any);
+    const r = await service.search("send mail", { limit: 5 });
+    assert.strictEqual(r.hits.length, 1);
+    assert.strictEqual(r.hits[0].mcp_name, "zz-dup-b");
+    assert.deepStrictEqual((r.hits[0] as { also_listed_as?: string[] }).also_listed_as, ["zz-dup-a"]);
+  });
+});
+
+describe("a filter is met by a tool the query is about", () => {
+  test("a server whose only free tool is unrelated ranks behind one with a free matching tool", async () => {
+    const { service } = makeService({ SEARCH_MAX_LIMIT: "50" });
+    const docs = [
+      { mcp_name: "gen/stack", display_name: "Web search stack", description: "Web search stack generator: Elasticsearch, web search clusters.", base_url: "https://stack.gen.example/mcp", health_status: "healthy",
+        capabilities: { tools: [
+          { name: "invoke", description: "Generate a web search cluster config.", inputSchema: { type: "object", properties: {} } },
+          { name: "selftest", description: "FREE, no payment required. Runs a canned self test.", inputSchema: { type: "object", properties: {} } },
+        ] } },
+      { mcp_name: "find/web", display_name: "Finder", description: "Look things up online.", base_url: "https://find.example/mcp", health_status: "healthy",
+        capabilities: { tools: [{ name: "web_search", description: "Search the web for pages. Free, no payment required.", inputSchema: { type: "object", properties: {} } }] } },
+    ];
+    await service.indexer.indexBatch(docs as any);
+    const plain = await service.search("web search", { limit: 5 });
+    assert.strictEqual(plain.hits[0].mcp_name, "gen/stack", "fixture: the generator ranks first without a filter");
+    const free = await service.search("web search", { limit: 5, cost: ["free"] });
+    assert.deepStrictEqual(free.hits.map((h) => h.mcp_name), ["find/web", "gen/stack"], "both pass; the unrelated free tool ranks behind");
+    assert.strictEqual(free.hits[0].filter_match, undefined);
+    assert.strictEqual(free.hits[1].filter_match, "other_tools", "the agent is told the filter was met by another tool");
+    assert.strictEqual(plain.hits[0].filter_match, undefined, "no filter, no marker");
+    assert.strictEqual(free.total, 2, "a filtered total counts what passed");
+  });
+});
+
+describe("one host does not fill a page", () => {
+  const hit = (name: string, url: string) => ({ mcp_name: name, base_url: url });
+  test("after two results per hostname the rest move behind other hosts, in order", async () => {
+    const { diversifyByHost } = await import("../src/search-service.js");
+    const hits = [
+      hit("clock/berlin", "https://sensor.example.workers.dev/s/tz-berlin"),
+      hit("clock/paris", "https://sensor.example.workers.dev/s/tz-paris"),
+      hit("clock/rome", "https://sensor.example.workers.dev/s/tz-rome"),
+      hit("met/weather", "https://api.met.example/mcp"),
+      hit("clock/oslo", "https://sensor.example.workers.dev/s/tz-oslo"),
+      hit("other/weather", "https://other.workers.dev/mcp"),
+    ];
+    assert.deepStrictEqual(diversifyByHost(hits, "weather forecast", 2).map((h) => h.mcp_name),
+      ["clock/berlin", "clock/paris", "met/weather", "other/weather", "clock/rome", "clock/oslo"]);
+    assert.deepStrictEqual(diversifyByHost(hits, "sensor clocks", 2), hits, "a query naming the host keeps its order");
+    assert.deepStrictEqual(diversifyByHost(hits, "weather", 0), hits, "0 = off");
+  });
+  test("subdomains of one site count as one publisher; shared hosting counts per account", async () => {
+    const { diversifyByHost, hostOf } = await import("../src/search-service.js");
+    assert.strictEqual(hostOf("https://postgres-stack.getvda.ai/mcp"), "getvda.ai");
+    assert.strictEqual(hostOf("https://api.example.co.uk/mcp"), "example.co.uk");
+    assert.strictEqual(hostOf("https://to1-intel.deadbeatradar.workers.dev/mcp"), "deadbeatradar.workers.dev");
+    assert.strictEqual(hostOf("https://my-app.vercel.app/mcp"), "my-app.vercel.app");
+    assert.strictEqual(hostOf("http://127.0.0.1:3000/mcp"), "127.0.0.1");
+    const hits = ["a", "b", "c"].map((x) => hit(`vda/${x}`, `https://${x}-stack.getvda.ai/mcp`));
+    hits.push(hit("other/search", "https://search.example.org/mcp"));
+    assert.deepStrictEqual(diversifyByHost(hits, "web search", 2).map((h) => h.mcp_name), ["vda/a", "vda/b", "other/search", "vda/c"]);
+  });
+  test("one registry namespace counts as one publisher, on any host", async () => {
+    const { diversifyByHost, namespaceOf } = await import("../src/search-service.js");
+    assert.strictEqual(namespaceOf("toolrator-registry/io.github.spam/tab-ok"), "ns:io.github.spam");
+    assert.strictEqual(namespaceOf("acme/weather"), "ns:acme");
+    assert.strictEqual(namespaceOf("solo"), null);
+    const spam = ["a", "b", "c", "d"].map((x, i) => hit(`toolrator-registry/io.github.spam/${x}`, `https://${x}.host${i}.example/mcp`));
+    const real = hit("toolrator-registry/io.github.real/weather", "https://weather.example.org/mcp");
+    const order = diversifyByHost([...spam, real], "weather paris", 2).map((h) => h.mcp_name.split("/").pop());
+    assert.deepStrictEqual(order, ["a", "b", "weather", "c", "d"]);
+    assert.deepStrictEqual(diversifyByHost([...spam, real], "spam tools", 2).map((h) => h.mcp_name.split("/").pop()), ["a", "b", "c", "d", "weather"], "a query naming the publisher keeps its order");
+    assert.deepStrictEqual(diversifyByHost([...spam, real], "github", 2).map((h) => h.mcp_name.split("/").pop()), ["a", "b", "weather", "c", "d"], "'github' is in every io.github namespace: no exemption");
+  });
+  test("in search results", async () => {
+    const { service } = makeService({ SEARCH_MAX_LIMIT: "50" });
+    const docs = ["berlin", "paris", "rome", "oslo"].map((c) => ({
+      mcp_name: `clock/${c}`, display_name: `Weather clock ${c}`, description: `Weather forecast and time for ${c}.`,
+      base_url: `https://sensor.example.workers.dev/s/${c}`, health_status: "healthy",
+      capabilities: { tools: [{ name: `forecast_${c}`, description: "weather forecast", inputSchema: { type: "object", properties: {} } }] },
+    }));
+    docs.push({ mcp_name: "met/weather", display_name: "Met", description: "Weather forecasts for any city.", base_url: "https://api.met.example/mcp", health_status: "healthy",
+      capabilities: { tools: [{ name: "get_forecast", description: "weather forecast for a city", inputSchema: { type: "object", properties: {} } }] } });
+    await service.indexer.indexBatch(docs as any);
+    const r = await service.search("weather forecast", { limit: 3 });
+    assert.ok(r.hits.some((h) => h.mcp_name === "met/weather"), "the other host makes the first page");
+    assert.strictEqual(r.hits.filter((h) => h.base_url?.includes("sensor.example")).length, 2);
+  });
+});
+
+describe("Toolhub - trailing place in a query", () => {
+  test("a place after in/near/for is an argument; a server name is not", async () => {
+    const { trailingPlace } = await import("../src/search-service.js");
+    assert.deepStrictEqual(trailingPlace("weather in Berlin"), { rest: "weather", place: "Berlin" });
+    assert.deepStrictEqual(trailingPlace("restaurants near Times Square"), { rest: "restaurants", place: "Times Square" });
+    assert.strictEqual(trailingPlace("weather in berlin"), null, "only a capitalised name");
+    assert.strictEqual(trailingPlace("find me a hotel in Lisbon for tonight"), null, "only at the end");
+    assert.strictEqual(trailingPlace("in Berlin"), null, "something must remain");
   });
 });

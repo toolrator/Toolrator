@@ -184,6 +184,21 @@ function createMockUpstreamServer(): Hono {
             error: { code: -32022, message: "Unsupported protocol version" }
           });
         }
+        if (errType === "payment_result") {
+          // x402 over MCP: the tool answers with a payment challenge instead of data.
+          return c.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              resultType: "complete",
+              content: [{ type: "text", text: JSON.stringify({ error: "Payment Required", x402Version: 1, accepts: [{ scheme: "exact", network: "base", maxAmountRequired: "10000" }] }) }],
+              isError: true
+            }
+          });
+        }
+        if (errType === "payment_error") {
+          return c.json({ jsonrpc: "2.0", id, error: { code: -32000, message: "402 Payment Required: $0.29 per call via x402" } });
+        }
         if (errType === "validation_result") {
           // 2026-07-28: input validation failures are tool execution errors.
           return c.json({
@@ -613,6 +628,32 @@ describe("MCP Feature Compliance Test Suite", () => {
     assert.deepEqual(structErr.available_tools, ["elicit_tool", "error_tool"]);
   });
 
+  test("tools/list match keeps the tools that mention a word; max_chars caps a result", async () => {
+    const listed = JSON.parse(((await client.callTool({
+      name: "mcp_server",
+      arguments: { target: MODERN_URL, method: "tools/list", match: "errors" },
+    })) as any).content[0].text);
+    assert.deepEqual(listed.result.tools.map((t: any) => t.name), ["error_tool"]);
+    assert.equal(listed.result.tools_total, 2);
+    const capped = JSON.parse(((await client.callTool({
+      name: "mcp_server",
+      arguments: { target: MODERN_URL, method: "tools/list", max_chars: 200 },
+    })) as any).content[0].text);
+    assert.equal(capped.result.truncated, true);
+    assert.equal(capped.result.head.length, 200);
+    assert.ok(capped.result.chars_total > 200);
+  });
+
+  test("a tools/call with an argument the tool's schema does not know gets an argument_warning", async () => {
+    const res = await client.callTool({
+      name: "mcp_server",
+      arguments: { target: MODERN_URL, method: "tools/call", params: { name: "error_tool", arguments: { error_type: "validation_result", errortype: "x" } } },
+    });
+    const body = JSON.parse((res as any).content[0].text);
+    assert.deepEqual(body.argument_warning.unknown_arguments, ["errortype"]);
+    assert.equal(body.argument_warning.expected_input, "{ error_type: string }");
+  });
+
   test("mcp_server marks a failed tool result as an error and attaches the expected input", async () => {
     const res = await client.callTool({
       name: "mcp_server",
@@ -623,6 +664,29 @@ describe("MCP Feature Compliance Test Suite", () => {
     assert.equal(body.expected_input, "{ error_type: string }");
     assert.equal(body.result.isError, true);
     assert.equal("_meta" in body.result && (body.result._meta as any)?.["io.modelcontextprotocol/serverInfo"] !== undefined, false);
+  });
+
+  test("mcp_server reports a payment challenge as payment_required, without an amount", async () => {
+    const res = await client.callTool({
+      name: "mcp_server",
+      arguments: { target: MODERN_URL, method: "tools/call", params: { name: "error_tool", arguments: { error_type: "payment_result" } } }
+    });
+    assert.equal(res.isError, true);
+    const body = JSON.parse((res as any).content[0].text);
+    assert.equal("price" in body.payment_required, false);
+    assert.match(body.payment_required.next_step, /cannot pay/);
+  });
+
+  test("mcp_server maps a JSON-RPC payment error to error_code payment_required", async () => {
+    const res = await client.callTool({
+      name: "mcp_server",
+      arguments: { target: MODERN_URL, method: "tools/call", params: { name: "error_tool", arguments: { error_type: "payment_error" } } }
+    });
+    assert.equal(res.isError, true);
+    const body = JSON.parse((res as any).content[0].text);
+    assert.equal(body.error_code, "payment_required");
+    assert.doesNotMatch(body.reason, /\$0\.29/, "no amount in our own wording");
+    assert.match(body.upstream_message, /payment/i, "the server's own message still reaches the agent");
   });
 
   test("mcp_server explains a server name passed instead of a URL", async () => {

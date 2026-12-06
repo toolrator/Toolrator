@@ -11,6 +11,9 @@
 import type {
   EmbeddingMeta,
   IndexListEntry,
+  LabelStore,
+  BackfillLease,
+  LabelToolDoc,
   SearchAdapter,
   SearchDocument,
   SearchHit,
@@ -26,7 +29,7 @@ export interface MemorySearchAdapterOptions {
   toolIndexEnabled?: boolean;
 }
 
-export class MemorySearchAdapter implements SearchAdapter {
+export class MemorySearchAdapter implements SearchAdapter, LabelStore {
   readonly toolIndexEnabled: boolean;
   readonly vectorSearchEnabled = false;
   private documents = new Map<string, SearchDocument>();
@@ -39,6 +42,51 @@ export class MemorySearchAdapter implements SearchAdapter {
 
   async health(): Promise<boolean> {
     return true;
+  }
+
+  // Label backfill (LabelStore): partial updates that leave every other field (vectors included) alone.
+  private backfillLease: BackfillLease | null = null;
+  async readBackfillLease(): Promise<BackfillLease | null> { return this.backfillLease ? { ...this.backfillLease } : null; }
+  async writeBackfillLease(lease: BackfillLease): Promise<void> { this.backfillLease = { ...lease }; }
+  async clearBackfillLease(): Promise<void> { this.backfillLease = null; }
+  async labelServerCount(): Promise<number> { return this.documents.size; }
+  async listServersForLabeling(offset: number, limit: number): Promise<SearchDocument[]> {
+    return [...this.documents.values()].slice(offset, offset + limit).map((d) => structuredClone(d));
+  }
+  async listToolDocsForLabeling(mcpNames: string[]): Promise<LabelToolDoc[]> {
+    const want = new Set(mcpNames.map((n) => n.toLowerCase()));
+    return [...this.toolDocuments.values()]
+      .filter((t) => want.has(t.server_mcp_name.toLowerCase()))
+      .map((t) => ({ id: t.id, server_mcp_name: t.server_mcp_name, tool_name: t.tool_name, tool_description: t.tool_description, compact_schema: t.compact_schema, decided: structuredClone((t as { decided?: unknown }).decided) }));
+  }
+  async patchServerCapabilities(items: Array<{ mcp_name: string; capabilities: Record<string, unknown>; expectHash?: string }>): Promise<{ written: number; skipped: number; failed: number }> {
+    let written = 0, skipped = 0;
+    for (const item of items) {
+      const doc = this.documents.get(item.mcp_name.toLowerCase()) ?? this.documents.get(item.mcp_name);
+      if (!doc) { skipped++; continue; }
+      if (item.expectHash !== undefined && doc.content_hash !== item.expectHash) { skipped++; continue; }
+      doc.capabilities = structuredClone(item.capabilities);
+      written++;
+    }
+    return { written, skipped, failed: 0 };
+  }
+  async patchToolDecided(items: Array<{ id: string; decided: object | null }>): Promise<{ written: number; failed: number }> {
+    let written = 0;
+    for (const item of items) {
+      const doc = this.toolDocuments.get(item.id);
+      if (!doc) continue; // never creates a document
+      if (item.decided === null) delete doc.decided; else doc.decided = structuredClone(item.decided) as unknown as NonNullable<ToolDocument["decided"]>;
+      written++;
+    }
+    return { written, failed: 0 };
+  }
+  async readVectors(kind: "servers" | "tools", ids: string[]): Promise<Map<string, number[] | null>> {
+    const out = new Map<string, number[] | null>();
+    for (const id of ids) {
+      const doc = kind === "tools" ? this.toolDocuments.get(id) : [...this.documents.values()].find((d) => d.mcp_name === id);
+      out.set(id, (doc as { _vectors?: { default?: number[] } } | undefined)?._vectors?.default ?? null);
+    }
+    return out;
   }
 
   async search(query: string, options?: SearchOptions): Promise<SearchResult> {
@@ -81,7 +129,8 @@ export class MemorySearchAdapter implements SearchAdapter {
 
     const processingTimeMs = performance.now() - t0;
 
-    return { hits, total, offset, limit, processingTimeMs, facets };
+    const accessFiltered = !!(options?.excludeUnhealthy || options?.noLogin || options?.auth?.length);
+    return { hits, total, offset, limit, processingTimeMs, facets, ...(accessFiltered ? { accessFiltered } : {}) };
   }
 
   async getByName(mcpName: string): Promise<SearchDocument | null> {
@@ -156,6 +205,13 @@ export class MemorySearchAdapter implements SearchAdapter {
     for (const id of ids) this.toolDocuments.delete(id);
   }
 
+  async listToolIdsByServers(mcpNames: string[]): Promise<string[]> {
+    const keys = new Set(mcpNames.map((name) => name.toLowerCase()));
+    return [...this.toolDocuments.values()]
+      .filter((doc) => keys.has(doc.server_mcp_name.toLowerCase()))
+      .map((doc) => doc.id);
+  }
+
   async searchTools(query: string, options?: ToolSearchOptions): Promise<ToolSearchResult> {
     const t0 = performance.now();
     const limit = options?.limit ?? 20;
@@ -208,6 +264,10 @@ export class MemorySearchAdapter implements SearchAdapter {
 
   async getAllToolDocuments(): Promise<ToolDocument[]> {
     return [...this.toolDocuments.values()];
+  }
+
+  async listEndpoints(): Promise<Array<{ mcp_name: string; base_url?: string }>> {
+    return [...this.documents.values()].map((doc) => ({ mcp_name: doc.mcp_name, base_url: doc.base_url }));
   }
 
   async getIndexList(): Promise<IndexListEntry[]> {
@@ -340,6 +400,13 @@ function applyFilters(
 ): SearchDocument[] {
   let result = items;
 
+
+  if (options?.excludeUnhealthy) result = result.filter((doc) => doc.health_status !== "unhealthy");
+  if (options?.noLogin) result = result.filter((doc) => doc.auth_status === "open");
+  if (options?.auth && options.auth.length > 0) {
+    const allowed = new Set(options.auth);
+    result = result.filter((doc) => allowed.has(doc.auth_status ?? "unknown"));
+  }
 
   if (options?.provider) {
     const p = options.provider.toLowerCase();

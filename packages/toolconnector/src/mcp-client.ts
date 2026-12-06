@@ -3,6 +3,7 @@ import type { Logger } from "./config.js";
 import { TOOLCONNECTOR_VERSION } from "./config.js";
 import { OAuthStore, maskToken } from "./oauth-store.js";
 import { buildSdkProvider } from "./oauth-client.js";
+import { HostKeyStore } from "./host-keys.js";
 import { z } from "zod";
 
 export interface CacheEntry<T> {
@@ -183,6 +184,34 @@ export interface McpConnectOptions {
    * side-channel headers without coupling the caller to the transport internals.
    */
   onResponseHeaders?: (headers: Headers) => void;
+  /**
+   * Follow redirects only within the target's own origin. Set whenever headers
+   * that may carry a key are attached: fetch would otherwise pass a custom key
+   * header (x-api-key, …) on to whatever host a redirect names.
+   */
+  sameOriginRedirectsOnly?: boolean;
+}
+
+/** fetch that follows redirects only inside the first request's origin. */
+export function sameOriginFetch(base: typeof fetch = fetch): typeof fetch {
+  return (async (input: any, init?: any) => {
+    let url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    const origin = url.origin;
+    for (let hop = 0; hop <= 5; hop++) {
+      const res = await base(url.href, { ...init, redirect: "manual" });
+      if (res.status < 300 || res.status >= 400 || !res.headers.get("location")) return res;
+      const next = new URL(res.headers.get("location")!, url);
+      if (next.origin !== origin) {
+        throw new Error(`Redirect to another host (${next.host}) refused: headers for ${url.host}, such as a saved key, are never sent elsewhere`);
+      }
+      url = next;
+      // 303 (and 301/302 for a POST, as browsers do) switch to GET without a body.
+      if (res.status === 303 || ((res.status === 301 || res.status === 302) && init?.method === "POST")) {
+        init = { ...init, method: "GET", body: undefined };
+      }
+    }
+    throw new Error("Too many redirects");
+  }) as typeof fetch;
 }
 
 export interface ConnectedMcpClient {
@@ -221,10 +250,11 @@ export async function connectMcpClient(
 ): Promise<ConnectedMcpClient> {
   const parsed = validateUrl(url);
 
+  const baseFetch = opts.sameOriginRedirectsOnly ? sameOriginFetch() : fetch;
   const fetchImpl = opts.onResponseHeaders
     ? // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (async (input: any, init?: any) => {
-        const res = await fetch(input, init);
+        const res = await baseFetch(input, init);
         try {
           opts.onResponseHeaders?.(res.headers);
         } catch {
@@ -232,7 +262,7 @@ export async function connectMcpClient(
         }
         return res;
       })
-    : undefined;
+    : opts.sameOriginRedirectsOnly ? baseFetch : undefined;
 
   const requestInit = opts.headers ? { headers: opts.headers } : undefined;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -328,12 +358,28 @@ export async function connectMcpClient(
 export class ExternalMcpClient {
   private readonly logger: Logger;
   private readonly oauthStore: OAuthStore | null;
+  private readonly hostKeys: HostKeyStore | null;
+
+  // Retry-After of the latest exchange with a server: the SDK's errors do not carry it.
+  private readonly retryAfterByUrl = new Map<string, string>();
+
+  /** The Retry-After header the last request to this server was answered with. */
+  retryAfter(url: string): string | undefined {
+    return this.retryAfterByUrl.get(url);
+  }
 
   constructor(logger: Logger, configDir?: string) {
     this.logger = logger;
     // OAuth store is optional: when no configDir is provided (tests), the
     // OAuth path is inert and behavior matches pre-OAuth versions.
     this.oauthStore = configDir ? new OAuthStore(configDir) : null;
+    this.hostKeys = configDir ? new HostKeyStore(configDir) : null;
+  }
+
+  /** The header a saved key would be sent in for this URL (never the value). */
+  savedKeyFor(url: string): { host: string; header: string } | undefined {
+    const k = this.hostKeys?.forUrl(url);
+    return k ? { host: k.host, header: k.header } : undefined;
   }
 
   /**
@@ -345,13 +391,32 @@ export class ExternalMcpClient {
   private async connectOpts(
     url: string,
     headers?: Record<string, string>,
-  ): Promise<{ headers?: Record<string, string>; authProvider?: unknown }> {
-    if (headers && Object.keys(headers).length > 0) return { headers };
+  ): Promise<{ headers?: Record<string, string>; authProvider?: unknown; sameOriginRedirectsOnly?: boolean }> {
+    // A key the user saved for exactly this host; the caller has made sure the
+    // agent did not send the same header itself.
+    const saved = this.hostKeys?.forUrl(url);
+    if (saved) {
+      this.logger.debug(`Using the key saved for ${saved.host} (header ${saved.header})`);
+      return { headers: { ...(headers ?? {}), [saved.header]: saved.value }, sameOriginRedirectsOnly: true };
+    }
+    if (headers && Object.keys(headers).length > 0) return { headers, sameOriginRedirectsOnly: true };
     if (!this.oauthStore) return {};
     const entry = await this.oauthStore.findEntry(undefined, url);
     if (!entry?.tokens?.access_token) return {};
     this.logger.debug(`Using stored OAuth token for ${url} (${maskToken(entry.tokens.access_token)})`);
     return { authProvider: buildSdkProvider({ store: this.oauthStore, logger: this.logger, target: url }) };
+  }
+
+  /** Connect options that also note a Retry-After header, so an error can say how long to wait. */
+  private watched(url: string, opts: McpConnectOptions): McpConnectOptions {
+    this.retryAfterByUrl.delete(url);
+    return {
+      ...opts,
+      onResponseHeaders: (res) => {
+        const wait = res.get("retry-after");
+        if (wait) this.retryAfterByUrl.set(url, wait);
+      },
+    };
   }
 
   /** Execute a tool on an external MCP server (live). */
@@ -363,7 +428,7 @@ export class ExternalMcpClient {
     inputResponses?: Record<string, unknown>,
     headers?: Record<string, string>,
   ): Promise<unknown> {
-    const conn = await connectMcpClient(url, this.logger, await this.connectOpts(url, headers));
+    const conn = await connectMcpClient(url, this.logger, this.watched(url, await this.connectOpts(url, headers)));
     try {
       return await conn.client.request(
         {
@@ -400,7 +465,7 @@ export class ExternalMcpClient {
     params: Record<string, unknown>,
     headers?: Record<string, string>,
   ): Promise<unknown> {
-    const conn = await connectMcpClient(url, this.logger, await this.connectOpts(url, headers));
+    const conn = await connectMcpClient(url, this.logger, this.watched(url, await this.connectOpts(url, headers)));
     try {
       const clientAny = conn.client as any;
       if (typeof clientAny._requestWithSchemaViaCodec === "function") {
@@ -443,9 +508,33 @@ export class ExternalMcpClient {
       return cached;
     }
 
-    const conn = await connectMcpClient(url, this.logger, connectOpts);
+    const conn = await connectMcpClient(url, this.logger, this.watched(url, connectOpts));
     try {
-      const res = await list(conn.client);
+      let res: unknown;
+      try {
+        res = await list(conn.client);
+      } catch (err) {
+        // The SDK checks the answer's shape strictly. A server that leaves out a field
+        // such as ttlMs/cacheScope still sent a usable list: ask again without the check
+        // and pass it on, like any other answer of this passthrough.
+        const message = err instanceof Error ? err.message : String(err);
+        const clientAny = conn.client as any;
+        if (!message.startsWith(`Invalid result for ${kind}/list`) || typeof clientAny._requestWithSchemaViaCodec !== "function") throw err;
+        this.logger.debug(`${kind}/list from ${url} failed the strict check; using the answer as sent`);
+        // The check sits in the wire codec (per method name), so a looser schema alone does
+        // not help: wrap the codec and accept an answer that still carries the list.
+        const codec = clientAny._negotiatedWireCodec();
+        const lenient = Object.create(codec);
+        lenient.decodeResult = (method: string, raw: unknown) => {
+          const decoded = codec.decodeResult(method, raw);
+          if (decoded?.kind !== "invalid" || !raw || typeof raw !== "object" || Array.isArray(raw)) return decoded;
+          const body = raw as Record<string, unknown>;
+          if (!Array.isArray(body[kind]) || (body.resultType !== undefined && body.resultType !== "complete")) return decoded;
+          const { resultType: _ignored, ...result } = body;
+          return { kind: "complete", result };
+        };
+        res = await clientAny._requestWithSchemaViaCodec(lenient, { method: `${kind}/list`, params: {} }, z.any());
+      }
       const ttlMs = (res as any).ttlMs;
       if (typeof ttlMs === "number" && ttlMs > 0) {
         mcpCache.set(cacheKey, res, ttlMs);
@@ -458,7 +547,7 @@ export class ExternalMcpClient {
 
   /** Read the contents of a specific resource from an external MCP server. */
   async readResource(url: string, uri: string, headers?: Record<string, string>): Promise<unknown> {
-    const conn = await connectMcpClient(url, this.logger, await this.connectOpts(url, headers));
+    const conn = await connectMcpClient(url, this.logger, this.watched(url, await this.connectOpts(url, headers)));
     try {
       return await conn.client.readResource({ uri });
     } finally {
@@ -473,7 +562,7 @@ export class ExternalMcpClient {
     args?: Record<string, string>,
     headers?: Record<string, string>,
   ): Promise<unknown> {
-    const conn = await connectMcpClient(url, this.logger, await this.connectOpts(url, headers));
+    const conn = await connectMcpClient(url, this.logger, this.watched(url, await this.connectOpts(url, headers)));
     try {
       return await conn.client.getPrompt({ name, arguments: args });
     } finally {

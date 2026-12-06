@@ -8,20 +8,59 @@ Package versions are independent; each version heading identifies its package an
 
 ## [Unreleased]
 
+### Added
+
+- **Toolhub:** discovery states whether a call costs money. Every tool carries `cost` (`free` | `paid` | `partly_paid` | `unknown`) with `payment` (`x402`, `credits`) and `cost_source` when its publisher states them; servers carry a roll-up (`paid` only when every tool is). No amounts: prices vary, so none are extracted or returned. Only unambiguous statements count, and silence is `unknown`, never `free`. Measured on ~11.5k real tool descriptions.
+- **Toolhub:** `exclude_paid`, `no_login` and `exclude_unhealthy` search filters; identical tool sets listed under several ids are returned once with `also_listed_as`; a failed health check lowers the rank (login status does not).
+- **CI:** secret scan (gitleaks, pinned and checksum-verified) on pushes, pull requests and weekly over the whole history.
+
 ### Fixed
 
 - **Toolhub:** semantic search has a time budget (`TOOLHUB_SEMANTIC_BUDGET_MS`, default 2000) with a lexical fallback, and the embedding model loads at startup.
 - **Toolhub:** ONNX Runtime's CPU memory arena is off by default (`TOOLHUB_ONNX_MEM_ARENA=on` restores it). It held several GB after bulk indexing. `TOOLHUB_ONNX_THREADS` now applies to the node backend (it only set the wasm backend before).
-- **Toolhub, Toolpanel:** lockfiles refreshed to hono 4.13.23 and @hono/node-server 2.1.11 (Toolpanel also zod 4.6.7).
+- **Toolhub, Toolpanel:** lockfiles refreshed to hono 4.13.23 and @hono/node-server 2.1.11 (Toolpanel also zod 4.6.7); development dependencies updated.
 
 ### Changed
 
 - **Toolhub:** indexing swaps retain the active index on failure; embedding requests use bounded chunks, pooling, and retry handling.
 - **Toolhub:** transient Meilisearch failures (408/429/5xx, network resets) on search are retried with backoff before failing; the local embedding path streams chunk pooling (halves peak memory on full-catalog reindexes) and yields between batches so `/health` stays responsive during long embedding jobs.
-- Refreshed Toolhub's Hono lockfile to the patched release.
 - Baseline-update workflows check out `main` and rebase before pushing their generated changes.
 - Toolhub bounds search/cache work and concurrent index mutations, improves service-name matching, and isolates custom catalogs' tool indexes and embedding metadata.
 - Contributor setup commands, branch links, and user-facing npm commands now use the current public layout and `@latest` where appropriate.
+
+## [`@toolrator/toolconnector` 0.5.0](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.5.0) - 2026-12-06
+
+Agents get a plain answer to "can I call this, and what does it need first?", can reach a website by its name, and never see your keys. Nothing about your calls is shared unless you say yes.
+
+### Added
+
+- **Sharing call outcomes is opt-in, asked once.** The user is asked in the app's own form (MCP elicitation) or, when the app has none, through the agent (`question_for_user` in the first search answer; the answer goes back via `manage_auth { action: "data_sharing", answer }`). Nothing is sent before a yes, search never waits for the answer, and `TOOLRATOR_TELEMETRY=on|off` in the client config counts as an answer. With a yes: the server URL from the search result, tool name, outcome class, rank, the search words cleaned on the device, and a random install id replaced every 30 days. Never arguments, results, credentials or any other URL. Shutdown flushes pending reports (at most 1.5 s).
+- **One `before_call` line per tool** in search results: what it needs first (a sign-in, a key, a payment the connector cannot make), whether it only reads, where that is known from, and how your own last call went. Results also carry `signed_in_here`, `last_checked`, `also_listed_as`, `more_results` + `next_offset` and a `how_to_use` line.
+- **A website name works as a target.** `mcp_server { target: "allbirds.com" }` looks up the MCP server the domain itself announces (`origin: "announced_by_domain"`); a domain without one answers `server_not_found`.
+- **Keys are saved by the user, not pasted into chat.** `npx -y @toolrator/toolconnector key set <host> [header]` stores a key per host (file mode 0600); it is sent only to that host, and cross-host redirects are refused. `key list` and `key remove` manage them.
+- **Optional confirmation before acting.** `TOOLRATOR_CONFIRM_WRITES=on` makes calls of tools not marked read-only wait for the user's allow in the app's form. Off by default.
+- **Local call memory** (`call-outcomes.json`, never sent anywhere): after a payment challenge or a login wall, the next search says so and the filters honour it.
+- Search shortcuts `cost`, `login`, `exclude_paid`, `exclude_unhealthy` and `where`.
+- `mcpName` in the package, for the official MCP registry.
+
+### Changed
+
+- **Breaking for agents:** search results no longer carry separate `auth`, `cost` and `verified` fields; `before_call` replaces them. The `no_login` and `auth` search inputs are replaced by `login: ["none"]`, and `total` by `more_results`. Old inputs are refused with what to write instead.
+- Every result says where its target came from (`origin`); the fixed warning sentence on every answer is gone. Text from other servers is kept in marked fields, never inside the connector's own sentences.
+- Payment demands are reported as `payment_required`, not as a server error; inputs that only carry a payment (x402-style) are not shown as normal arguments.
+- Logins to other servers ask for that server's own scopes, not Toolrator's, and warn up front when its authorization server may not accept this connector (it identifies itself with a client ID metadata document; servers that only allow dynamic client registration do not work yet).
+- MCP client and server SDKs upgraded to 2.4.0.
+
+### Fixed
+
+- A server whose `tools/list` answer leaves out the optional caching fields could not be listed at all. The list now comes through; an answer that really breaks the protocol is named as such instead of "the server answered with an error".
+- `manage_auth` refuses unknown inputs with a clear message instead of ignoring them.
+- The help text for answering a waiting task asks for the user's answers, as the MCP spec says, not a status.
+
+### Known limits
+
+- The connector cannot pay: tools that require a payment (for example x402) are found and labelled, but not called.
+- Search does not wait for the data question; a user who never answers shares nothing.
 
 ## [`@toolrator/toolconnector` 0.4.5](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.4.5) - 2026-11-28
 

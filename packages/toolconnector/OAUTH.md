@@ -136,6 +136,14 @@ and grant types. Consequences:
 - Public clients authenticate nothing at the token endpoint
   (`token_endpoint_auth_method: "none"`); PKCE + `redirect_uri` exact-match
   carry the proof.
+- **Other servers' logins only work where their AS accepts CIMD.** An AS that
+  does not advertise `client_id_metadata_document_supported: true` may reject
+  this `client_id`; `start_oauth` then still runs, but its instructions carry
+  a note that the login may not work. Servers that only offer Dynamic Client
+  Registration are not supported yet.
+- **Scopes:** for the Toolrator cloud, the Toolrator scopes below; for any
+  other server, the scopes it publishes in its Protected Resource Metadata
+  (`scopes_supported`), or none.
 
 ---
 
@@ -147,7 +155,10 @@ and grant types. Consequences:
 - Receive **delegated, scoped access**: the toolrator.org consent screen shows
   exactly which scopes (`profile:read`, `engines:read`, `engines:write`,
   `servers:read`, `servers:write`, `searchconfigs:write`) are granted, and the
-  user approves or denies.
+  user approves or denies. A plain `start_oauth` asks for the read-only set
+  (`profile:read`, `engines:read`, `servers:read`); write scopes such as
+  `engines:write` are requested only when the user asks for a change, so the
+  consent screen is where a human approves them.
 - Keep the session alive via rotating refresh tokens; revoke everything with
   `manage_auth action: "oauth_logout"` (local removal) or by revoking at the AS.
 - Have tokens attached automatically to MCP calls — the transport refreshes on

@@ -17,11 +17,14 @@ import {
 } from "./stale-schema.js";
 import { ExternalMcpClient } from "./mcp-client.js";
 import { SUPPORTED_PROTOCOL_VERSIONS, installInitializeNegotiation } from "./protocol.js";
-import { TelemetryClient, telemetryEnabledFromEnv } from "./telemetry.js";
+import { TelemetryClient } from "./telemetry.js";
+import { UsageReporter } from "./usage-reporter.js";
+import { DataSharing } from "./data-sharing.js";
 import { registerAllTools } from "./tools.js";
 import {
   loadSearchConfig,
   validateSearchEngines,
+  restrictRemoteEngines,
   type EffectiveSearchConfig,
   type SearchEngineConfig,
 } from "./search-config.js";
@@ -230,13 +233,25 @@ async function main(): Promise<void> {
   // 4. Create MCP server
   const server = createConnectorServer();
 
-  // Optional aggregate usage: fixed name/action/ok only (see telemetry.ts for the
-  // privacy + abuse rules). Best-effort batches to the upstream usage
-  // endpoint; explicit opt-in: TOOLRATOR_TELEMETRY=on.
+  // Data sharing is opt-in: nothing below sends anything before the user said
+  // yes (asked on the first search, or TOOLRATOR_TELEMETRY=on/off in the client
+  // config). See data-sharing.ts.
+  const sharing = new DataSharing({ configDir: config.configDir, envValue: process.env.TOOLRATOR_TELEMETRY });
+
+  // Aggregate counts: fixed name/action/ok only (see telemetry.ts).
   const telemetry = new TelemetryClient({
     endpoint: new URL("/api/usage/events", resolvedDefaultBaseUrl).toString(),
-    enabled: telemetryEnabledFromEnv(process.env.TOOLRATOR_TELEMETRY),
+    enabled: () => sharing.enabled,
     version: TOOLCONNECTOR_VERSION,
+    logger,
+  });
+
+  // Call outcomes for search ranking: only servers found through search; see usage-reporter.ts.
+  const usage = new UsageReporter({
+    endpoint: new URL("/api/usage/outcomes", resolvedDefaultBaseUrl).toString(),
+    enabled: () => sharing.enabled,
+    version: TOOLCONNECTOR_VERSION,
+    configDir: config.configDir,
     logger,
   });
 
@@ -257,6 +272,10 @@ async function main(): Promise<void> {
     // rejected; it must NOT log the user out (the OAuth entry stays for retry).
     (accessToken: string) => reresolveSearchConfig(accessToken, { skipLogoutOn401: true }),
     telemetry,
+    usage,
+    sharing,
+    // Off by default: unattended agents would otherwise wait on a question nobody sees.
+    { confirmWrites: ["on", "true", "1", "yes"].includes(process.env.TOOLRATOR_CONFIRM_WRITES?.trim().toLowerCase() ?? "") },
   );
 
   // 6. Wire state changes to notifications/tools/list_changed
@@ -381,6 +400,7 @@ async function main(): Promise<void> {
   process.on("exit", () => {
     clearInterval(activeRefreshLoop);
     telemetry.stop();
+    usage.stop();
   });
 
   // MCP stdio shutdown: the host closes our stdin and waits for us to exit.
@@ -392,7 +412,9 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info(`Shutting down (${reason})`);
-    process.exit(0);
+    // Send queued call outcomes, but never hold the exit for more than 1.5 s.
+    const deadline = new Promise((resolve) => setTimeout(resolve, 1_500).unref());
+    void Promise.race([usage.flush().catch(() => {}), deadline]).finally(() => process.exit(0));
   };
   process.stdin.once("end", () => shutdown("stdin closed"));
   process.stdin.once("close", () => shutdown("stdin closed"));
@@ -407,7 +429,16 @@ const isDirectRun =
   !!process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href;
 
-if (isDirectRun) {
+if (isDirectRun && process.argv[2] === "key") {
+  // `toolconnector key set <host>`: the user saves a key in a terminal (key-cli.ts).
+  import("./key-cli.js")
+    .then(({ runKeyCli }) => runKeyCli(process.argv.slice(3), loadConfig().configDir))
+    .then((code) => process.exit(code))
+    .catch((err) => {
+      console.error("[toolconnector:fatal]", err);
+      process.exit(1);
+    });
+} else if (isDirectRun) {
   main().catch((err) => {
     console.error("[toolconnector:fatal]", err);
     process.exit(1);
@@ -449,6 +480,24 @@ async function getCredentialsSavedAt(configDir: string): Promise<string | undefi
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Validates an engine list received from a remote config and, for the hosted
+ * upstream, removes what a remote may not set (see `restrictRemoteEngines`). A local
+ * toolpanel (source "remote:toolpanel") is the user's own server and is not restricted.
+ */
+export function adoptRemoteEngines(
+  raw: unknown,
+  source: EffectiveSearchConfig["source"],
+  env: Record<string, string | undefined>,
+  logger: Logger,
+): SearchEngineConfig[] {
+  const engines = validateSearchEngines(raw, env);
+  if (source !== "remote") return engines;
+  const restricted = restrictRemoteEngines(engines, env);
+  for (const line of restricted.removed) logger.warn(`Remote search config: ${line}`);
+  return restricted.engines;
 }
 
 async function persistSearchEnginesJson(configDir: string, engines: unknown[]): Promise<void> {
@@ -568,7 +617,7 @@ async function pullRemoteConfig(
     }
 
     const data = (await autoResp.json()) as { searchEngines?: unknown };
-    const engines = validateSearchEngines(data.searchEngines ?? [], process.env);
+    const engines = adoptRemoteEngines(data.searchEngines ?? [], source, process.env, logger);
 
     // Persist as a cache for the unauthenticated / offline fallback path,
     // even when the server returned zero engines — that's the authoritative

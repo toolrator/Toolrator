@@ -27,9 +27,33 @@ import type {
   ToolSearchResult,
 } from "./adapters/types.js";
 import { Indexer } from "./indexer.js";
+import type { ToolLabeler } from "./labeling/index.js";
 import { generateCompactSchema } from "./compact-schema.js";
 import { LRUCache } from "lru-cache";
 import { createEmbedder, type EmbeddingProvider } from "./embedder.js";
+import {
+  annotateHit,
+  AUTH_STATUSES,
+  callabilityFactor,
+  COST_STATUSES,
+  LOGIN_STATUSES,
+  narrowHitTools,
+  parseLabelList,
+  toolLogin,
+  toolPasses,
+  mergeSameEndpoint,
+  demoteMassListings,
+  canonicalEndpoint,
+  nearlySameTools,
+  NEAR_COPY_MIN_TOOLS,
+  hasAccessFilters,
+  passesFilters,
+  passesOnRelevantTool,
+  toolRelevance,
+  serverCostInfo,
+  toolCost,
+  type AccessFilters,
+} from "./access.js";
 
 export class SearchService {
   readonly indexer: Indexer;
@@ -37,6 +61,9 @@ export class SearchService {
   private activeEmbeddingJobs = 0;
   private readonly maxEmbeddingJobs = 5;
   private readonly pendingResults = new Map<string, Promise<SearchResult>>();
+  /** Lexical fallbacks for searches past their semantic budget, one per query. */
+  private readonly pendingLexical = new Map<string, Promise<SearchResult>>();
+  private runningLexical = 0;
   private readonly pendingEmbeddings = new Map<string, Promise<number[] | undefined>>();
   private cacheGeneration = 0;
   private activeFingerprint: string | null = null;
@@ -50,6 +77,22 @@ export class SearchService {
     ttl: 60 * 1000, // 60 seconds
   });
 
+  /**
+   * Real server cards for servers found only through a tool. The same
+   * popular servers come up across many queries, and each lookup is a
+   * round trip to the index (~40 ms per search for ~10 of them). Index
+   * changes call clearCache(), so the TTL only bounds staleness from writes
+   * that skip it.
+   */
+  private readonly cardCache = new LRUCache<string, SearchDocument>({
+    max: 2000,
+    // A server with 100+ tools is a 100 KB+ card: bound the bytes, not just the count.
+    maxSize: 32 * 1024 * 1024,
+    maxEntrySize: 2 * 1024 * 1024,
+    sizeCalculation: (doc) => JSON.stringify(doc).length * 2,
+    ttl: 5 * 60 * 1000,
+  });
+
   private readonly embeddingCache = new LRUCache<string, number[]>({
     max: 2000,
     ttl: 60 * 60 * 1000, // 1 hour
@@ -60,9 +103,12 @@ export class SearchService {
     private readonly config: SearchEngineConfig,
     private readonly logger: Pick<Console, "info" | "warn" | "error"> = console,
     embedder?: EmbeddingProvider,
+    /** Decides tool cost/login while indexing (server.ts builds it from the environment; none = off). */
+    labeler?: ToolLabeler | null,
   ) {
     this.embedder = embedder ?? createEmbedder(logger);
     this.indexer = new Indexer(adapter, this.embedder, logger, {
+      labeler,
       maxDescriptionChars: config.maxDescriptionChars,
       maxSemanticChars: config.maxSemanticChars,
       toolBuildOptions: {
@@ -222,6 +268,13 @@ export class SearchService {
       provider: options?.provider?.trim().slice(0, 128) || undefined,
       lexicalOnly: options?.lexicalOnly,
       maxTools: normalizeToolLimit(options?.maxTools, this.config.maxToolHitsReturned),
+      excludePaid: options?.excludePaid === true || undefined,
+      noLogin: options?.noLogin === true || undefined,
+      excludeUnhealthy: options?.excludeUnhealthy === true || undefined,
+      cost: parseLabelList(options?.cost, COST_STATUSES),
+      login: parseLabelList(options?.login, LOGIN_STATUSES),
+      auth: parseLabelList(options?.auth, AUTH_STATUSES),
+      view: options?.view === "summary" ? "summary" : undefined,
     };
 
     // Construct cache key based on query and filters
@@ -236,7 +289,7 @@ export class SearchService {
 
     const inFlight = this.pendingResults.get(cacheKey);
     if (inFlight) return this.withSemanticBudget(inFlight, query, sanitizedOptions, limit, offset, cacheKey);
-    if (this.pendingResults.size >= 32) throw new SearchBusyError();
+    if (this.pendingResults.size + this.runningLexical >= MAX_IN_FLIGHT_SEARCHES) throw new SearchBusyError();
     const pending = this.searchUncached(query, sanitizedOptions, limit, offset, cacheKey, this.cacheGeneration);
     this.pendingResults.set(cacheKey, pending);
     // Cleared when the search settles, not when the caller returns: a search
@@ -280,8 +333,32 @@ export class SearchService {
     }
     if (outcome !== timedOut) return outcome;
 
-    this.logger.warn(`[search] Semantic search exceeded ${budget}ms — answering lexically for: "${query}"`);
-    const lexical = await this.searchUncached(query, sanitizedOptions, limit, offset, cacheKey, this.cacheGeneration, false);
+    // One lexical fallback per query, shared by every caller that times out
+    // while the semantic search is still running, and counted against the
+    // in-flight cap: under overload each timed-out request otherwise started
+    // a second full search past the cap (B8). At the cap, the caller keeps
+    // waiting for the semantic search instead.
+    let lexicalPending = this.pendingLexical.get(cacheKey);
+    if (!lexicalPending) {
+      if (this.pendingResults.size + this.runningLexical >= MAX_IN_FLIGHT_SEARCHES) {
+        this.logger.warn(`[search] Semantic search exceeded ${budget}ms at capacity — waiting for it: "${query}"`);
+        return pending;
+      }
+      this.logger.warn(`[search] Semantic search exceeded ${budget}ms — answering lexically for: "${query}"`);
+      this.runningLexical++;
+      const started = this.searchUncached(query, sanitizedOptions, limit, offset, cacheKey, this.cacheGeneration, false);
+      const done = () => { this.runningLexical--; };
+      started.then(done, done);
+      // Valid until the semantic answer exists (then that one is cached).
+      this.pendingLexical.set(cacheKey, started);
+      const clear = () => {
+        if (this.pendingLexical.get(cacheKey) === started) this.pendingLexical.delete(cacheKey);
+      };
+      pending.then(clear, clear);
+      started.catch(clear);
+      lexicalPending = started;
+    }
+    const lexical = await lexicalPending;
     return {
       ...lexical,
       diagnostics: {
@@ -338,12 +415,45 @@ export class SearchService {
 
     // Without the tool index there is no merge to paginate after the backend.
     const useToolIndex = !!query && this.adapter.toolIndexEnabled && !sanitizedOptions.lexicalOnly;
-    const candidateCount = Math.max(this.config.searchServerTopK, offset + limit);
+    const filters: AccessFilters = {
+      excludePaid: sanitizedOptions.excludePaid,
+      noLogin: sanitizedOptions.noLogin,
+      excludeUnhealthy: sanitizedOptions.excludeUnhealthy,
+      cost: sanitizedOptions.cost,
+      login: sanitizedOptions.login,
+      auth: sanitizedOptions.auth,
+    };
+    const filtering = hasAccessFilters(filters);
+    const toolLevelFiltering = !!(filters.excludePaid || filters.cost?.length || filters.login?.length);
+    // Filters and duplicate merging remove candidates after retrieval, so
+    // fetch a deeper pool to keep pages full.
+    //
+    // Pages must slice ONE ranking: the pool used to grow with offset+limit,
+    // so every page re-ranked a different pool ("send email", 6 pages of 20:
+    // 47 duplicates). The pool now grows in fixed windows; all pages inside a
+    // window see the same candidates and the same merge.
+    const window = Math.ceil((offset + limit) / PAGE_WINDOW) * PAGE_WINDOW;
+    const serverPool = (w: number) => Math.min(Math.max(this.config.searchServerTopK, w) * (filtering ? 2 : 1), 1000);
+    const toolPool = (w: number) => Math.min(Math.max(this.config.searchToolTopK, w), 1000);
+    const candidateCount = serverPool(window);
 
     // 1. Server index search (top-K for RRF; offset applied after the merge)
-    const serverPromise = this.adapter.search(query, {
+    // "weather in Berlin": the place is the tool's argument, not what the
+    // tool does. Keyword matching on it put a Berlin estate agent first. The
+    // keyword half searches without the trailing place; the embedding keeps
+    // the whole query, so place-specific services still match by meaning.
+    // A name that is a server ("issues in GitHub", "files in Google Drive")
+    // is what the agent wants, not an argument: then nothing is dropped.
+    const place = vector ? trailingPlace(query) : null;
+    const placeIsServer = place
+      ? await this.adapter.search(place.place, { identityOnly: true, offset: 0, limit: 5 })
+          .then((r) => r.hits.some((h) => matchesIdentity(h.display_name, place.place)), () => true)
+      : false;
+    const keywordQuery = place && !placeIsServer ? place.rest : query;
+    const serverPromise = this.adapter.search(keywordQuery, {
       ...sanitizedOptions,
       vector,
+      ...(keywordQuery !== query ? { semanticQuery: query } : {}),
       offset: useToolIndex ? 0 : offset,
       limit: useToolIndex ? candidateCount : limit,
     });
@@ -359,9 +469,9 @@ export class SearchService {
     let toolResult: ToolSearchResult | null = null;
     let toolSearchError: string | undefined;
     const toolPromise = useToolIndex
-      ? this.adapter.searchTools(query, {
+      ? this.adapter.searchTools(keywordQuery, {
           vector,
-          limit: Math.max(this.config.searchToolTopK, (offset + limit) * 5),
+          limit: toolPool(window),
           tags: sanitizedOptions.tags,
           provider: sanitizedOptions.provider,
           withScores: true,
@@ -372,11 +482,11 @@ export class SearchService {
       })
       : Promise.resolve(null);
     const [serverResult, searchedTools, identityResult] = await Promise.all([serverPromise, toolPromise, identityPromise]);
-    if (identityResult) {
-      const identity = identityResult.hits.filter((hit) => matchesIdentity(hit.display_name, query));
-      const names = new Set(identity.map((hit) => hit.mcp_name));
-      serverResult.hits = [...identity, ...serverResult.hits.filter((hit) => !names.has(hit.mcp_name))];
-    }
+    const backendHits = serverResult.hits;
+    const identity = identityResult?.hits.filter((hit) => matchesIdentity(hit.display_name, query)) ?? [];
+    const identityNames = new Set(identity.map((hit) => hit.mcp_name));
+    const withIdentity = (hits: SearchHit[]) => [...identity, ...hits.filter((hit) => !identityNames.has(hit.mcp_name))];
+    if (identityResult) serverResult.hits = withIdentity(backendHits);
     toolResult = searchedTools;
 
     // 3. Intent classification (server-first heuristic, D7)
@@ -387,22 +497,113 @@ export class SearchService {
       toolSearchError,
     });
 
-    // 4. RRF merge of server hits with per-server tool rollup
-    const merged = useToolIndex ? rrfMerge(serverResult.hits, toolResult?.hits ?? [], this.config, query) : serverResult.hits;
-    const page = useToolIndex ? merged.slice(offset, offset + limit) : merged;
+    // 4. Rank one pool: the candidates of the first `w` positions.
+    const annotations = new Map<SearchHit, ReturnType<typeof this.annotated>>();
+    const rankPool = async (w: number) => {
+      const servers = useToolIndex ? withIdentity(backendHits.slice(0, serverPool(w))) : serverResult.hits;
+      const tools = toolResult?.hits.slice(0, toolPool(w)) ?? [];
+      // RRF merge of server hits with per-server tool rollup
+      const merged0 = useToolIndex ? rrfMerge(servers, tools, this.config, query) : servers;
+      // A server found only through one of its tools got a stand-in card
+      // ('Provides the "x" tool', no tool list, no auth): the agent could not
+      // see what else it does or whether it needs a login, and no_login
+      // dropped it. Load the real documents for the window being ranked.
+      const ranked = await this.withRealServerCards(merged0, w);
+
+      // Access truth: per-tool cost, duplicate listings merged, agent filters.
+      // Filter BEFORE merging duplicate listings: when the first copy fails a
+      // filter (unhealthy, login wall), its passing twin must survive.
+      const annotated = ranked.map((hit) => {
+        let done = annotations.get(hit);
+        if (!done) annotations.set(hit, (done = this.annotated(hit)));
+        return done;
+      });
+      const passingRaw = filtering ? annotated.filter((hit) => passesFilters(hit, filters)) : annotated;
+      const deduped = mergeSameEndpoint(passingRaw);
+      // A family too big to show up 3 times in one pool (336 listings of one
+      // publisher on one worker host, ~30 identical generic tools each) is
+      // still a family when a single copy is here.
+      const families = this.massFamilyMap();
+      if (families?.size) {
+        for (const hit of deduped.hits) if (inMassFamily(hit, families)) deduped.massListed.add(hit);
+      }
+      let passing = deduped.hits;
+      let isRelevant: ((server: string, tool: { name?: unknown; description?: unknown }) => boolean) | null = null;
+      if (filtering && query) {
+        // A server whose only passing tools are unrelated to the query ("web
+        // search" + free → a stack generator's free selftest) goes behind the
+        // servers where a tool the query is about passes.
+        const matched = new Map<string, Set<string>>();
+        for (const t of tools) {
+          const set = matched.get(t.server_mcp_name) ?? new Set<string>();
+          set.add(t.tool_name);
+          matched.set(t.server_mcp_name, set);
+        }
+        const relevant = toolRelevance(query, matched);
+        isRelevant = relevant;
+        const on: typeof passing = [];
+        const off: typeof passing = [];
+        for (const hit of passing) {
+          if (passesOnRelevantTool(hit, filters, (t) => relevant(hit.mcp_name, t))) on.push(hit);
+          else {
+            const marked = { ...hit, filter_match: "other_tools" as const };
+            if (deduped.massListed.has(hit)) deduped.massListed.add(marked);
+            off.push(marked);
+          }
+        }
+        passing = [...on, ...off];
+      }
+      // After the split above: moved down within the hits that answer the
+      // query, not back above them when the ones behind are off-topic.
+      passing = demoteMassListings(passing, deduped.massListed, MASS_LISTING_DEMOTION);
+      // One host must not fill a page (a publisher with dozens of near-identical
+      // listings on one hostname crowded out every other answer).
+      const ordered = query ? diversifyByHost(passing, query, this.config.maxResultsPerHost) : passing;
+      return { ordered, ranked, isRelevant, merged: deduped.merged, filteredOut: annotated.length - passingRaw.length };
+    };
+
+    // A deeper page needs a deeper pool, and ranking a deeper pool reorders
+    // what earlier pages showed (page 6 repeated up to 8 of the first 50). So
+    // rank window by window and only append what each next window adds: a
+    // position once served does not change.
+    let pool = await rankPool(useToolIndex ? PAGE_WINDOW : window);
+    const merged = [...pool.ordered];
+    if (useToolIndex && window > PAGE_WINDOW) {
+      const keys = (hit: SearchHit) => [hit.mcp_name, canonicalEndpoint(hit.base_url)].filter((k): k is string => !!k);
+      const listed = new Set(merged.flatMap(keys));
+      for (let w = 2 * PAGE_WINDOW; w <= window; w += PAGE_WINDOW) {
+        pool = await rankPool(w);
+        for (const hit of pool.ordered) {
+          const own = keys(hit);
+          if (own.some((k) => listed.has(k))) continue;
+          for (const k of own) listed.add(k);
+          merged.push(hit);
+        }
+      }
+    }
+    const { ranked, isRelevant, filteredOut } = pool;
+    const page = (useToolIndex ? merged.slice(offset, offset + limit) : merged)
+      .map((hit) => shapeHit(relevantFirst(narrowHitTools(hit, filters), isRelevant), sanitizedOptions.view));
 
     // 5. Tool hit rollup (capped per server; more when intent is tool-first)
     const maxPerServer = intent.intent === "tool" ? 5 : 3;
-    const toolHits = toolResult
+    const rawToolHits = toolResult
       ? buildToolHits(toolResult.hits, maxPerServer, sanitizedOptions.maxTools, this.config.maxToolHitsReturned)
       : query
       ? this.extractToolHits(query, serverResult.hits, sanitizedOptions.maxTools)
       : [];
+    const annotatedToolHits = annotateToolHits(rawToolHits, ranked, merged, filters);
+    const toolHits = sanitizedOptions.view === "summary" ? annotatedToolHits.map(slimToolHit) : annotatedToolHits;
 
     const result: SearchResult = {
       hits: page,
       toolHits,
-      total: Math.max(serverResult.total, useToolIndex ? merged.length : 0),
+      // Server-level filters the engine applied are already in its count.
+      // Per-tool filters (cost, login) are not: then count what passed in
+      // the candidate pool (a lower bound that grows with the window).
+      total: filtering && useToolIndex && !(serverResult.accessFiltered && !toolLevelFiltering)
+        ? merged.length
+        : Math.max(serverResult.total, useToolIndex ? merged.length : 0),
       offset,
       limit,
       processingTimeMs: Math.max(serverResult.processingTimeMs, toolResult?.processingTimeMs ?? 0),
@@ -414,6 +615,8 @@ export class SearchService {
         toolHits: toolHits.length,
         usedToolIndex: toolResult !== null,
         fallbackReason: toolSearchError ?? (useToolIndex && !toolResult ? "tool_index_unavailable" : undefined),
+        ...(pool.merged > 0 ? { duplicatesMerged: pool.merged } : {}),
+        ...(filteredOut > 0 ? { filteredOut } : {}),
       },
     };
 
@@ -488,9 +691,12 @@ export class SearchService {
         ? this.config.intentToolMargin + 0.05
         : this.config.intentToolMargin;
       const toolName = topTool.tool_name.toLowerCase();
+      // Whole words only: "add" must not fire on "address", "log" on "catalog";
+      // a one- or two-letter token ("a", "to") is contained in most tool names.
+      const tokens = q.split(/[^\p{L}\p{N}_]+/u).filter(Boolean);
       const cue =
-        ACTION_CUES.some((verb) => q.includes(verb)) ||
-        q.split(/\s+/).some((token) => toolName.includes(token) || token.includes(toolName));
+        tokens.some((token) => isActionCue(token)) ||
+        tokens.some((token) => token.length >= 3 && (toolName.includes(token) || token.includes(toolName)));
       if (
         toolScore >= this.config.intentToolMinScore &&
         toolScore - comparisonScore >= requiredMargin &&
@@ -614,10 +820,119 @@ export class SearchService {
   /**
    * Evict entries from the result cache (e.g. after database changes).
    */
+  private async withRealServerCards(hits: SearchHit[], window: number): Promise<SearchHit[]> {
+    const standIns = hits.slice(0, window).filter((h) => (h as { _tool_only?: boolean })._tool_only).slice(0, MAX_REAL_CARD_LOOKUPS);
+    if (standIns.length === 0) return hits;
+    const generation = this.cacheGeneration;
+    const found = await Promise.all(standIns.map(async (h) => {
+      const cached = this.cardCache.get(h.mcp_name);
+      if (cached) return cached;
+      const doc = await this.adapter.getByName(h.mcp_name).catch(() => null);
+      if (doc && generation === this.cacheGeneration) this.cardCache.set(h.mcp_name, doc);
+      return doc;
+    }));
+    const real = new Map<string, SearchDocument>();
+    found.forEach((doc, i) => { if (doc) real.set(standIns[i].mcp_name, doc); });
+    if (real.size === 0) return hits;
+    return hits.map((hit) => {
+      const doc = real.get(hit.mcp_name);
+      if (!doc || !(hit as { _tool_only?: boolean })._tool_only) return hit;
+      const { _vectors: _v, semantic_text: _s, ...visible } = doc as SearchDocument & { _vectors?: unknown };
+      return { ...visible, ...rankingFields(hit), _tool_only: undefined } as SearchHit;
+    });
+  }
+
+  /**
+   * annotateHit runs the cost/login readers over every tool (~35 µs each;
+   * ~15 ms for a 50-candidate pool) and depends only on the document, so
+   * keep it per content_hash (which covers tools, health and auth).
+   */
+  private annotationCache = new Map<string, ReturnType<typeof annotateHit<SearchHit>>>();
+
+  private annotated(hit: SearchHit): ReturnType<typeof annotateHit<SearchHit>> {
+    const hash = typeof hit.content_hash === "string" ? hit.content_hash : "";
+    if (!hash) return annotateHit(hit);
+    const key = `${hit.mcp_name}\u0000${hash}`;
+    const cached = this.annotationCache.get(key);
+    if (cached) {
+      // Ranking fields (_score, _rankingScore, …) belong to this search.
+      return { ...cached, ...rankingFields(hit) };
+    }
+    const fresh = annotateHit(hit);
+    if (this.annotationCache.size >= ANNOTATION_CACHE_MAX) {
+      this.annotationCache.delete(this.annotationCache.keys().next().value as string);
+    }
+    this.annotationCache.set(key, fresh);
+    return fresh;
+  }
+
+  /**
+   * Hosts where one publisher lists 10+ servers whose tool sets are nearly
+   * the same: `host|namespace` → a sample tool set. Built in the background from the
+   * index's names and endpoints plus a few sample cards; searches use the
+   * last one built and never wait for it.
+   */
+  private massFamilies: { at: number; families: Map<string, Set<string>> } | null = null;
+  private massFamiliesLoading: Promise<void> | null = null;
+
+  private massFamilyMap(): Map<string, Set<string>> | null {
+    const current = this.massFamilies;
+    // Families change rarely: a fixed age, not every index write.
+    const fresh = current && Date.now() - current.at < MASS_FAMILY_TTL_MS;
+    if (!fresh) void this.refreshMassFamilies();
+    return current?.families ?? null;
+  }
+
+  /** Rebuild the family map now (tests, and the background refresh). */
+  refreshMassFamilies(): Promise<void> {
+    if (this.massFamiliesLoading) return this.massFamiliesLoading;
+    if (typeof this.adapter.listEndpoints !== "function") return Promise.resolve();
+    this.massFamiliesLoading = this.loadMassFamilies()
+      .then((families) => { this.massFamilies = { at: Date.now(), families }; })
+      // Keep the last map (or none) and retry after the TTL, not on every search.
+      .catch(() => { this.massFamilies = { at: Date.now(), families: this.massFamilies?.families ?? new Map() }; })
+      .finally(() => { this.massFamiliesLoading = null; });
+    return this.massFamiliesLoading;
+  }
+
+  private async loadMassFamilies(): Promise<Map<string, Set<string>>> {
+    const entries = await this.adapter.listEndpoints!();
+    const groups = new Map<string, string[]>();
+    for (const e of entries) {
+      const key = familyKey(e);
+      if (!key) continue;
+      const list = groups.get(key) ?? [];
+      list.push(e.mcp_name);
+      groups.set(key, list);
+    }
+    const families = new Map<string, Set<string>>();
+    for (const [key, names] of groups) {
+      if (names.length < MASS_FAMILY_LISTINGS) continue;
+      // Five listings spread over the group; a family is one whose listings
+      // with tools all carry nearly the same tools (a publisher with many
+      // different servers on one host is not one).
+      const picks = [0, 1, 2, 3, 4].map((i) => names[Math.floor((i * names.length) / 5)]);
+      const cards = await Promise.all(picks.map((n) => this.adapter.getByName(n).catch(() => null)));
+      const sets = cards.filter((c): c is SearchDocument => !!c).map((c) => new Set(toolNamesOf(c)));
+      if (sets.length < 2) continue;
+      const withTools = sets.filter((s) => s.size >= NEAR_COPY_MIN_TOOLS);
+      // Listings without tools are not compared here: many different servers
+      // on one platform simply were never listed (identical tool-less copies
+      // are caught by their identical text in mergeSameEndpoint).
+      if (withTools.length >= 2 && withTools.every((s) => nearlySameTools(withTools[0], s)) && sets.every((s) => s.size === 0 || s.size >= NEAR_COPY_MIN_TOOLS)) {
+        families.set(key, withTools[0]);
+      }
+    }
+    return families;
+  }
+
   clearCache(): void {
+    this.annotationCache.clear();
+    this.cardCache.clear();
     this.cacheGeneration++;
     this.resultCache.clear();
     this.pendingResults.clear();
+    this.pendingLexical.clear();
   }
 }
 
@@ -645,8 +960,14 @@ function rrfMerge(
 ): SearchHit[] {
   const scores = new Map<string, { hit: SearchHit; score: number }>();
 
+  // Equal relevance scores share a rank: the order of a tie is the engine's
+  // arbitrary choice and must not outweigh trust or tool evidence.
+  let tieRank = 0;
   serverHits.forEach((hit, i) => {
-    const rank = i + 1;
+    const s = (hit as { _rankingScore?: unknown })._rankingScore;
+    const prev = i > 0 ? (serverHits[i - 1] as { _rankingScore?: unknown })._rankingScore : undefined;
+    if (i === 0 || typeof s !== "number" || s !== prev) tieRank = i + 1;
+    const rank = tieRank;
     scores.set(hit.mcp_name, {
       hit,
       score: config.directServerWeight * (1 / (config.rrfK + rank)),
@@ -692,14 +1013,15 @@ function rrfMerge(
           popularity: best.server_popularity,
           updated_at: best.updated_at,
           capabilities: { tools: [] },
-        },
+          _tool_only: true,
+        } as SearchHit,
         score: config.toolRollupWeight * rollup,
       });
     }
   }
 
   return [...scores.values()]
-    .map((entry) => ({ ...entry, score: entry.score * trustFactor(entry.hit, config) * (matchesIdentity(entry.hit.display_name, query) ? 2 : 1) }))
+    .map((entry) => ({ ...entry, score: entry.score * trustFactor(entry.hit, config) * callabilityFactor(entry.hit) * (matchesIdentity(entry.hit.display_name, query) ? 2 : 1) }))
     .sort((a, b) => b.score - a.score)
     .map((entry) => entry.hit);
 }
@@ -735,6 +1057,52 @@ const TOOL_ROLLUP_DECAY = [1, 0.75, 0.55, 0.4, 0.3];
  * Converts tool-index hits into public ToolHit cards, capped per server
  * (3 default, 5 on strong tool intent) and by the global max.
  */
+/**
+ * Per-tool cost on tool hits (the tool's own statement, else its server's),
+ * and the same filters the server list got: a tool on a filtered-out server,
+ * or a paid tool under excludePaid, is not returned.
+ */
+function annotateToolHits(
+  toolHits: ToolHit[],
+  allServers: SearchHit[],
+  keptServers: SearchHit[],
+  filters: AccessFilters,
+): ToolHit[] {
+  const serverByName = new Map(allServers.map((h) => [h.mcp_name, h]));
+  const kept = new Set(keptServers.map((h) => h.mcp_name));
+  const filtering = hasAccessFilters(filters);
+  const out: ToolHit[] = [];
+  for (const t of toolHits) {
+    const server = serverByName.get(t.server_mcp_name);
+    const info = serverCostInfo(server?.description);
+    // The stored model pick feeds the labels below and is not repeated in the response.
+    // Tool docs indexed before labeling have none; the server card's copy of the tool may.
+    const { decided: storedDecided, ...shown } = t;
+    const decided = storedDecided ?? serverTool(server, t.name)?.decided;
+    const annotated: ToolHit = {
+      ...shown,
+      // Tool docs indexed before compact schemas were carried over have an
+      // empty one: the agent then had to guess argument names for exactly
+      // the tool it was about to call. The server card has the schema.
+      ...(!t.compactSchema && serverToolCompact(server, t.name) ? { compactSchema: serverToolCompact(server, t.name) } : {}),
+      ...toolCost(t.description, info.cost, info.mixed, decided),
+      // The server card's copy of the tool carries the full input schema (a required api_key argument is a login signal).
+      ...(server ? toolLogin({ description: t.description, inputSchema: t.inputSchema ?? serverToolSchema(server, t.name), compactSchema: t.compactSchema || serverToolCompact(server, t.name), decided }, server) : { login: "unknown" as const }),
+    };
+    if (filtering) {
+      if (server && !kept.has(server.mcp_name)) continue;
+      if (!toolPasses(annotated, filters)) continue;
+      if (filters.excludeUnhealthy && t.server_health_status === "unhealthy") continue;
+      // Without the server card we cannot see its auth status: keep only what we can vouch for.
+      if ((filters.noLogin || filters.auth?.length) && !server) continue;
+      if (filters.noLogin && server!.auth_status !== "open") continue;
+      if (filters.auth?.length && !filters.auth.includes(server!.auth_status ?? "unknown")) continue;
+    }
+    out.push(annotated);
+  }
+  return out;
+}
+
 function buildToolHits(
   docs: ToolDocumentHit[],
   maxPerServer: number,
@@ -765,6 +1133,7 @@ function buildToolHits(
       server_tags: doc.tags,
       server_health_status: doc.health_status,
       server_health_last_checked: doc.server_health_last_checked,
+      ...(doc.decided ? { decided: doc.decided } : {}),
     });
     if (out.length >= cap) break;
   }
@@ -781,6 +1150,66 @@ function scoreOf(hit: ToolDocumentHit | SearchHit): number {
   return typeof s === "number" && Number.isFinite(s) ? s : 0;
 }
 
+function isActionCue(token: string): boolean {
+  if (ACTION_CUE_SET.has(token)) return true;
+  for (const suffix of ["s", "es", "ing", "ed"]) {
+    if (token.length > suffix.length + 2 && token.endsWith(suffix) && ACTION_CUE_SET.has(token.slice(0, -suffix.length))) return true;
+  }
+  return false;
+}
+
+const ANNOTATION_CACHE_MAX = 5000;
+const MASS_FAMILY_LISTINGS = 10;
+const MASS_FAMILY_TTL_MS = 15 * 60 * 1000;
+
+function familyKey(e: { mcp_name?: unknown; base_url?: unknown }): string | null {
+  const host = canonicalEndpoint(e.base_url)?.split("/")[0];
+  const ns = namespaceOf(e.mcp_name);
+  return host && ns ? `${host}|${ns}` : null;
+}
+
+function toolNamesOf(doc: { capabilities?: { tools?: unknown } }): string[] {
+  const tools = Array.isArray(doc.capabilities?.tools) ? (doc.capabilities!.tools as Array<{ name?: unknown }>) : [];
+  return tools.map((t) => String(t.name ?? "")).filter(Boolean);
+}
+
+/** The hit is on a mass family's host and carries the family's tools (or none). */
+function inMassFamily(hit: { mcp_name?: unknown; base_url?: unknown; capabilities?: { tools?: unknown } }, families: Map<string, Set<string>>): boolean {
+  const key = familyKey(hit);
+  if (!key || !families.has(key)) return false;
+  // Its tool-less listings on that host belong to it too (as in mergeSameEndpoint).
+  const names = new Set(toolNamesOf(hit));
+  if (names.size === 0) return true;
+  return names.size >= NEAR_COPY_MIN_TOOLS && nearlySameTools(families.get(key)!, names);
+}
+/** Stand-in cards replaced by their real document per search (parallel lookups). */
+const MAX_REAL_CARD_LOOKUPS = 20;
+
+/** Per-search fields on a hit (scores and ranks start with "_"). */
+function rankingFields(hit: SearchHit): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(hit)) if (key.startsWith("_")) out[key] = value;
+  return out;
+}
+
+/** Pagination window: pages within one window come from one candidate pool. */
+const PAGE_WINDOW = 50;
+
+/**
+ * A trailing place or venue: "weather in Berlin" → { rest: "weather",
+ * place: "Berlin" }. Only a capitalised name after in/near/around at the end
+ * counts, and something must remain. Null when there is none.
+ */
+export function trailingPlace(query: string): { rest: string; place: string } | null {
+  const m = query.match(/^(.*\S)\s+(?:in|near|around|for)\s+(?:the\s+)?(\p{Lu}[\p{L}\p{M}'.-]*(?:\s+\p{Lu}[\p{L}\p{M}'.-]*){0,3})[?.!]?$/u);
+  const rest = m?.[1]?.trim();
+  return rest && m?.[2] && /\p{L}{3,}/u.test(rest) ? { rest, place: m[2] } : null;
+}
+/** Places a hit standing for a mass-produced listing family moves down. */
+const MASS_LISTING_DEMOTION = 5;
+/** Searches (semantic plus lexical fallbacks) running at once; past it callers get 503. */
+const MAX_IN_FLIGHT_SEARCHES = 32;
+
 const ACTION_CUES = [
   "send", "create", "generate", "get", "fetch", "list", "search", "update",
   "delete", "post", "call", "run", "convert", "translate", "summarize",
@@ -791,6 +1220,7 @@ const ACTION_CUES = [
   "lock", "play", "schedule", "book", "order", "buy", "sell", "compare",
   "ask", "tell", "predict", "monitor", "watch", "share", "invite", "approve",
 ];
+const ACTION_CUE_SET = new Set(ACTION_CUES);
 
 // ---------------------------------------------------------------------------
 // Input normalization
@@ -822,3 +1252,122 @@ function normalizeToolLimit(raw: number | undefined, maximum: number): number {
   if (raw === undefined || !Number.isFinite(raw)) return maximum;
   return Math.min(maximum, Math.max(0, Math.trunc(raw)));
 }
+
+/**
+ * The response shape of one hit. "summary" drops the tool list (often the
+ * bulk of a response) and keeps what an agent needs to choose a server: its
+ * tool count and the access summary of the kinds of tools it has.
+ */
+function shapeHit<T extends SearchHit>(hit: T, view: SearchOptions["view"]): T {
+  // semantic_text is the embedding input (name + description + tool text
+  // again): internal, and ~1/3 of a hit's bytes. Never part of a result.
+  const { semantic_text: _internal, _tool_only: _flag, ...visible } = hit as T & { _tool_only?: boolean };
+  if (view !== "summary") return visible as T;
+  const tools = Array.isArray(hit.capabilities?.tools) ? hit.capabilities!.tools!.length : 0;
+  const { capabilities: _drop, ...rest } = visible;
+  return { ...rest, tool_count: tools + (hit.tools_hidden ?? 0) } as T;
+}
+
+/** Filtered results list the tools the query is about first. */
+function relevantFirst<T extends SearchHit>(hit: T, isRelevant: ((server: string, tool: { name?: unknown; description?: unknown }) => boolean) | null): T {
+  const tools = hit.capabilities?.tools;
+  if (!isRelevant || !Array.isArray(tools) || tools.length < 2) return hit;
+  const about = tools.filter((t) => isRelevant(hit.mcp_name, t));
+  if (about.length === 0 || about.length === tools.length) return hit;
+  return { ...hit, capabilities: { ...hit.capabilities, tools: [...about, ...tools.filter((t) => !about.includes(t))] } };
+}
+
+/** Summary view: a tool hit is its name, its server and its labels. */
+function slimToolHit({ name, server_mcp_name, server_display_name, cost, login }: ToolHit): ToolHit {
+  return { name, server_mcp_name, server_display_name, ...(cost ? { cost } : {}), ...(login ? { login } : {}) };
+}
+
+function serverTool(server: SearchHit | undefined, name: string): { inputSchema?: unknown; compactSchema?: unknown; compact_schema?: unknown; decided?: unknown } | undefined {
+  if (!server) return undefined;
+  const tools = Array.isArray(server.capabilities?.tools) ? (server.capabilities!.tools as Array<{ name?: unknown; inputSchema?: unknown; compactSchema?: unknown; compact_schema?: unknown; decided?: unknown }>) : [];
+  return tools.find((tool) => tool.name === name);
+}
+
+function serverToolSchema(server: SearchHit, name: string): unknown {
+  return serverTool(server, name)?.inputSchema;
+}
+
+/** The server card's compact schema for a tool, for tool docs indexed without one. */
+function serverToolCompact(server: SearchHit | undefined, name: string): string | undefined {
+  if (!server) return undefined;
+  const tool = serverTool(server, name);
+  const value = tool?.compactSchema ?? tool?.compact_schema;
+  return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+/**
+ * Stable re-rank: after `perHost` results from one hostname, further results
+ * from it move behind every other result (in their original order). Nothing
+ * is dropped. Skipped when the query names the host ("zovo currency" wants
+ * zovo's listings).
+ */
+export function diversifyByHost<T extends { base_url?: string; mcp_name?: string }>(hits: T[], query: string, perHost: number): T[] {
+  if (!(perHost > 0) || hits.length <= perHost) return hits;
+  const words = query.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 3);
+  const seen = new Map<string, number>();
+  const head: T[] = [];
+  const tail: T[] = [];
+  for (const hit of hits) {
+    // Two publisher keys: the site (registrable domain / hosting account)
+    // and the registry namespace ("io.github.someone" in
+    // "registry/io.github.someone/x"). One spam family listed hundreds of
+    // micro-servers under one namespace.
+    const keys = [hostOf(hit.base_url), namespaceOf(hit.mcp_name)].filter((k): k is string => !!k);
+    // Whole words only: "search" must not exempt "elasticsearch-stack.getvda.ai".
+    const hostLabels = typeof hit.base_url === "string" ? (hit.base_url.toLowerCase().split("/")[2] ?? "").split(/[.\-:]/) : [];
+    // Only the namespace's own words: "github" is in every "io.github.*".
+    const nsLabels = (namespaceOf(hit.mcp_name) ?? "").replace(/^ns:/, "").split(/[.\-_]/).filter((w) => !GENERIC_NAMESPACE_WORDS.has(w));
+    const named = words.some((w) => hostLabels.includes(w) || nsLabels.includes(w));
+    if (keys.length === 0 || named) { head.push(hit); continue; }
+    const over = keys.some((k) => (seen.get(k) ?? 0) >= perHost);
+    for (const k of keys) seen.set(k, (seen.get(k) ?? 0) + 1);
+    (over ? tail : head).push(hit);
+  }
+  return tail.length ? [...head, ...tail] : hits;
+}
+
+const GENERIC_NAMESPACE_WORDS = new Set(["io", "github", "gitlab", "com", "net", "org", "ai", "app", "dev", "co", "www", "mcp", "api"]);
+
+/** "registry/io.github.someone/server" → "io.github.someone"; "acme/server" → "acme". */
+export function namespaceOf(mcpName: unknown): string | null {
+  if (typeof mcpName !== "string") return null;
+  const parts = mcpName.toLowerCase().split("/").filter(Boolean);
+  if (parts.length >= 3) return `ns:${parts[parts.length - 2]}`;
+  if (parts.length === 2) return `ns:${parts[0]}`;
+  return null;
+}
+
+/**
+ * The site a URL belongs to, for "one publisher must not fill a page": the
+ * registrable domain (a.getvda.ai and b.getvda.ai are one publisher), except
+ * on shared hosting, where the label left of the platform is the owner
+ * (worker.account.workers.dev → account.workers.dev; app.vercel.app).
+ */
+export function hostOf(url: unknown): string | null {
+  if (typeof url !== "string" || !url) return null;
+  let host: string;
+  try { host = new URL(url).hostname.toLowerCase(); } catch { return null; }
+  if (/^[\d.]+$/.test(host) || host.includes(":")) return host;
+  const labels = host.split(".");
+  const platform = SHARED_HOSTING.find((suffix) => host.endsWith(`.${suffix}`));
+  if (platform) {
+    const keep = platform.split(".").length + 1;
+    return labels.slice(-keep).join(".");
+  }
+  // Two-letter country TLD with a generic second level: example.co.uk.
+  const keep = labels.length >= 3 && labels.at(-1)!.length === 2 && /^(?:co|com|org|net|gov|ac|edu|ne|or|go)$/.test(labels.at(-2)!) ? 3 : 2;
+  return labels.slice(-keep).join(".");
+}
+
+const SHARED_HOSTING = [
+  "workers.dev", "pages.dev", "vercel.app", "netlify.app", "onrender.com", "herokuapp.com", "fly.dev",
+  "up.railway.app", "railway.app", "github.io", "deno.dev", "deno.net", "run.app", "a.run.app", "modal.run",
+  "azurewebsites.net", "appspot.com", "replit.app", "repl.co", "glitch.me", "ngrok.app", "ngrok-free.app",
+  "web.app", "firebaseapp.com", "hf.space", "lovable.app", "supabase.co", "amazonaws.com", "cloudfront.net",
+  "smithery.ai", "vercel.sh", "render.com", "koyeb.app", "zeabur.app", "fastmcp.app", "trycloudflare.com",
+].sort((a, b) => b.length - a.length);

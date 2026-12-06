@@ -114,6 +114,9 @@ export interface SearchEngineConfig {
   /** Maximum number of tool hits returned in a search response. */
   maxToolHitsReturned: number;
 
+  /** Results from one hostname ranked ahead of other hosts' results (0 = off). */
+  maxResultsPerHost: number;
+
   /**
    * Time budget (ms) for a semantic (embedding + hybrid) search. When it runs
    * out, the caller gets a lexical answer instead and the semantic search
@@ -194,10 +197,11 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     searchServerTopK: readInt(env, "TOOLHUB_SEARCH_SERVER_TOP_K", 20),
     searchToolTopK: readInt(env, "TOOLHUB_SEARCH_TOOL_TOP_K", 50),
     maxToolHitsReturned: readInt(env, "TOOLHUB_MAX_TOOL_HITS_RETURNED", 10),
+    maxResultsPerHost: env.TOOLHUB_MAX_RESULTS_PER_HOST?.trim() === "0" ? 0 : readInt(env, "TOOLHUB_MAX_RESULTS_PER_HOST", 2),
     // Leaves room for the lexical fallback inside a caller's own timeout
     // (the hosted site gives search 5–8 s).
     semanticBudgetMs: readInt(env, "TOOLHUB_SEMANTIC_BUDGET_MS", 2000),
-    rrfK: readInt(env, "TOOLHUB_RRF_K", 60),
+    rrfK: readInt(env, "TOOLHUB_RRF_K", 30),
     // Kept small on purpose: RRF scores are nearly flat across ranks, so a
     // large multiplier would let a weakly-matching verified hit climb ~20
     // ranks. ~0.10 flips near-ties (the copycat case) without beating a

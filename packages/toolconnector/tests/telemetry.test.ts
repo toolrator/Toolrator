@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { TelemetryClient, telemetryEnabledFromEnv, type TelemetryOptions } from "../src/telemetry.js";
+import { TelemetryClient, type TelemetryOptions } from "../src/telemetry.js";
 
 const quiet = { warn: () => {} };
 
@@ -19,14 +19,24 @@ function makeClient(
   });
 }
 
-test("telemetry kill switch parsing", () => {
-  assert.equal(telemetryEnabledFromEnv(undefined), false);
-  assert.equal(telemetryEnabledFromEnv(""), false);
-  assert.equal(telemetryEnabledFromEnv("on"), true);
-  assert.equal(telemetryEnabledFromEnv("off"), false);
-  assert.equal(telemetryEnabledFromEnv("FALSE"), false);
-  assert.equal(telemetryEnabledFromEnv("0"), false);
-  assert.equal(telemetryEnabledFromEnv(" no "), false);
+test("follows a decision that changes while running: a later no drops what was queued", async (t) => {
+  const bodies: unknown[] = [];
+  const fetchImpl: typeof fetch = async (_url, init) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return new Response("{}", { status: 200 });
+  };
+  let yes = false;
+  const client = makeClient(fetchImpl, { enabled: () => yes });
+  t.after(() => client.stop());
+  client.record({ name: "toolconnector", action: "search", ok: true });
+  assert.equal(client.pending, 0, "nothing is recorded before a yes");
+  yes = true;
+  client.record({ name: "toolconnector", action: "search", ok: true });
+  assert.equal(client.pending, 1);
+  yes = false;
+  await client.flush();
+  assert.equal(client.pending, 0);
+  assert.equal(bodies.length, 0, "queued events are dropped, not sent, after a no");
 });
 
 test("records aggregate call/search outcomes without service identifiers", async (t) => {
@@ -146,5 +156,4 @@ test("private endpoints, URL credentials and custom engine IDs never leave the c
   const wire = String(requests[0].body);
   for (const secret of ["localhost", "internal.example", "password", "api_key", "private-customer", "https:"]) assert.ok(!wire.includes(secret));
   assert.equal(JSON.parse(wire).events.length, 3);
-  assert.equal(telemetryEnabledFromEnv("typo"), false);
 });

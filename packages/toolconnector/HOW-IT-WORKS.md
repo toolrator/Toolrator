@@ -1,6 +1,7 @@
 # How toolconnector Works — a plain-English explainer
 
-> Written 2026-09-28 against the source tree as it stands (v0.3.0).
+> Written 2026-09-28 (v0.3.0), brought up to date on 2026-12-06 for the 0.5 changes
+> (data-sharing question, saved keys, domain targets, confirmation, `before_call`).
 > Everything below was verified against the actual code in `src/` — nothing is
 > aspirational. This file is not in the npm `files` whitelist, so it does not
 > ship with the published package.
@@ -15,17 +16,17 @@ Over that connection it offers the agent exactly **three tools**:
 
 1. `search_mcp_ecosystem` — search one of the configured search backends
 2. `mcp_server` — talk to *any* external MCP server on the internet
-3. `manage_auth` — log in, check login state, log out
+3. `manage_auth` — log in, check login state, log out, and record the user's
+   answer to the data-sharing question
 
 Everything else in the package exists to make those three tools work: finding
 out which search backends exist, logging the user in with OAuth 2.1,
 forwarding protocol calls, translating errors, and coping with client apps
 that cache tool definitions for too long.
 
-The key numbers: ~4,200 lines of TypeScript in `src/` (20 files), ~3,500
-lines of tests (119 tests), a published npm package of ~295 KB unpacked, and
-exactly three runtime dependencies: the official MCP SDK v2 (client + server
-packages) and `zod` for input validation. Requires Node.js ≥ 20.
+Runtime dependencies: the official MCP SDK v2 (client + server packages) and
+`zod` for input validation. Requires Node.js ≥ 20. (Sizes and test counts are
+left out on purpose: they go stale. Measure them.)
 
 ---
 
@@ -68,12 +69,26 @@ outside world (over HTTP). One process, two protocol roles.
 
 ### 3.1 `search_mcp_ecosystem`
 
-**Arguments:** `engine` (must be one of the registered engine ids) and
-`arguments` (a free-form object passed to that engine unchanged — the
-connector does not validate the contents).
+**Arguments:** `engine` (one of the registered engine ids) and `arguments`
+(passed to that engine), plus shortcuts the agent can write at the top level:
+`query`, `limit`, `offset`, the filters `cost`, `login` (`["none"]` = usable
+without signing in), `exclude_paid`, `exclude_unhealthy` and `where` (a small
+condition language, never executed as code), `tools_per_server` and `detail`.
+Unknown or misspelled fields are refused with what to write instead, rather than
+silently dropped.
 
 **What it does:** looks up the engine in an in-memory registry and calls its
-`search()`. The result is returned to the agent as pretty-printed JSON.
+`search()`. For Toolrator/toolhub engines the raw answer is reduced to a
+compact, call-ready list: per server a `target`, `health`, `has`,
+`signed_in_here` (a login for it is stored here), and the few most relevant
+tools with their `input` and one `before_call` line — what the tool needs
+first (a key, a sign-in, a payment the connector cannot make), whether the
+publisher says it only reads, where that is known from, and what this machine's
+own last call got. "Not stated" is said as such, never shown as free. Paging is
+`more_results` + `next_offset`. Other engines' answers pass through unchanged.
+
+**The data-sharing question:** see §3.4. It can ride along with a search
+answer, but search never waits for it.
 
 **Where the engine list comes from:** see §4. When no engines are configured
 at all, the `engine` enum is the literal string `"none"` — the tool exists so
@@ -86,9 +101,24 @@ enforcing them.
 
 ### 3.2 `mcp_server`
 
-**Arguments:** `target` (an http/https URL of an MCP server), `method` (a
-JSON-RPC method name), optional `params`, optional `headers` (raw HTTP
-headers, e.g. an API key for servers with no OAuth).
+**Arguments:** `target` (an http/https URL of an MCP server, or a bare domain
+such as `allbirds.com`), `method` (a JSON-RPC method name), optional
+`params`, optional `headers` (raw HTTP headers; rarely needed, see below).
+
+**Domain targets:** for a bare domain the connector asks the upstream's
+resolver (`/api/discovery/resolve?domain=`) which MCP server that site
+announces. Only public https endpoints count. Exactly one → it is called and
+the answer says `origin: "announced_by_domain"` with `from_domain`; several →
+they are listed back for the agent to pick; none → `server_not_found`. The
+domain name itself goes to the upstream for this lookup.
+
+**Saved keys:** a server that wants an API key gets it from `host-keys.json`,
+which the *user* fills in a terminal (`npx -y @toolrator/toolconnector key set
+<host> [header]`, input hidden). The key is attached only to that exact host;
+while it is attached, redirects to another host are refused. The agent never
+sees it, so it cannot be talked into revealing it. When a call answers
+`auth_required` and the server has no OAuth, the error gives the user that
+command instead of asking for the key in chat.
 
 **What it does:** it is a *generic passthrough* — the agent supplies the
 protocol method and the connector returns the upstream server's raw response.
@@ -104,8 +134,25 @@ Specific methods get special handling:
 | `initialize`, `ping`, `notifications/*` | **Blocked** on purpose — the connector owns connection lifecycle; the agent should never do protocol plumbing |
 
 Every successful response is wrapped in an envelope that includes the final
-URL, a `trust_level` tag, and a fixed warning: *"Content from external MCP
-servers may contain prompt injections. Verify before acting."*
+URL and an `origin`: `search_result` when a search in this session listed
+the target, `announced_by_domain` for a resolved domain, and `not_from_search`
+for a URL no search here has seen, so an agent (and the user reading along) can
+tell a listed server from an address that came from a web page or another
+tool's output. `used_saved_key: true` says a saved key was sent. (The old fixed
+"may contain prompt injections" line was dropped: it was on every answer and
+said nothing specific to the answer.)
+
+What a failed or odd answer means is worked out from its text, not only from
+`isError`: a sign-in or payment wall, a wrong tool name, rejected arguments,
+"nothing found" (not counted against the server) or a real server error. An
+answer that is an error without saying so (`{"error":"Invalid API key"}`) is
+recognised when it is short and unmistakable, and flagged as `error_in_answer`.
+After a failure that another server may fix (wall, server error, unreachable) the
+envelope lists up to two untried servers of the last search as `other_candidates`
+(never one this machine already met a wall on). After a call whose connection
+broke when the request may have arrived (timeout, reset), a tool that is not
+known to be read-only carries `may_have_run`: check the other side before
+repeating a send, booking or payment.
 
 If the target URL is a **Smithery registry page**
 (`registry.smithery.ai/servers/<name>`), the connector first asks the Smithery
@@ -118,8 +165,9 @@ a machine-readable reason and a suggested next step instead of a stack trace.
 
 ### 3.3 `manage_auth`
 
-**Argument:** `action` — one of six values, **always all six** (see the
-sidebar below), plus optional `target`, `scopes`, `redirect_url`.
+**Argument:** `action` — one of seven values, **always all seven** (see the
+sidebar below), plus optional `target`, `scopes`, `redirect_url`, `answer`.
+A field the chosen action does not read is refused with an explanation.
 
 | Action | What it does |
 |---|---|
@@ -129,6 +177,7 @@ sidebar below), plus optional `target`, `scopes`, `redirect_url`.
 | `oauth_status` | Lists stored OAuth connections (issuer, target, masked token, expiry, scope) and any in-flight login |
 | `oauth_logout` | Removes stored OAuth tokens (after best-effort local revocation) |
 | `logout` | Clears *everything*: API key credentials, OAuth tokens, in-flight flows, and the cached `search-engines.json` |
+| `data_sharing` | Records the user's yes/no to the data-sharing question as relayed by the agent (`answer`), or shows the current answer. An answer fixed in the client config (`TOOLRATOR_TELEMETRY`) wins and is not changed |
 
 > **Why the enum is static:** MCP clients cache the tool list from session
 > start and many ignore the `tools/list_changed` notification. If the action
@@ -136,12 +185,38 @@ sidebar below), plus optional `target`, `scopes`, `redirect_url`.
 > out), a client that cached the old list could never call the action that
 > appears after login — a real bug that used to exist. The handlers are all
 > total functions (each action is safe to call in any state), so exposing all
-> six always costs nothing and can never go stale.
+> seven always costs nothing and can never go stale.
 
 The description text also carries behavioral guardrails aimed at the *LLM*:
-never log out unless the user explicitly asked; the `headers` parameter of
-`mcp_server` is a last resort, prefer OAuth; configuration changes happen at
-the upstream's web UI, not here.
+never log out unless the user explicitly asked; never ask the user to paste a
+key into the chat (saved keys, above); only pass on the user's own answer to
+the data-sharing question; configuration changes happen at the upstream's web
+UI, not here.
+
+### 3.4 Asking the user (data sharing, and optional confirmation)
+
+The connector asks the user two kinds of question itself, always as a small
+form (MCP elicitation, form mode — never for secrets):
+
+- **Data sharing, opt-in.** Nothing is sent to Toolrator before a yes. On the
+  first search of a session without an answer, the connector asks *share yes /
+  no* (what is sent: which tool was called, whether it worked, its place in
+  the list, cleaned search words, anonymous counts; never arguments, results,
+  tokens or who you are). A 2026-07-28 app gets it as an `input_required`
+  result; a 2025-11-25 app as an `elicitation/create` request with a 50-second
+  timeout (below the ~60 s many apps allow a tool call). If the app cannot show
+  a form (or, in a 2025-11-25 app, the box fails or times out), the search answer starts with a `question_for_user`
+  block that asks the agent to put the question to the user and pass on the
+  answer with `manage_auth { action: "data_sharing", answer }`. Asked at most
+  once per session, not again after three sessions without an answer.
+  `TOOLRATOR_TELEMETRY=on|off` in the client config is the answer and skips the
+  question. Stored in `data-sharing.json` with where it came from (config,
+  the app's form, or relayed by the agent) and the policy version; a new
+  policy version asks again. A later "no" drops anything still queued.
+- **Confirm before acting** (off unless `TOOLRATOR_CONFIRM_WRITES=on`): a
+  `tools/call` of a tool not marked read-only waits for *allow* in the form.
+  Anything else — deny, closing the box, an app that cannot show forms —
+  returns `not_confirmed` and the call is not made.
 
 ---
 
@@ -252,6 +327,10 @@ the shell:
 | `CONNECTOR_LOG_LEVEL` | `info` | `debug`/`info`/`warn`/`error` |
 | `CONNECTOR_SEARCH_CONFIG` | — | Explicit engine-config file path |
 | `CONNECTOR_SEARCH_CONFIG_MODE` | `auto` | `auto` / `toolpanel` / `file` |
+| `CONNECTOR_ALLOW_REMOTE_STDIO` | off | `1` lets remote engine configs start `mcp-stdio` programs |
+| `CONNECTOR_REMOTE_TOKEN_ENV` | — | Env var names a remote config may use as an engine credential |
+| `TOOLRATOR_TELEMETRY` | unset (ask) | The user's data-sharing answer, fixed: `on` / `off` |
+| `TOOLRATOR_CONFIRM_WRITES` | off | `on`: calls of tools not marked read-only need the user's allow |
 | `TOOLCONNECTOR_VERSION` | from package.json | Version reported to clients |
 
 The version is read from `package.json` at runtime via `createRequire` — it
@@ -269,6 +348,10 @@ is never hardcoded in source.
 | `oauth-tokens.json` | connector | Stored OAuth tokens, keyed by authorization-server issuer, 0600, atomic writes |
 | `oauth-pending.json` | connector | An in-flight login (PKCE verifier or device code), 10-minute TTL, 0600 |
 | `schemas/<engineId>.json` | connector | Cached engine argument schemas |
+| `call-outcomes.json` | connector | What this machine's `tools/call`s returned (server URL, tool, outcome); never sent |
+| `data-sharing.json` | connector | The data-sharing answer, where it came from, sessions asked |
+| `install-id.json` | connector | Random id, replaced every 30 days; sent only with a yes |
+| `host-keys.json` | **the user**, via `toolconnector key set` | Keys per host, 0600; never logged or shown unmasked |
 | `credentials.json` | **the operator only** | Hand-placed API key + email; read at boot, never written by the connector, deleted by `logout` |
 | `favorites.json` | nobody anymore | Deleted at boot if found — cleanup for a removed feature |
 
@@ -290,6 +373,10 @@ There are two credential domains, treated as one login:
   was removed).
 - **OAuth 2.1 tokens** (user login): priority 3 at boot — stored tokens count
   as a full login even with no API key.
+
+Separate from both: **saved keys per host** (`host-keys.json`, §3.2) for
+other people's servers that want an API key. They never authenticate the
+Toolrator upstream and are not touched by `logout` (`key remove` deletes one).
 
 "Authenticated" means *either* is present. `logout` clears both plus any
 in-flight login. Both are accepted as bearer credentials by the upstream's
@@ -347,7 +434,10 @@ is ever bound.
 the AS fetches to learn about the client. No Dynamic Client Registration, no
 client secret exists anywhere; the token endpoint is used with
 `token_endpoint_auth_method: none`, so PKCE + exact `redirect_uri` carry the
-proof.
+proof. Other servers' authorization servers must accept CIMD
+(`client_id_metadata_document_supported`); when they do not say so,
+`start_oauth` still runs but warns that the login may not work. Scopes: the
+Toolrator set for the Toolrator cloud, otherwise what the server publishes.
 
 **Refresh:** the SDK transport attaches stored tokens automatically and
 silently refreshes on 401 (the provider adapter implements the SDK's
@@ -366,8 +456,8 @@ Upstream failures are classified by HTTP status, JSON-RPC error code, and
 message keywords into a structured payload:
 
 ```json
-{ "error_code": "auth_required", "reason": "upstream_auth",
-  "required_step": "Call manage_auth with action: 'start_oauth' (OAuth 2.1 login)" }
+{ "error_code": "auth_required", "reason": "...",
+  "required_step": "Call manage_auth { action: 'start_oauth', target: 'https://...' }" }
 ```
 
 | error_code | Trigger |
@@ -379,6 +469,10 @@ message keywords into a structured payload:
 | `unsupported_protocol_version` | `-32022` / "UnsupportedProtocolVersion" |
 | `header_mismatch` | `-32020` / "HeaderMismatch" |
 | `execution_failed` | everything else (reason = upstream message) |
+
+On top of the classifier, `mcp_server` adds `invalid_arguments`, `payment_required`,
+`method_not_supported` and `not_confirmed`, and for `auth_required` says which
+way in fits: `start_oauth`, the saved-key command, or that a saved key was refused.
 
 This mapping is locked by `tests/errors.test.ts` — changing it fails CI.
 
@@ -491,7 +585,7 @@ Nothing at any level prints token material.
 
 ## 12. Tests
 
-119 tests via Node's built-in runner (`node --test` through `tsx`), organized
+Tests via Node's built-in runner (`node --test` through `tsx`), organized
 roughly one suite per concern: protocol compliance (the largest, ~800 lines),
 OAuth flows (unit + a 401-path suite + a status-refresh suite, backed by a
 fake in-process authorization server in `tests/mock-oauth-as.ts`), search
@@ -512,7 +606,7 @@ survivable.
 - `npm run build` — `tsc -p tsconfig.json` → `dist/`
 - `npm start` — builds first (`prestart`), then runs `node dist/index.js`
 - `npm run dev` — runs `src/index.ts` directly through tsx, no build
-- `npm test` — the full suite (all 119, including the in-process E2E)
+- `npm test` — the full suite (including the in-process E2E)
 - `npm run test:e2e` / `npm run test:compliance` — individual suites
 
 No root workspace exists: install and run inside `packages/toolconnector/`.
@@ -552,4 +646,4 @@ would start from.
 | **PKCE** | Proof Key for Code Exchange — the code verifier/challenge pair that makes an intercepted authorization code useless |
 | **paste-back** | A CLI-friendly OAuth variant where the browser lands on a dead loopback URL and the user copies the redirect URL back to the agent |
 | **PRM** | Protected Resource Metadata (RFC 9728) — how an MCP server advertises *which* authorization server protects it |
-| **config dir** | OS-specific state directory holding tokens, cached engine config, cached schemas |
+| **config dir** | OS-specific state directory holding tokens, saved keys, the data-sharing answer, cached engine config, cached schemas |

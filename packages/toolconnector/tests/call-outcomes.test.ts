@@ -1,0 +1,110 @@
+/**
+ * Local call-outcome memory: classify what a call ran into, remember it on
+ * disk, and let the next search reflect it.
+ */
+import { test, describe } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CallOutcomeStore, classifyFailure, targetKey } from "../src/call-outcomes.js";
+import { compactSearchResult } from "../src/agent-output.js";
+
+describe("classifyFailure", () => {
+  test("payment walls win over auth wording", () => {
+    assert.equal(classifyFailure(402, ""), "payment_required");
+    assert.equal(classifyFailure(undefined, '{"error":"Payment Required","x402Version":1,"accepts":[{"maxAmountRequired":"10000"}]}'), "payment_required");
+    assert.equal(classifyFailure(401, "unauthorized: x402 payment required"), "payment_required");
+  });
+  test("logins and keys", () => {
+    assert.equal(classifyFailure(401, ""), "auth_required");
+    assert.equal(classifyFailure(undefined, "Error: API key is required. Pass your Keepa key."), "auth_required");
+  });
+  test("everything else is a plain failure", () => {
+    assert.equal(classifyFailure(500, "upstream timeout"), "failed");
+  });
+});
+
+test("stored outcomes carry no amount, even when read from an older file", () => {
+  const dir = mkdtempSync(join(tmpdir(), "tc-outcomes-"));
+  try {
+    writeFileSync(join(dir, "call-outcomes.json"), JSON.stringify([{ target: "https://p.example/mcp", tool: "t", outcome: "payment_required", at: "2026-11-01T00:00:00Z", detail: "0.01 USDC" }]));
+    const seen = new CallOutcomeStore(dir).forTarget("https://p.example/mcp");
+    assert.equal(seen[0].outcome, "payment_required");
+    assert.equal("detail" in seen[0], false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("targetKey ignores trailing slashes and host case", () => {
+  assert.equal(targetKey("https://API.Example.com/mcp/"), targetKey("https://api.example.com/mcp"));
+});
+
+test("outcomes persist across restarts in a private file", () => {
+  const dir = mkdtempSync(join(tmpdir(), "tc-outcomes-"));
+  try {
+    const a = new CallOutcomeStore(dir);
+    a.record("https://shop.example/mcp/", "lookup", "payment_required");
+    a.record("https://shop.example/mcp", "ping", "ok");
+    a.flush();
+    if (process.platform !== "win32") assert.equal(statSync(join(dir, "call-outcomes.json")).mode & 0o777, 0o600);
+    const b = new CallOutcomeStore(dir);
+    const seen = b.forTarget("https://shop.example/mcp");
+    assert.deepEqual(seen.map((o) => [o.tool, o.outcome]), [["ping", "ok"], ["lookup", "payment_required"]]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("search results reflect what this machine observed", () => {
+  const raw = {
+    hits: [
+      { mcp_name: "r/shop", display_name: "Shop", base_url: "https://shop.example/mcp", auth_status: "open", health_status: "healthy",
+        cost: { cost: "unknown" }, checks: { health_checked_at: "2026-10-25T10:00:00.000Z", tools_listed: "ok", auth_checked_at: null },
+        also_listed_as: ["r/shop-copy"],
+        capabilities: { tools: [{ name: "lookup", description: "Look up a product", cost: "unknown" }, { name: "ping", description: "Free. Ping.", cost: "free" }] } },
+      { mcp_name: "r/locked", display_name: "Locked", base_url: "https://locked.example/mcp", auth_status: "open", health_status: "healthy",
+        capabilities: { tools: [{ name: "find", description: "Find a product" }] } },
+    ],
+    total: 2,
+  };
+  const store = new CallOutcomeStore("unused", false);
+  store.record("https://shop.example/mcp", "lookup", "payment_required");
+  store.record("https://locked.example/mcp", "find", "auth_required");
+  const observations = (t: string) => store.forTarget(t);
+
+  test("signals are rendered with their dates and duplicates", () => {
+    const out = compactSearchResult(raw as any, "product lookup", 0) as any;
+    const shop = out.results[0];
+    assert.equal(shop.cost, undefined, "cost is said per tool, in before_call");
+    assert.deepEqual(shop.last_checked, { health: "2026-10-25", tools_list: "ok", auth_probe: "never" });
+    assert.deepEqual(shop.also_listed_as, ["r/shop-copy"]);
+    assert.match(shop.relevant_tools.find((t: any) => t.name === "ping").before_call, /^needs nothing known/);
+    assert.match(out.results[1].relevant_tools[0].before_call, /cost not stated \(not the same as free\)/, "no statement is unknown, never free");
+  });
+
+  test("a payment wall seen here marks the tool paid; a login wall says so on the tool", () => {
+    const out = compactSearchResult(raw as any, "product lookup", 0, { observations }) as any;
+    const lookup = out.results[0].relevant_tools.find((t: any) => t.name === "lookup");
+    assert.match(lookup.before_call, /payment per call, which the connector cannot make · cost from your own call · your last call: payment_required/);
+    assert.doesNotMatch(JSON.stringify(lookup), /price|amount/, "paid, never an amount");
+    assert.equal(out.results[0].your_calls[0].outcome, "payment_required");
+    assert.match(out.results[1].relevant_tools[0].before_call, /needs a sign-in \(a call from here was refused\)/);
+  });
+
+  test("filters apply to local observations too", () => {
+    const out = compactSearchResult(raw as any, "product lookup", 0, { observations, excludePaid: true, login: ["none"] }) as any;
+    assert.deepEqual(out.results.map((r: any) => r.id), ["r/shop"], "the server that demanded a login is gone");
+    assert.equal(out.results[0].relevant_tools.some((t: any) => t.name === "lookup"), false, "the tool that asked for payment is gone");
+  });
+
+  test("login: [none] treats an observed login wall as a login", () => {
+    for (const f of [{ login: ["none"] }]) {
+      const out = compactSearchResult(raw as any, "product lookup", 0, { observations, ...f } as any) as any;
+      assert.equal(out.results.some((r: any) => r.id === "r/locked"), false, JSON.stringify(f));
+    }
+    const any = compactSearchResult(raw as any, "product lookup", 0, { observations, login: ["none", "api_key"] } as any) as any;
+    assert.equal(any.results.some((r: any) => r.id === "r/locked"), true, "a filter that allows keys keeps it");
+  });
+});

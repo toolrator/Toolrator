@@ -233,7 +233,7 @@ Add this to your MCP client configuration (Node.js ≥20):
 
 `@latest` follows npm's latest release tag on a subsequent launch. Restart your MCP server/client to use an update; running processes and offline caches do not update themselves. Pin a tested version when reproducibility is required.
 
-Telemetry is off by default. Optional aggregate counts can be enabled with `TOOLRATOR_TELEMETRY=on`; endpoints, engine names and authentication credentials are excluded.
+To rank search by what actually works for agents, the connector reports the **outcome of calls to servers found through search** (server URL from the search result, tool name, outcome class, rank and the search words with e-mail addresses, URLs and numbers removed locally, plus a random install id). Arguments, results, credentials and any server not found through search are never sent. Turn it off with `TOOLRATOR_TELEMETRY=off`. Details: [toolconnector README](packages/toolconnector/README.md#-call-outcomes-for-search-ranking-on-by-default--toolrator_telemetryoff-turns-it-off).
 
 Restart the client, then ask it to run `manage_auth` with `action: "start_oauth"` and show the verification URL. After approving login, ask it to search the configured catalog. Results depend on the servers listed by that search engine.
 

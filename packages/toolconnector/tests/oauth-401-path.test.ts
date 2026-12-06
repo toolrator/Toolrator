@@ -340,7 +340,7 @@ describe("transport attach + 401 refresh retry", () => {
     const opts = await (ext as any).connectOpts("https://anything.example/mcp", {
       Authorization: "Bearer caller-header-wins",
     });
-    assert.deepEqual(opts, { headers: { Authorization: "Bearer caller-header-wins" } });
+    assert.deepEqual(opts, { headers: { Authorization: "Bearer caller-header-wins" }, sameOriginRedirectsOnly: true });
     assert.equal(opts.authProvider, undefined, "explicit headers must suppress the OAuth provider");
   });
 

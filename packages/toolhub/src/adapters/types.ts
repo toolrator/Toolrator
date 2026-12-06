@@ -147,6 +147,9 @@ export interface ToolDocument {
 
   /** Whether this document currently carries a vector. */
   has_vector?: boolean;
+
+  /** What the decision model picked for cost and login (see labeling/types.ts); set only by the indexer. */
+  decided?: import("../labeling/types.js").ToolDecided;
 }
 
 /**
@@ -158,6 +161,10 @@ export interface RawTool {
   description?: string;
   inputSchema?: Record<string, unknown>;
   annotations?: Record<string, unknown>;
+  /** Pre-rendered compact schema from a projected copy (no inputSchema). */
+  compactSchema?: string;
+  /** The decision model's pick for this tool, when the document carries one. */
+  decided?: import("../labeling/types.js").ToolDecided;
 }
 
 /**
@@ -166,6 +173,11 @@ export interface RawTool {
 export interface SearchOptions {
   /** Internal candidate pass restricted to display names; never capability dumps. */
   identityOnly?: boolean;
+  /**
+   * The whole query the vector was made from, when the keyword query is a
+   * part of it ("weather" of "weather in Berlin"): sets the semantic weight.
+   */
+  semanticQuery?: string;
   /** Maximum number of results to return. */
   limit?: number;
 
@@ -186,6 +198,31 @@ export interface SearchOptions {
 
   /** Maximum number of tool hits to extract and return. */
   maxTools?: number;
+
+  /** Drop servers/tools whose publisher states a per-call cost (unknown cost is kept). */
+  excludePaid?: boolean;
+
+  /** Keep only servers with auth_status "open". */
+  noLogin?: boolean;
+
+  /** Drop servers whose last health check failed. */
+  excludeUnhealthy?: boolean;
+
+  /** Keep only tools with one of these costs (free | partly_paid | paid | unknown); servers keep only matching tools. */
+  cost?: Array<"free" | "partly_paid" | "paid" | "unknown">;
+
+  /** Keep only tools with one of these logins (none | oauth | api_key | required | unknown). */
+  login?: Array<"none" | "oauth" | "api_key" | "required" | "unknown">;
+
+  /** Keep only servers whose auth_status is one of these (open | partial | required | unknown). */
+  auth?: string[];
+
+  /**
+   * Response shape. "full" (default): every hit carries its tool list.
+   * "summary": hits drop capabilities and carry tool_count + access instead
+   * (a fraction of the size; fetch a server's tools with GET /mcp/:name).
+   */
+  view?: "full" | "summary";
 }
 
 /**
@@ -198,6 +235,30 @@ export interface SearchHit extends SearchDocument {
    * scores across different adapter implementations.
    */
   _score?: number;
+
+  /** Roll-up of the per-tool `cost` fields (search responses only). */
+  cost?: {
+    cost: "free" | "paid" | "partly_paid" | "unknown";
+    paid_tools: number;
+    partly_paid_tools: number;
+    free_tools: number;
+    unknown_tools: number;
+    payment?: string;
+  };
+
+  /** Other ids listing the identical tool set (merged into this hit). */
+  also_listed_as?: string[];
+
+  /** What kinds of tools the server has: counts per cost/login label and tags (see access.ts). */
+  access?: import("../access.js").ServerAccess;
+
+  /** Tools removed from capabilities.tools by a cost/login filter. */
+  /** Set when the server meets the cost/login filter only with tools unrelated to the query. */
+  filter_match?: "other_tools";
+  tools_hidden?: number;
+
+  /** Number of tools (summary view, where capabilities are dropped). */
+  tool_count?: number;
 }
 
 export interface ToolHit {
@@ -213,6 +274,16 @@ export interface ToolHit {
   server_tags?: string[];
   server_health_status?: string;
   server_health_last_checked?: string;
+  /** Publisher-stated cost of one call: free | paid | partly_paid | unknown (never "free" by default). No amounts: prices vary. */
+  cost?: "free" | "paid" | "partly_paid" | "unknown";
+  /** How payment happens when stated ("x402", "credits"). */
+  payment?: string;
+  cost_source?: "tool_description" | "server_description" | "decision_model";
+  /** What a caller needs first: none | oauth | api_key | required | unknown (see access.ts). */
+  login?: "none" | "oauth" | "api_key" | "required" | "unknown";
+  login_source?: "tool_description" | "input_schema" | "server_description" | "server_probe" | "decision_model";
+  /** The stored decision model pick; used for the labels above and not part of responses. */
+  decided?: import("../labeling/types.js").ToolDecided;
 }
 
 /**
@@ -244,6 +315,13 @@ export interface SearchResult {
    */
   facets?: Record<string, Record<string, number>>;
 
+  /**
+   * Set by an adapter when it applied the server-level access filters
+   * (excludeUnhealthy, noLogin, auth) itself, so `total` already counts only
+   * servers that pass them.
+   */
+  accessFiltered?: boolean;
+
   /** Which presentation should be prominent: server grid or tool cards. */
   intent?: "server" | "tool";
 
@@ -256,6 +334,10 @@ export interface SearchResult {
     toolHits: number;
     usedToolIndex: boolean;
     fallbackReason?: string;
+    /** Listings folded into another hit because their tool set is identical. */
+    duplicatesMerged?: number;
+    /** Candidates removed by the access filters after retrieval (filters the engine applied are not counted). */
+    filteredOut?: number;
   };
 }
 
@@ -414,6 +496,9 @@ export interface SearchAdapter {
   /** Remove tool documents by their document ids. */
   deleteTools(ids: string[]): Promise<void>;
 
+  /** Ids of every tool document that belongs to any of these servers. */
+  listToolIdsByServers(mcpNames: string[]): Promise<string[]>;
+
   /** Execute a search against the tool index. */
   searchTools(query: string, options?: ToolSearchOptions): Promise<ToolSearchResult>;
 
@@ -428,6 +513,9 @@ export interface SearchAdapter {
 
   /** Minimal metadata of all server docs (incremental sync diffing). */
   getIndexList(): Promise<IndexListEntry[]>;
+
+  /** Every server's name and endpoint (finding mass-produced listing families). */
+  listEndpoints?(): Promise<Array<{ mcp_name: string; base_url?: string }>>;
 
   /** Minimal metadata of all tool docs (incremental sync diffing). */
   getToolIndexList(): Promise<IndexListEntry[]>;
@@ -456,4 +544,59 @@ export interface EmbeddingMeta {
   model: string;
   dimensions: number;
   updated_at: string;
+}
+
+// ---------------------------------------------------------------------------
+// Label backfill store (partial reads and writes, see label-backfill.ts)
+// ---------------------------------------------------------------------------
+
+/** What the label backfill reads of a tool document. */
+export interface LabelToolDoc {
+  id: string;
+  server_mcp_name: string;
+  tool_name: string;
+  tool_description: string;
+  compact_schema: string;
+  /** The stored pick, unvalidated (read it with sanitizeDecided). */
+  decided?: unknown;
+}
+
+/** The label backfill that is working on an index right now (at most one at a time). */
+export interface BackfillLease {
+  /** Random id of the run that holds it. */
+  owner: string;
+  startedAt: string;
+  /** Refreshed while the run is alive; a lease that stops being refreshed is a dead run. */
+  seenAt: string;
+  /** Servers finished, out of `total`. */
+  done: number;
+  total: number;
+}
+
+/**
+ * The few operations a label-only backfill needs. Writes are PARTIAL updates
+ * of existing documents: the stored vectors, the semantic text and every other
+ * field stay exactly as they are, nothing is re-embedded, and a document that
+ * does not exist is never created. (A normal index() replaces the whole document.)
+ */
+export interface LabelStore {
+  /** Number of server documents. */
+  labelServerCount(): Promise<number>;
+  /** A page of server documents in index order: identity, auth facts, content_hash and the stored tool copies. */
+  listServersForLabeling(offset: number, limit: number): Promise<SearchDocument[]>;
+  /** The tool documents of these servers (complete tool lists, longer texts than the server copies). */
+  listToolDocsForLabeling(mcpNames: string[]): Promise<LabelToolDoc[]>;
+  /**
+   * Replace the `capabilities` field of existing server documents. A server whose
+   * content_hash is no longer `expectHash` was re-indexed meanwhile and is skipped.
+   */
+  patchServerCapabilities(items: Array<{ mcp_name: string; capabilities: Record<string, unknown>; expectHash?: string }>): Promise<{ written: number; skipped: number; failed: number }>;
+  /** Set (or with null clear) `decided` on existing tool documents. */
+  patchToolDecided(items: Array<{ id: string; decided: object | null }>): Promise<{ written: number; failed: number }>;
+  /** Stored vectors by document id (null: no vector), for checking that a run left them alone. */
+  readVectors(kind: "servers" | "tools", ids: string[]): Promise<Map<string, number[] | null>>;
+  /** The lease stored with the index, or null. It lives in the index so every process and container sees it. */
+  readBackfillLease(): Promise<BackfillLease | null>;
+  writeBackfillLease(lease: BackfillLease): Promise<void>;
+  clearBackfillLease(): Promise<void>;
 }

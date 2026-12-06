@@ -10,7 +10,9 @@
 
 import type { RawTool, SearchDocument, ToolDocument } from "./adapters/types.js";
 import { generateCompactSchema } from "./compact-schema.js";
+import { sanitizeDecided } from "./labeling/types.js";
 import { createHash } from "node:crypto";
+import { cleanPublisherText } from "./text-clean.js";
 
 /** Tool index builder limits (defaults; overridable per server). */
 export interface ToolBuildOptions {
@@ -54,7 +56,9 @@ export function buildToolDocumentsForServer(
   const updatedAt = server.updated_at ?? new Date().toISOString();
   return picked.map((tool) => {
     const description = truncateSafe(tool.description ?? "", options.maxToolDescChars);
-    const schema = generateCompactSchema(tool.inputSchema, options.maxToolSchemaChars);
+    const schema = tool.inputSchema || !tool.compactSchema
+      ? generateCompactSchema(tool.inputSchema, options.maxToolSchemaChars)
+      : truncateSafe(tool.compactSchema, options.maxToolSchemaChars);
     const context = `${server.display_name}${server.provider ? ` by ${server.provider}` : ""}`;
     const semanticText = buildToolSemanticText(
       tool.name,
@@ -83,6 +87,7 @@ export function buildToolDocumentsForServer(
       semantic_text: semanticText,
       content_hash: server.content_hash ? `${server.content_hash}:tools:${hashString(semanticText)}` : hashString(semanticText),
       has_vector: false,
+      ...(tool.decided ? { decided: tool.decided } : {}),
     };
   });
 }
@@ -103,14 +108,34 @@ function extractRawTools(server: SearchDocument): RawTool[] {
     .filter((t): t is RawTool => !!t && typeof t === "object" && typeof (t as RawTool).name === "string")
     .map((t) => ({
       name: t.name,
-      description: typeof t.description === "string" ? t.description : undefined,
+      description: typeof t.description === "string" ? cleanPublisherText(t.description) : undefined,
       inputSchema: isRecord(t.inputSchema) ? (t.inputSchema as Record<string, unknown>) : undefined,
+      // Projected copies (/admin/dump, the public API, TOOLHUB_SERVER_TOOL_SCHEMAS=off)
+      // carry only the compact string; keep it instead of an empty schema.
+      compactSchema: compactSchemaOf(t),
       annotations: isRecord(t.annotations) ? (t.annotations as Record<string, unknown>) : undefined,
+      decided: sanitizeDecided((t as { decided?: unknown }).decided),
     }));
 }
 
+function compactSchemaOf(tool: unknown): string | undefined {
+  // Crawl exports say compact_schema; served search hits say compactSchema.
+  const t = tool as { compact_schema?: unknown; compactSchema?: unknown };
+  const value = typeof t.compact_schema === "string" && t.compact_schema.trim() ? t.compact_schema : t.compactSchema;
+  return typeof value === "string" && value.trim() ? cleanPublisherText(value) : undefined;
+}
+
 function orderTools(tools: RawTool[]): RawTool[] {
-  const named = tools.filter((t) => t.name.trim().length > 0);
+  // One document per tool name: a server listing a name twice used to
+  // overwrite its own tool doc (same id) and overstate toolsIndexed. The
+  // first listing with a description wins.
+  const byName = new Map<string, RawTool>();
+  for (const t of tools) {
+    if (t.name.trim().length === 0) continue;
+    const seen = byName.get(t.name);
+    if (!seen || (!(seen.description ?? "").trim() && (t.description ?? "").trim())) byName.set(t.name, t);
+  }
+  const named = [...byName.values()];
   // Stable sort: tools with descriptions first (crawl order preserved within groups)
   const withDesc = named.filter((t) => (t.description ?? "").trim().length > 0);
   const withoutDesc = named.filter((t) => (t.description ?? "").trim().length === 0);

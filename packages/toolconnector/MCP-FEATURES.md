@@ -80,6 +80,7 @@ coverage in `tests/stdio-protocol.test.ts`.
 | 5.3 | Accept `requestState` + `inputResponses` on retry | SEP-2322 | ✅ | `tools.ts` | Exposed via `mcp_server` passthrough — `tools/call` with `params { requestState, inputResponses }`. |
 | 5.4 | Pass `inputResponses` + `requestState` to `tools/call` | SEP-2322 | ✅ | `mcp-client.ts` | Passed into client request parameters on retry. |
 | 5.5 | `resultType: "complete"` on all normal results | SEP-2322 | ✅ | `tools.ts` | Treated properly. |
+| 5.6 | The connector asks the user itself (form mode, never for secrets) | SEP-2322 | ✅ | `tools.ts` | The data-sharing question and, with `TOOLRATOR_CONFIRM_WRITES=on`, the allow/deny for calls that may change something. 2026-07-28 apps get `input_required`; 2025-11-25 apps get `elicitation/create` (50 s timeout). Apps without the form capability: the data question goes to the agent instead; search never waits. Tests: `data-sharing.test.ts`, `host-keys-and-domains.test.ts`. |
 
 ---
 
@@ -89,7 +90,7 @@ coverage in `tests/stdio-protocol.test.ts`.
 |---|---------|----------|--------|----------|-------|
 | 6.1 | Advertise `io.modelcontextprotocol/tasks` in client capabilities | SEP-2663 | ✅ | `mcp-client.ts` | Configured `capabilities: { tasks: {} }`. |
 | 6.2 | `tasks/get` (poll task status) | SEP-2663 | ✅ | `tools.ts` | Exposed via `mcp_server` passthrough (`method: "tasks/get"`). |
-| 6.3 | `tasks/update` (send input to running task) | SEP-2663 | ✅ | `tools.ts` | Exposed via `mcp_server` passthrough (`method: "tasks/update"`, `params { taskId, status }`). |
+| 6.3 | `tasks/update` (send input to running task) | SEP-2663 | ✅ | `tools.ts` | Exposed via `mcp_server` passthrough (`method: "tasks/update"`, `params { taskId, inputResponses }`). |
 | 6.4 | `tasks/cancel` (cancel running task) | SEP-2663 | ✅ | `tools.ts` | Exposed via `mcp_server` passthrough (`method: "tasks/cancel"`). |
 | 6.5 | Detect task handle in `tools/call` response | SEP-2663 | ✅ | `tools.ts` | Returned in raw execution payload. |
 

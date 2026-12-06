@@ -300,3 +300,50 @@ test("custom catalogs keep tool indexes and embedding metadata isolated", async 
   }
   assert.deepEqual(seen, ["catalog_a_meta", "catalog_b_meta", "toolhub_meta"]);
 });
+
+test("server access filters become engine filter expressions", async () => {
+  const { serverAccessFilters } = await import("../src/adapters/meilisearch.js");
+  assert.deepEqual(serverAccessFilters(undefined), []);
+  assert.deepEqual(serverAccessFilters({ excludeUnhealthy: true, noLogin: true }), [`health_status != "unhealthy"`, `auth_status = "open"`]);
+  assert.deepEqual(serverAccessFilters({ auth: ["open", "partial"] }), [`auth_status IN ["open", "partial"]`]);
+  assert.deepEqual(serverAccessFilters({ auth: ["unknown"] }), [`(auth_status NOT EXISTS OR auth_status = "unknown")`]);
+  assert.deepEqual(serverAccessFilters({ auth: ["open", "bad\" OR 1"] }), [`auth_status IN ["open"]`], "only label-shaped values reach the filter");
+});
+
+test("an index whose settings predate auth_status filtering still answers, filtered after retrieval", async () => {
+  const params: Array<Record<string, unknown>> = [];
+  const adapter = new MeiliSearchAdapter({ url: "http://localhost:7700", searchKey: "", adminKey: "", indexName: "mcp_servers" });
+  const fakeIndex = {
+    search: async (_q: unknown, p: Record<string, unknown>) => {
+      params.push(JSON.parse(JSON.stringify(p)));
+      if (params.length === 1) {
+        throw Object.assign(new Error("Attribute `auth_status` is not filterable. Available filterable attributes are: `health_status, provider, tags`."), { code: "invalid_search_filter" });
+      }
+      return { hits: [{ id: "a", mcp_name: "a", display_name: "A" }], estimatedTotalHits: 1 };
+    },
+  };
+  Object.assign(adapter, { searchClient: { index: () => fakeIndex } });
+  const result = await adapter.search("weather", { noLogin: true, provider: "acme" });
+  assert.equal(result.hits.length, 1);
+  assert.equal(result.accessFiltered, undefined, "the service must not trust the engine count");
+  assert.deepEqual(params[0].filter, [`provider = "acme"`, `auth_status = "open"`]);
+  assert.deepEqual(params[1].filter, [`provider = "acme"`]);
+});
+
+test("backfill lease: only a missing document reads as free; other errors are not 'nobody is running'", async () => {
+  const adapter = new MeiliSearchAdapter({ url: "http://localhost:7700", searchKey: "", adminKey: "", indexName: "mcp_servers" });
+  let failure: unknown;
+  let seen = "";
+  (adapter as unknown as { adminClient: unknown }).adminClient = {
+    index: (name: string) => ({ getDocument: async (id: string) => { seen = `${name}/${id}`; if (failure) throw failure; return { id, owner: "o", startedAt: "s", seenAt: "t", done: 1, total: 2 }; } }),
+  };
+  assert.deepStrictEqual(await adapter.readBackfillLease(), { owner: "o", startedAt: "s", seenAt: "t", done: 1, total: 2 });
+  assert.strictEqual(seen, "toolhub_meta/label_backfill");
+  failure = Object.assign(new Error("Document `label_backfill` not found."), { cause: { code: "document_not_found" } });
+  assert.strictEqual(await adapter.readBackfillLease(), null);
+  failure = Object.assign(new Error("Index `toolhub_meta` not found."), { cause: { code: "index_not_found" } });
+  assert.strictEqual(await adapter.readBackfillLease(), null);
+  failure = new Error("fetch failed");
+  await assert.rejects(adapter.readBackfillLease(), /fetch failed/);
+});
+

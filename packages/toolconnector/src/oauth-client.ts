@@ -63,7 +63,7 @@ export interface PrmMetadata {
 export async function discoverAsForTarget(
   targetUrl: string,
   logger: Logger,
-): Promise<{ as: AsMetadata; resource?: string } | null> {
+): Promise<{ as: AsMetadata; resource?: string; scopes?: string[] } | null> {
   let parsed: URL;
   try {
     parsed = new URL(targetUrl);
@@ -79,6 +79,8 @@ export async function discoverAsForTarget(
 
   let issuerOrigin: string | null = null;
   let resource: string | undefined;
+  // The scopes the server itself names (RFC 9728): what a login to it asks for.
+  let scopes: string[] | undefined;
 
   for (const prmUrl of prmUrls) {
     try {
@@ -89,6 +91,7 @@ export async function discoverAsForTarget(
         if (candidate) {
           issuerOrigin = candidate;
           resource = prm.resource;
+          if (Array.isArray(prm.scopes_supported)) scopes = prm.scopes_supported.filter((s): s is string => typeof s === "string" && !!s.trim());
           break;
         }
       }
@@ -132,13 +135,22 @@ export async function discoverAsForTarget(
       const res = await fetchWithTimeout(candidate, { method: "GET" }, DISCOVERY_TIMEOUT_MS);
       if (res.ok) {
         const as = (await res.json()) as AsMetadata;
-        if (as.issuer && as.token_endpoint) return { as, resource };
+        if (as.issuer && as.token_endpoint) return { as, resource, ...(scopes?.length ? { scopes } : {}) };
       }
     } catch (err) {
       logger.debug(`AS metadata fetch failed at ${candidate}: ${String(err)}`);
     }
   }
   return null;
+}
+
+/**
+ * Does the login server state that it accepts this connector's client id? The
+ * connector identifies itself by a client id metadata document (a URL) and does
+ * not register itself, so a server that does not accept those rejects the login.
+ */
+export function acceptsThisClient(as: AsMetadata): boolean {
+  return as.client_id_metadata_document_supported === true;
 }
 
 // ---------------------------------------------------------------------------
@@ -162,6 +174,25 @@ export interface StartResult {
   scope: string;
   /** Device only: RFC 8628 §3.2 minimum poll interval in seconds. */
   interval?: number;
+}
+
+/**
+ * Who is asking whom, in one line the agent passes on to the user: the server the
+ * connector is being signed in to, and the host of the page the user is about to open.
+ * The login page is run by the server's authorization server, which can be another
+ * host than the server itself (a shared identity provider), so both are named and
+ * the user can see at a glance whether the page is the one they expect.
+ */
+export function describeLoginParties(target: string, loginUrl: string, scope?: string): string {
+  const host = (u: string): string => {
+    try { return new URL(u).host; } catch { return u; }
+  };
+  const server = host(target);
+  const page = host(loginUrl);
+  const scopeText = scope ? ` Access requested: ${scope}.` : "";
+  return page === server
+    ? `This signs the connector in to ${server}; the login page belongs to the same host.${scopeText}`
+    : `This signs the connector in to ${server}. The login page is on ${page}, a different host (the server's login provider): continue only if you expect that.${scopeText}`;
 }
 
 export class OAuthFlowError extends Error {
@@ -191,8 +222,14 @@ export class OAuthClient {
    * Begin an interactive login for `target`. Prefers the device grant when
    * the AS advertises one; otherwise prepares the paste-back flow. Both write
    * a pending grant which complete*() consumes.
+   *
+   * Without `scopes` the login asks for what the server itself names (its
+   * protected-resource metadata), or for no particular scope: never for
+   * another service's permissions. `knownToWork` marks the connector's own
+   * login server; for any other the answer says up front when that server does
+   * not state that it accepts this connector's client id.
    */
-  async startLogin(target: string, scopes: string[]): Promise<StartResult> {
+  async startLogin(target: string, scopes?: string[], opts: { knownToWork?: boolean } = {}): Promise<StartResult> {
     const discovered = await discoverAsForTarget(target, this.logger);
     if (!discovered) {
       throw new OAuthFlowError(
@@ -201,7 +238,10 @@ export class OAuthClient {
       );
     }
     const { as, resource } = discovered;
-    const scope = scopes.join(" ");
+    const scope = (scopes ?? discovered.scopes ?? []).join(" ");
+    const mayNotWork = !opts.knownToWork && !acceptsThisClient(as)
+      ? `Note: this login server does not state that it accepts this connector's client id (a client id metadata document). If the page shows an error about the client or app, this server's login does not work with toolconnector: tell the user, and use a key for this server or another result instead.`
+      : undefined;
 
     if (as.device_authorization_endpoint) {
       const res = await fetchWithTimeout(
@@ -238,10 +278,12 @@ export class OAuthClient {
       const lines = [
         `Open this URL in a browser and approve the sign-in:`,
         `  ${flow.verification_uri_complete || flow.verification_uri}`,
+        describeLoginParties(target, flow.verification_uri_complete || flow.verification_uri, scope),
         ``,
         `If the page asks for a code, enter: ${flow.user_code}`,
         ``,
         `The connector polls in the background and finishes automatically.`,
+        ...(mayNotWork ? [``, mayNotWork] : []),
       ];
       return {
         kind: "device",
@@ -283,10 +325,12 @@ export class OAuthClient {
     const instructions = [
       `Open this URL in a browser and approve the sign-in:`,
       `  ${authorizeUrl.toString()}`,
+      describeLoginParties(target, authorizeUrl.toString(), scope),
       ``,
       `After approving, the browser lands on a page that will not load`,
       `(a local address). Copy the FULL URL from the address bar and give`,
       `it back to complete the sign-in (manage_auth action "complete_oauth").`,
+      ...(mayNotWork ? [``, mayNotWork] : []),
     ].join("\n");
     return { kind: "paste-back", instructions, scope };
   }
