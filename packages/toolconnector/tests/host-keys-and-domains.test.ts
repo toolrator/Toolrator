@@ -26,8 +26,8 @@ describe("the key store", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "tc-keys-"));
     try {
       const store = new HostKeyStore(dir);
-      assert.equal(store.set("https://API.example.com/mcp?x=1", "x-api-key", "sk-live-abcdef123456"), "api.example.com");
-      assert.equal(store.forUrl("https://api.example.com/other")?.value, "sk-live-abcdef123456");
+      assert.equal(store.set("https://API.example.com/mcp?x=1", "x-api-key", "sk-" + "live-abcdef123456"), "api.example.com"); // split: no key-shaped literal (secret scan)
+      assert.equal(store.forUrl("https://api.example.com/other")?.value, "sk-" + "live-abcdef123456");
       assert.equal(store.forUrl("https://api.example.com:8443/mcp"), undefined, "another port is another host");
       assert.equal(store.forUrl("https://evil.example.com/mcp"), undefined);
       assert.equal(store.forUrl("https://api.example.com.evil.net/mcp"), undefined);

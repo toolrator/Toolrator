@@ -80,7 +80,7 @@ describe("'nothing found' in plain words", () => {
 
 describe("search words never carry a marked secret", () => {
   test("known key prefixes, random strings and words announced as secrets", () => {
-    for (const secret of ["glpat-AbCdEfGhIjKlMnOpQrSt", "npm_AbCdEfGhIjKlMnOpQrStUvWx", "hf_AbCdEfGhIjKlMnOp", "AbCdEfGhIjKlMnOpQrSt"]) {
+    for (const secret of ["glpat-" + "AbCdEfGhIjKlMnOpQrSt", "npm_" + "AbCdEfGhIjKlMnOpQrStUvWx", "hf_" + "AbCdEfGhIjKlMnOp", "AbCdEfGhIjKlMnOpQrSt"] /* split: no key-shaped literals (secret scan) */) {
       assert.equal(normalizeQueryForUsage(`weather ${secret} today`), "weather today", secret);
     }
     assert.equal(normalizeQueryForUsage("password hunter2 reset"), "password reset");

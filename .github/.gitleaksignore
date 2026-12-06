@@ -1,0 +1,6 @@
+# Known false positives of the secret scan, by gitleaks fingerprint (commit:file:rule:line).
+# Each entry was checked by hand: fake test values or a documentation example, no real key.
+# Add an entry only after checking; a real key must be replaced at its issuer instead.
+af6249b3f7e1f5ac992f84b32364c6edb7abfe08:packages/toolconnector/tests/host-keys-and-domains.test.ts:generic-api-key:29
+af6249b3f7e1f5ac992f84b32364c6edb7abfe08:packages/toolconnector/tests/agent-hints-wording.test.ts:gitlab-pat:83
+0e35f2fb4ddc7654a8c65845d28df26aef4d609a:packages/toolhub/README.md:curl-auth-header:82
