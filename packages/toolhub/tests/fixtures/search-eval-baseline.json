@@ -1,5 +1,5 @@
 {
-  "updatedAt": "2026-12-06T15:46:33.379Z",
+  "updatedAt": "2026-12-06T15:48:09.541Z",
   "local": {
     "weighted": 81,
     "precisionAt1": 0.7188,
@@ -13,12 +13,6 @@
     "toolEvidenceRate": 100,
     "falseToolRate": 0,
     "__history": [
-      {
-        "weighted": 80,
-        "precisionAt3": 0.875,
-        "toolPrecisionAt3": 0.9375,
-        "intentAccuracy": 63
-      },
       {
         "weighted": 78,
         "precisionAt3": 0.875,
@@ -70,6 +64,12 @@
       {
         "weighted": 81,
         "precisionAt3": 0.9063,
+        "toolPrecisionAt3": 0.9375,
+        "intentAccuracy": 63
+      },
+      {
+        "weighted": 79,
+        "precisionAt3": 0.875,
         "toolPrecisionAt3": 0.9375,
         "intentAccuracy": 63
       }
