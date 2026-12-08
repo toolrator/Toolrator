@@ -78,10 +78,32 @@ describe("search results reflect what this machine observed", () => {
     const out = compactSearchResult(raw as any, "product lookup", 0) as any;
     const shop = out.results[0];
     assert.equal(shop.cost, undefined, "cost is said per tool, in before_call");
-    assert.deepEqual(shop.last_checked, { health: "2026-10-25", tools_list: "ok", auth_probe: "never" });
+    assert.equal(shop.last_checked, "health 2026-10-25 · tool list ok · login never");
     assert.deepEqual(shop.also_listed_as, ["r/shop-copy"]);
     assert.match(shop.relevant_tools.find((t: any) => t.name === "ping").before_call, /^needs nothing known/);
     assert.match(out.results[1].relevant_tools[0].before_call, /cost not stated \(not the same as free\)/, "no statement is unknown, never free");
+  });
+
+  test("a server whose daily checks fail says since when, and when it last worked", () => {
+    const failing = { hits: [{ ...raw.hits[0], health_status: "unhealthy",
+      checks: { health_checked_at: "2026-12-06T03:00:00.000Z", tools_listed: "ok", auth_checked_at: null, unusable_since: "2026-11-20T03:00:00.000Z", last_ok_at: "2026-11-19T03:00:00.000Z" } }], total: 1 };
+    const out = compactSearchResult(failing as any, "product lookup", 0) as any;
+    assert.equal(out.results[0].health, "unhealthy");
+    assert.equal(out.results[0].last_checked, "health 2026-12-06 · tool list ok · login never · failing since 2026-11-20, last worked 2026-11-19");
+  });
+
+  test("an OAuth login that does not accept this connector is said before the agent tries (3.5)", () => {
+    const oauthHit = (oauth_clients?: unknown) => ({ hits: [{ mcp_name: "o/notes", display_name: "Notes", description: "Notes.", base_url: "https://notes.example/mcp",
+      auth_status: "required", auth_methods: "oauth2.1", health_status: "healthy", ...(oauth_clients !== undefined ? { oauth_clients } : {}),
+      capabilities: { tools: [{ name: "read_note", description: "Read a note.", cost: "unknown", login: "oauth" }] } }], total: 1 });
+    const note = (h: unknown, signedIn = false) => (compactSearchResult(h as any, "notes", 0, { signedIn: () => signedIn }) as any).results[0].login_note;
+    assert.match(note(oauthHit([])), /does not accept this connector/);
+    assert.match(note(oauthHit(["dynamic_registration"])), /does not accept this connector/, "the connector does not register itself");
+    assert.equal(note(oauthHit(["client_id_metadata"])), undefined);
+    assert.equal(note(oauthHit()), undefined, "not read: nothing is claimed");
+    assert.equal(note(oauthHit([]), true), undefined, "a login stored here already works");
+    const keyOnly = { hits: [{ ...oauthHit([]).hits[0], auth_methods: "bearer", capabilities: { tools: [{ name: "read_note", login: "api_key" }] } }] };
+    assert.equal(note(keyOnly), undefined, "only OAuth logins");
   });
 
   test("a payment wall seen here marks the tool paid; a login wall says so on the tool", () => {

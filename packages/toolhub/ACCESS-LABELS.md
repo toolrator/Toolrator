@@ -50,6 +50,33 @@ happens when it is stated (`x402`, `credits`).
 from this machine hit a payment wall), `observed_by_agents` (several agents'
 calls did).
 
+### Checked calls (in the document)
+
+An index operator that calls tools itself (anonymously, only tools that are
+safe to call) sends the outcome with the document, per tool:
+
+```json
+{ "name": "geocode", "checked_call": { "outcome": "ok", "at": "2026-12-07T03:12:00Z" } }
+```
+
+The search service combines it with the stated labels before it filters,
+ranks and counts, so `cost: free` finds a tool a call showed to be free and
+the counts on the page match the filter. An observation beats a statement:
+
+| `outcome` | Effect |
+|---|---|
+| `payment_required` | `paid` (a stated free tier stays `partly_paid`: a free tier can still ask an anonymous caller to pay) |
+| `ok`, `empty` | `free`; a tool stated as `paid` answered for free, so it is `partly_paid` |
+| `auth_required` | `login: required` |
+| `invalid_arguments`, `tool_not_found`, `unreachable`, `server_error` | nothing |
+
+The outcomes are the classes Toolconnector reports for real calls, so a
+check and an agent's call mean the same thing.
+
+An outcome counts for 45 days from `at` (and not at all with a date in the
+future); after that the stated label applies again. Unknown outcomes are
+dropped when the document is indexed.
+
 ## `login` (per tool)
 
 | Label | Meaning | Where it comes from |
@@ -167,6 +194,23 @@ rules now settle that tool, so a rule never has to argue with an older model pic
 `TOOLHUB_DECISION_QUESTIONS=cost` keeps login with the rules (the model added
 little for login: see the numbers below). The fingerprint includes which
 questions were asked, so a tool whose settled label changes is asked again.
+
+### Labels hang on the content: clones share them
+
+The fingerprint covers the tool's name, description and input parameters and
+its server's description, not the server's name (the model still sees the name
+as context). The same tool content on servers with different names (clones of
+one template) is asked once: in one indexing call, across calls of the same
+process, and across the whole index in the backfill. Answers stored before
+2026-12-07, when the name was part of the fingerprint, are recognised and kept.
+
+### Daily label run
+
+`TOOLHUB_LABEL_DAILY_USD=N` (unset = off; needs `TOOLHUB_DECISION_API_KEY`) runs the
+label backfill below once a day inside the server, at `TOOLHUB_LABEL_HOUR_UTC`
+(default 2) o'clock UTC, until N USD of input tokens are spent. It picks up what
+indexing left open (a push asks at most `MAX_PER_RUN` tools for at most `MAX_MS`),
+reuses every stored answer and writes only the picks.
 
 ### Label backfill (labels for an index that already exists)
 

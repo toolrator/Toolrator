@@ -52,6 +52,7 @@
 // ---------------------------------------------------------------------------
 
 import { resolve } from "node:path";
+import { yieldToSearches } from "./search-first.js";
 
 export interface EmbeddingProvider {
   /** Provider kind ("local" | "openai-compatible"). */
@@ -137,6 +138,13 @@ const MODEL_REGISTRY: Record<string, ModelSpec> = {
 function envPositive(name: string): number | undefined {
   const value = Number(process.env[name]);
   return Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function envNonNegative(name: string): number | undefined {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return undefined;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
 /**
@@ -489,6 +497,7 @@ export class Embedder implements EmbeddingProvider {
   readonly maxInputChars: number;
   private readonly batchSize: number;
   private readonly maxBatchChars: number;
+  private readonly maxSearchPauseMs: number;
   private pipelinePromise: any = null;
 
   constructor(
@@ -501,7 +510,13 @@ export class Embedder implements EmbeddingProvider {
     // The local provider is opt-in and its peak RAM is bounded by the batch
     // size, so the operator must choose it explicitly — no silent default.
     this.batchSize = requireEnvPositive("TOOLHUB_EMBEDDING_BATCH_SIZE", "TOOLHUB_EMBEDDING_PROVIDER=local");
-    this.maxBatchChars = envPositive("TOOLHUB_EMBEDDING_MAX_BATCH_CHARS") ?? 100_000;
+    // Default: one model input per forward pass (several short texts fit).
+    // Each pass blocks the main thread, and a search waits for the pass in
+    // front of it. Measured with 160 mixed texts on 2 threads: 24,000 chars per
+    // pass took 58 s and blocked up to 8.6 s; one input per pass took about 30 s and
+    // blocked 0.6 s at most (less padding to the longest text in a pass).
+    this.maxBatchChars = envPositive("TOOLHUB_EMBEDDING_MAX_BATCH_CHARS") ?? this.maxInputChars;
+    this.maxSearchPauseMs = envNonNegative("TOOLHUB_SEARCH_PAUSE_MS") ?? 2_000;
   }
 
   private async getPipeline() {
@@ -604,6 +619,9 @@ export class Embedder implements EmbeddingProvider {
 
     const extractor = await this.getPipeline();
     for (const batch of buildBatches(batches, this.batchSize, this.maxBatchChars)) {
+      // Let a running search go first (see search-first.ts). Also keeps
+      // /health answering during long jobs. A query never waits.
+      if (kind === "document") await yieldToSearches(this.maxSearchPauseMs);
       const output = await extractor(batch.map((b) => b.text), { pooling: "mean", normalize: true });
       const data = output.data as Float32Array;
       if (data.length !== batch.length * dims) {
@@ -621,8 +639,6 @@ export class Embedder implements EmbeddingProvider {
         for (let d = 0; d < dims; d++) sum[d] += data[i * dims + d] * w;
         weights.set(item, (weights.get(item) ?? 0) + w);
       }
-      // Yield between forward passes so long embedding jobs keep serving /health.
-      await new Promise((resolve) => setImmediate(resolve));
     }
 
     // Unexpected batch shape → all nulls, the previous contract.

@@ -13,20 +13,55 @@ Package versions are independent; each version heading identifies its package an
 - **Toolhub:** discovery states whether a call costs money. Every tool carries `cost` (`free` | `paid` | `partly_paid` | `unknown`) with `payment` (`x402`, `credits`) and `cost_source` when its publisher states them; servers carry a roll-up (`paid` only when every tool is). No amounts: prices vary, so none are extracted or returned. Only unambiguous statements count, and silence is `unknown`, never `free`. Measured on ~11.5k real tool descriptions.
 - **Toolhub:** `exclude_paid`, `no_login` and `exclude_unhealthy` search filters; identical tool sets listed under several ids are returned once with `also_listed_as`; a failed health check lowers the rank (login status does not).
 - **CI:** secret scan (gitleaks, pinned and checksum-verified) on pushes, pull requests and weekly over the whole history.
+- **Toolhub:** a server that answers without a login but lists no tools, resources or prompts can be marked `health_status: "empty"`; it ranks lower like an unhealthy one and `exclude_unhealthy` drops it.
+- **Toolhub:** a daily label run (`TOOLHUB_LABEL_DAILY_USD`, off by default) labels the tools indexing left open, within a budget, writing only the labels.
+- **Toolhub:** documents can carry per-tool `checked_call` (the outcome of a real call and its date, valid 45 days). Labels, filters and counts all use it, so a filtered page and its labels always agree.
+- **Toolhub:** documents can carry `oauth_clients`, the OAuth client types a listing's login announces; results pass it through.
+- **Toolhub:** a server the question names comes first. When part of a short question is exactly a server's name ("stripe create invoice") and the rest of the question fits that server, it is put first (at most 2 servers per search). The same rule for every name; no list of brands.
+- **Toolhub:** a clone family (listings on one host with nearly the same tools) takes one place in the results; its best-ranked listing names the others in `more_like_this` (how many, and some ids). Nothing is deleted or relabelled.
+- **Toolhub:** documents can carry `url_variables` for a template address (`https://{host}/mcp`), passed through to results, so a client can say what to fill in.
 
 ### Fixed
 
+- **Toolhub:** a document's labels are re-read at least daily, so a checked call stops counting when it expires.
+- **Toolhub:** a required key argument in a tool's input schema beats a decision model's "no login".
+- **Toolhub:** a price like "$0.03 per lead" after a comma could be read as "$0." and label a paid tool free; a stated non-zero price now always beats a zero reading, and a free sample next to a price is `partly_paid`.
 - **Toolhub:** semantic search has a time budget (`TOOLHUB_SEMANTIC_BUDGET_MS`, default 2000) with a lexical fallback, and the embedding model loads at startup.
+- **Toolhub:** a server with very many tools no longer sits "in the middle of everything": its vector takes tool names only while the text fits one embedding piece, so one good match beats many middling ones.
+- **Toolhub:** searches no longer wait behind document embedding: embedding makes one model input per pass and waits for running searches before its next pass, at most `TOOLHUB_SEARCH_PAUSE_MS` (default 2000).
 - **Toolhub:** ONNX Runtime's CPU memory arena is off by default (`TOOLHUB_ONNX_MEM_ARENA=on` restores it). It held several GB after bulk indexing. `TOOLHUB_ONNX_THREADS` now applies to the node backend (it only set the wasm backend before).
 - **Toolhub, Toolpanel:** lockfiles refreshed to hono 4.13.23 and @hono/node-server 2.1.11 (Toolpanel also zod 4.6.7); development dependencies updated.
 
 ### Changed
 
+- **Toolhub:** indexing keeps a document's stored vector when the text it was made from is unchanged (`semantic_hash`), so a change of facts such as health or login costs no embedding.
+- **Toolhub:** decision labels are keyed on the tool's content, not its server's name: copies of a server under other names share one answer. Answers stored under the old key are kept.
+- **Toolhub:** the decision model's "busy" answers (HTTP 503, 529) are waited out and retried like a rate limit (HTTP 429).
 - **Toolhub:** indexing swaps retain the active index on failure; embedding requests use bounded chunks, pooling, and retry handling.
 - **Toolhub:** transient Meilisearch failures (408/429/5xx, network resets) on search are retried with backoff before failing; the local embedding path streams chunk pooling (halves peak memory on full-catalog reindexes) and yields between batches so `/health` stays responsive during long embedding jobs.
 - Baseline-update workflows check out `main` and rebase before pushing their generated changes.
 - Toolhub bounds search/cache work and concurrent index mutations, improves service-name matching, and isolates custom catalogs' tool indexes and embedding metadata.
 - Contributor setup commands, branch links, and user-facing npm commands now use the current public layout and `@latest` where appropriate.
+
+## [`@toolrator/toolconnector` 0.5.1](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.5.1) - 2026-12-08
+
+Results are shorter and say more before the agent tries: what to fill into a server's own address, how many near-copies stand behind a result, and when a login will not work. A website's own MCP server is found again.
+
+### Added
+
+- **Template addresses come with fill-in details.** A result whose target has placeholders (`https://{host}/mcp`: one product that each customer runs at their own address) carries `target_fill_in`: what each placeholder is, from the publisher's registry entry (default, required, choices).
+- **One place per clone family.** A result that stands for other listings on the same host with nearly the same tools says so in `more_like_this` (how many, and up to 5 of their ids); search an id to see one.
+- `login_note` when a server's OAuth login announces no way to accept this connector, before the agent tries.
+- A server whose daily checks fail says since when and when it last worked (in `last_checked`); the tool description explains the `health` values `unhealthy` and `empty`.
+
+### Changed
+
+- When every listed tool of a result needs the same, its `before_call` line is said once on the result instead of on each tool. Search pages are about 10% smaller.
+- `last_checked` is one line (`health … · tool list … · login …`) instead of an object; the login-check date is no longer repeated on every tool.
+
+### Fixed
+
+- **A website's own MCP server is found whatever transport it names.** `mcp_server { target: "github.com" }` kept only servers announced as `mcp` (a shop's UCP profile). Server Cards and AI Catalogs say `streamable-http` or `sse`, so github.com, cloudflare.com and huggingface.co answered that they announce no MCP server.
 
 ## [`@toolrator/toolconnector` 0.5.0](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.5.0) - 2026-12-06
 

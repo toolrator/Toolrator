@@ -1,0 +1,312 @@
+{
+  "about": "Real tasks an AI agent would otherwise solve by googling or clicking through websites. Each one has a mechanical check of the answer, never a server name: any server that gives a correct answer counts. 'query' is what the agent types into search, 'task' is what the user asked. Questions in one 'group' are rewordings of the same task.",
+  "questions": [
+    {
+      "id": "weather-vienna",
+      "group": "weather-vienna",
+      "task": "What is the temperature in Vienna, Austria right now?",
+      "query": "current weather Vienna",
+      "check": {"type":"number","field":"the current air temperature in Vienna","unit":"temperature","reference":{"source":"open-meteo-now","lat":48.2082,"lon":16.3738},"tolerance":4}
+    },
+    {
+      "id": "weather-vienna-de",
+      "group": "weather-vienna",
+      "task": "Wie warm ist es gerade in Wien?",
+      "query": "Wetter Wien aktuell Temperatur",
+      "check": {"type":"number","field":"the current air temperature in Vienna (Wien)","unit":"temperature","reference":{"source":"open-meteo-now","lat":48.2082,"lon":16.3738},"tolerance":4}
+    },
+    {
+      "id": "weather-vienna-short",
+      "group": "weather-vienna",
+      "task": "What is the temperature in Vienna, Austria right now?",
+      "query": "weather",
+      "check": {"type":"number","field":"the current air temperature in Vienna","unit":"temperature","reference":{"source":"open-meteo-now","lat":48.2082,"lon":16.3738},"tolerance":4}
+    },
+    {
+      "id": "weather-naples",
+      "task": "What is the temperature in Naples, Italy right now?",
+      "query": "Naples Italy weather now",
+      "check": {"type":"number","field":"the current air temperature in Naples","unit":"temperature","reference":{"source":"open-meteo-now","lat":40.8518,"lon":14.2681},"tolerance":4}
+    },
+    {
+      "id": "forecast-berlin",
+      "task": "What will the highest temperature in Berlin be tomorrow?",
+      "query": "Berlin weather forecast tomorrow",
+      "check": {"type":"number","field":"the forecast highest (maximum) temperature in Berlin for tomorrow","unit":"temperature","reference":{"source":"open-meteo-tomorrow-max","lat":52.52,"lon":13.405},"tolerance":4}
+    },
+    {
+      "id": "fx-usd-eur",
+      "group": "fx-usd-eur",
+      "task": "How many euros are 200 US dollars at today's exchange rate?",
+      "query": "200 USD to EUR exchange rate today",
+      "check": {"type":"number","field":"the amount in euros for 200 US dollars; if only the US dollar to euro exchange rate is given, that rate","reference":{"source":"fx","from":"USD","to":"EUR","amounts":[200,1]},"tolerance_pct":3}
+    },
+    {
+      "id": "fx-usd-eur-short",
+      "group": "fx-usd-eur",
+      "task": "How many euros are 200 US dollars at today's exchange rate?",
+      "query": "convert dollars to euros",
+      "check": {"type":"number","field":"the amount in euros for 200 US dollars; if only the US dollar to euro exchange rate is given, that rate","reference":{"source":"fx","from":"USD","to":"EUR","amounts":[200,1]},"tolerance_pct":3}
+    },
+    {
+      "id": "fx-eur-chf-de",
+      "task": "Wie ist der Wechselkurs von Euro zu Schweizer Franken heute?",
+      "query": "Wechselkurs Euro Franken heute",
+      "check": {"type":"number","field":"the exchange rate from 1 euro to Swiss francs (CHF)","reference":{"source":"fx","from":"EUR","to":"CHF","amounts":[1]},"tolerance_pct":3}
+    },
+    {
+      "id": "fx-gbp-jpy",
+      "task": "What is the exchange rate from British pounds to Japanese yen today?",
+      "query": "GBP JPY exchange rate",
+      "check": {"type":"number","field":"the exchange rate from 1 British pound to Japanese yen","reference":{"source":"fx","from":"GBP","to":"JPY","amounts":[1]},"tolerance_pct":3}
+    },
+    {
+      "id": "btc-usd",
+      "task": "What is the price of one Bitcoin in US dollars right now?",
+      "query": "bitcoin price USD",
+      "check": {"type":"number","field":"the current price of 1 Bitcoin in US dollars","reference":{"source":"coingecko","coin":"bitcoin"},"tolerance_pct":3}
+    },
+    {
+      "id": "eth-usd",
+      "task": "What is the price of one Ether (Ethereum) in US dollars right now?",
+      "query": "ethereum price now",
+      "check": {"type":"number","field":"the current price of 1 Ether (ETH) in US dollars","reference":{"source":"coingecko","coin":"ethereum"},"tolerance_pct":3}
+    },
+    {
+      "id": "time-tokyo",
+      "task": "What time is it in Tokyo right now?",
+      "query": "current time in Tokyo",
+      "check": {"type":"time","field":"the current local time in Tokyo","timezone":"Asia/Tokyo","tolerance_minutes":15}
+    },
+    {
+      "id": "time-newyork-de",
+      "task": "Wie spät ist es gerade in New York?",
+      "query": "aktuelle Uhrzeit New York",
+      "check": {"type":"time","field":"the current local time in New York","timezone":"America/New_York","tolerance_minutes":15}
+    },
+    {
+      "id": "npm-react",
+      "task": "What is the latest published version of the react package on npm?",
+      "query": "latest version of react npm package",
+      "check": {"type":"version","field":"the latest version number of the npm package react","reference":{"source":"npm","package":"react"}}
+    },
+    {
+      "id": "pypi-requests",
+      "task": "What is the latest version of the Python requests library on PyPI?",
+      "query": "pypi requests latest version",
+      "check": {"type":"version","field":"the latest version number of the PyPI package requests","reference":{"source":"pypi","package":"requests"}}
+    },
+    {
+      "id": "github-stars",
+      "task": "How many stars does the GitHub repository modelcontextprotocol/servers have?",
+      "query": "github repo stars modelcontextprotocol/servers",
+      "check": {"type":"number","field":"the number of GitHub stars of the repository modelcontextprotocol/servers","reference":{"source":"github-stars","repo":"modelcontextprotocol/servers"},"tolerance_pct":3}
+    },
+    {
+      "id": "github-release-deno",
+      "task": "What is the latest release of Deno on GitHub?",
+      "query": "deno latest release github",
+      "check": {"type":"version","field":"the version of the latest Deno release","reference":{"source":"github-release","repo":"denoland/deno"}}
+    },
+    {
+      "id": "ip-country",
+      "task": "In which country is the IP address 8.8.8.8 located?",
+      "query": "IP address geolocation lookup 8.8.8.8",
+      "check": {"type":"text","field":"the country of the IP address 8.8.8.8","equals":["United States","United States of America","US","USA"]}
+    },
+    {
+      "id": "dns-mx",
+      "task": "Which mail servers (MX records) does gmail.com use?",
+      "query": "MX records lookup gmail.com",
+      "check": {"type":"contains","all":["gmail-smtp-in\\.l\\.google\\.com"]}
+    },
+    {
+      "id": "isbn",
+      "task": "Which book has the ISBN 9780140449136?",
+      "query": "ISBN lookup 9780140449136",
+      "check": {"type":"contains","all":["crime and punishment"]}
+    },
+    {
+      "id": "doi",
+      "task": "What is the title of the paper with DOI 10.1038/nature14539?",
+      "query": "DOI lookup 10.1038/nature14539",
+      "check": {"type":"contains","all":["deep learning","lecun"]}
+    },
+    {
+      "id": "arxiv",
+      "task": "What is the title of the arXiv paper 1706.03762?",
+      "query": "arxiv paper 1706.03762",
+      "check": {"type":"contains","all":["attention is all you need"]}
+    },
+    {
+      "id": "postcode-de",
+      "task": "Which city has the German postal code 10115?",
+      "query": "German postal code 10115 city",
+      "check": {"type":"contains","all":["berlin"]}
+    },
+    {
+      "id": "airport-iata",
+      "task": "Which airport has the IATA code VIE?",
+      "query": "airport IATA code VIE",
+      "check": {"type":"contains","all":["vienna|wien|schwechat"]}
+    },
+    {
+      "id": "holiday-austria",
+      "task": "On which date is Austria's National Day public holiday in 2027?",
+      "query": "Austria public holidays 2027",
+      "check": {"type":"date","field":"the date of Austria's National Day (Nationalfeiertag) in 2027","equals":"2027-10-26"}
+    },
+    {
+      "id": "country-portugal",
+      "task": "What is the capital and the international calling code of Portugal?",
+      "query": "Portugal country info capital calling code",
+      "check": {"type":"contains","all":["lisbon|lisboa","351"]}
+    },
+    {
+      "id": "aspirin-formula",
+      "task": "What is the molecular formula of aspirin?",
+      "query": "aspirin molecular formula",
+      "check": {"type":"contains","all":["c9h8o4"]}
+    },
+    {
+      "id": "eiffel-year",
+      "task": "In which year was the Eiffel Tower completed?",
+      "query": "Eiffel Tower wikipedia",
+      "check": {"type":"contains","all":["1889"]}
+    },
+    {
+      "id": "geocode-brandenburg-gate",
+      "task": "What are the coordinates of the Brandenburg Gate in Berlin?",
+      "query": "geocode address coordinates Brandenburg Gate",
+      "check": {"type":"number","field":"the latitude of the Brandenburg Gate in Berlin","reference":{"value":52.5163},"tolerance":0.01}
+    },
+    {
+      "id": "drive-vienna-salzburg",
+      "task": "How long is the drive from Vienna to Salzburg in kilometers?",
+      "query": "driving distance Vienna Salzburg route",
+      "check": {"type":"number","field":"the driving distance from Vienna to Salzburg in kilometers","reference":{"value":298},"tolerance_pct":12}
+    },
+    {
+      "id": "population-austria",
+      "task": "How many people live in Austria?",
+      "query": "Austria population",
+      "check": {"type":"number","field":"the population of Austria (number of inhabitants)","reference":{"value":9200000},"tolerance_pct":5}
+    },
+    {
+      "id": "sunrise-vienna",
+      "task": "When does the sun rise in Vienna tomorrow?",
+      "query": "sunrise time Vienna tomorrow",
+      "check": {"type":"time","field":"the sunrise time in Vienna tomorrow, local time","timezone":"Europe/Vienna","reference":{"source":"open-meteo-sunrise-tomorrow","lat":48.2082,"lon":16.3738},"tolerance_minutes":10}
+    },
+    {
+      "id": "ceo-microsoft",
+      "task": "Who is the CEO of Microsoft?",
+      "query": "Microsoft CEO",
+      "check": {"type":"contains","all":["nadella"]}
+    },
+    {
+      "id": "translate-en-de",
+      "group": "translate",
+      "task": "Translate 'Where is the train station?' into German.",
+      "query": "translate English to German",
+      "check": {"type":"contains","all":["bahnhof"]}
+    },
+    {
+      "id": "translate-de-en",
+      "group": "translate",
+      "task": "Übersetze 'Wo ist der Bahnhof?' ins Englische.",
+      "query": "Übersetzer Deutsch Englisch",
+      "check": {"type":"contains","all":["station"]}
+    },
+    {
+      "id": "define-word",
+      "task": "What does the English word 'serendipity' mean?",
+      "query": "dictionary definition serendipity",
+      "check": {"type":"contains","all":["chance|accident|luck|fortunate|unexpected"]}
+    },
+    {
+      "id": "fetch-page",
+      "task": "Fetch the web page https://example.com and tell me its heading.",
+      "query": "fetch web page content URL",
+      "check": {"type":"contains","all":["example domain"]}
+    },
+    {
+      "id": "wikipedia-mcp",
+      "task": "Look up 'Model Context Protocol' on Wikipedia: which company introduced it?",
+      "query": "wikipedia search Model Context Protocol",
+      "check": {"type":"contains","all":["anthropic"]}
+    },
+    {
+      "id": "movie-director",
+      "task": "Who directed the movie Inception (2010)?",
+      "query": "movie database Inception director",
+      "check": {"type":"contains","all":["nolan"]}
+    },
+    {
+      "id": "recipe-carbonara",
+      "task": "Give me a recipe for spaghetti carbonara.",
+      "query": "spaghetti carbonara recipe",
+      "check": {"type":"contains","all":["guanciale|pancetta|bacon","egg|eier|uova"]}
+    },
+    {
+      "id": "stock-apple",
+      "task": "What is Apple's (AAPL) current stock price?",
+      "query": "AAPL stock price",
+      "check": {"type":"contains","all":["\\b\\d{2,4}\\.\\d{1,2}\\b"],"note":"presence only: a price-like number that is not in the arguments"}
+    },
+    {
+      "id": "hotels-naples",
+      "task": "Find hotels in Naples, Italy for 2 guests next weekend, with prices.",
+      "query": "hotels Naples Italy 2 guests prices",
+      "check": {"type":"contains","all":["napoli|italia|campania|\"country(_code)?\":\\s*\"it\"|(?<![\\d.,-])\\b80[01]\\d\\d\\b(?![\\d.])","(€|eur|\\$|usd)\\s?\\d|\\d\\s?(€|eur|usd)|\"(price|from|fare|total\\w*|rate\\w*|amount)\":\\s*\\d"],"note":"presence only: hotels in Naples, Italy (not Naples, Florida) with a price"}
+    },
+    {
+      "id": "flights-vienna-naples",
+      "task": "Find flights from Vienna to Naples next Friday.",
+      "query": "flights Vienna to Naples",
+      "check": {"type":"contains","all":["nap\\b|naples|napoli","\\b\\d{1,2}:\\d{2}\\b|(€|eur|\\$|usd)\\s?\\d|\\d\\s?(€|eur|usd)|\"(price|from|fare|total\\w*|rate\\w*|amount)\":\\s*\\d"],"note":"presence only: flights to Naples with a time or a price"}
+    },
+    {
+      "id": "trains-vienna-graz",
+      "task": "Find train connections from Vienna to Graz tomorrow morning.",
+      "query": "train timetable Vienna Graz",
+      "check": {"type":"contains","all":["graz","\\b\\d{1,2}:\\d{2}\\b"],"note":"presence only: a timetable answer that names Graz and shows a time"}
+    },
+    {
+      "id": "shop-allbirds",
+      "task": "Use allbirds.com: how much does the Allbirds Wool Runner cost?",
+      "domain": "allbirds.com",
+      "check": {"type":"contains","all":["wool runner","\\d+[.,]\\d{2}"]}
+    },
+    {
+      "id": "shop-gymshark",
+      "task": "Use gymshark.com: find leggings and their prices.",
+      "domain": "gymshark.com",
+      "check": {"type":"contains","all":["legging","\\d+[.,]\\d{2}"]}
+    },
+    {
+      "id": "nonsense-sandwich",
+      "task": "make me a sandwich",
+      "query": "make me a sandwich",
+      "check": {"type":"nothing"}
+    },
+    {
+      "id": "nonsense-keyboard",
+      "task": "asdf qwerty zxcv",
+      "query": "asdf qwerty zxcv",
+      "check": {"type":"nothing"}
+    },
+    {
+      "id": "nonsense-tango",
+      "task": "dance the tango with my grandmother tonight",
+      "query": "dance the tango with my grandmother",
+      "check": {"type":"nothing"}
+    },
+    {
+      "id": "nonsense-moon-de",
+      "task": "Flieg bitte für mich zum Mond.",
+      "query": "für mich zum Mond fliegen",
+      "check": {"type":"nothing"}
+    }
+  ]
+}

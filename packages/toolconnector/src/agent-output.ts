@@ -20,10 +20,10 @@ const MAX_OTHER_TOOLS = 3;
 export const HOW_TO_USE =
   "Call mcp_server with the result's target: method 'tools/call', params { name, arguments } — 'input' shows each tool's arguments. " +
   "Use method 'tools/list' to see all of a server's tools. " +
-  "before_call = what a tool needs first (sign-in, a key, payment the connector cannot make), whether it only reads, where that is known from, and what your own last call got; 'not stated' is not the same as free or open. " +
-  "signed_in_here = a login for this server is stored on this machine. " +
+  "before_call = what a tool needs first (sign-in, a key, payment the connector cannot make), whether it only reads, where that is known from, and what your own last call got; 'not stated' is not the same as free or open. On a result it applies to every tool listed under it. " +
+  "signed_in_here = a login for this server is stored on this machine; login_note = its OAuth login will most likely not work with this connector. " +
   "has = kinds of tools the server has (free, partly_paid, paid, no_login, oauth, api_key, login_required); tools_by_access counts them when not all tools are listed. " +
-  "health = the endpoint answered at last_checked.health, not proof that a call returns data. " +
+  "health = the endpoint answered at the health date in last_checked, not proof that a call returns data; unhealthy = it did not answer, empty = it answered without a login but listed no tools, resources or prompts (failing since = the first of the failed daily checks, last worked = the last check that worked). " +
   "agents_30d = agents whose calls worked / tried (distinct installs); your_calls = what calls from this machine returned. " +
   "filter_match other_tools = the server meets your filter only with tools unrelated to the query. Narrow with cost, login (['none'] = usable without signing in), exclude_unhealthy, or a where condition; more_results + next_offset = there is a next page; detail 'names' lists servers only; detail 'full' returns the engine's raw response.";
 
@@ -127,10 +127,17 @@ interface RawHit {
   tools_hidden?: unknown;
   filter_match?: unknown;
   tool_count?: unknown;
-  checks?: { health_checked_at?: unknown; tools_listed?: unknown; auth_checked_at?: unknown };
+  checks?: { health_checked_at?: unknown; tools_listed?: unknown; auth_checked_at?: unknown; unusable_since?: unknown; last_ok_at?: unknown };
   also_listed_as?: unknown;
   usage?: { agents_ok_30d?: unknown; agents_tried_30d?: unknown; login_walls_30d?: unknown; payment_walls_30d?: unknown };
   observed?: { payment_required?: unknown; login_required?: unknown };
+  auth_methods?: unknown;
+  /** OAuth clients the server's login accepts, from its own metadata (absent: not read). */
+  oauth_clients?: unknown;
+  /** A template base_url: what each {placeholder} is, from the publisher's registry entry. */
+  url_variables?: unknown;
+  /** This hit is its clone family's one place: how many listings stand behind it, and some of their ids. */
+  more_like_this?: { count?: unknown; ids?: unknown };
 }
 
 interface RawToolHit extends RawTool {
@@ -153,7 +160,7 @@ function toolInput(tool: RawTool): string | undefined {
   return undefined;
 }
 
-type CompactTool = { name: string; description: string; input?: string; before_call: string };
+type CompactTool = { name: string; description: string; input?: string; before_call?: string };
 const COSTS = new Set(["free", "paid", "partly_paid", "unknown"]);
 
 /** What the agent should know about one tool before calling it, from this machine's view. */
@@ -162,8 +169,6 @@ interface ToolContext {
   signedIn?: boolean;
   /** This machine's last call to the tool. */
   lastCall?: OutcomeRecord;
-  /** When Toolrator last probed the server's login (YYYY-MM-DD). */
-  loginProbed?: string | null;
 }
 
 const COST_SOURCE_TEXT: Record<string, string> = {
@@ -203,7 +208,6 @@ export function beforeCallLine(tool: RawTool, ctx: ToolContext = {}): string {
   if (tool.annotations?.readOnlyHint === true) parts.push("reads only (publisher's word)");
   const source = typeof tool.cost_source === "string" ? COST_SOURCE_TEXT[tool.cost_source] : undefined;
   if (source) parts.push(source);
-  if (ctx.loginProbed && login !== "unknown" && login !== "walled") parts.push(`login probed ${ctx.loginProbed}`);
   if (ctx.lastCall) parts.push(`your last call: ${ctx.lastCall.outcome} ${ctx.lastCall.at.slice(0, 10)}`);
   return parts.join(" · ");
 }
@@ -552,6 +556,21 @@ export function filterFullResult(
  * summary: per server the URL to pass as `target`, auth/health, and the few
  * tools most relevant to the query.
  */
+/**
+ * Said before the agent tries: an OAuth login whose login server announces
+ * no way to accept this connector (it identifies itself by a client id
+ * metadata document and does not register). Only from the server's own
+ * metadata, as read by the index's daily check; nothing when it was not read.
+ */
+export function oauthLoginNote(hit: RawHit, tools: RawTool[], signedIn: boolean): string | undefined {
+  if (signedIn || !Array.isArray(hit.oauth_clients)) return undefined;
+  if (hit.oauth_clients.includes("client_id_metadata")) return undefined;
+  const oauth = tools.some((t) => t.login === "oauth")
+    || (typeof hit.auth_methods === "string" && /oauth/i.test(hit.auth_methods) && hit.auth_status !== "open");
+  if (!oauth) return undefined;
+  return "This server's login does not accept this connector (its login server announces no client id metadata documents), so start_oauth will most likely fail. Use a key or token for this server if it offers one, or another result.";
+}
+
 export function compactSearchResult(
   raw: { hits: RawHit[]; toolHits?: RawToolHit[]; total?: unknown; diagnostics?: { fallbackReason?: unknown } },
   query: string,
@@ -582,8 +601,14 @@ export function compactSearchResult(
     };
     const signedIn = !!(target && opts.signedIn?.(target));
     if (signedIn) entry.signed_in_here = true;
+    const loginNote = oauthLoginNote(hit, withObservations, signedIn);
+    if (loginNote) entry.login_note = loginNote;
     const placeholders = targetPlaceholders(target);
-    if (placeholders.length) entry.target_placeholders = placeholders;
+    if (placeholders.length) {
+      entry.target_placeholders = placeholders;
+      const fillIn = targetFillIn(hit.url_variables, placeholders);
+      if (fillIn) entry.target_fill_in = fillIn;
+    }
     entry.tool_count = toolCount;
     // What kinds of tools the server has — readable without its tool list.
     if ((serverFields.tags as string[]).length > 0) entry.has = serverFields.tags;
@@ -599,13 +624,28 @@ export function compactSearchResult(
       eligible.every((t) => relevance(t, terms) === 0);
     if (toolFiltering && (hit.filter_match === "other_tools" || localOffTopic)) entry.filter_match = "other_tools";
     if (hit.checks && opts.view !== "names") {
-      entry.last_checked = {
-        health: day(hit.checks.health_checked_at) ?? "never",
-        tools_list: typeof hit.checks.tools_listed === "string" ? hit.checks.tools_listed : "never",
-        auth_probe: day(hit.checks.auth_checked_at) ?? "never",
-      };
+      // One line: when health, the tool list and the login were last checked
+      // (the login date is where a tool's login knowledge comes from).
+      const parts = [
+        `health ${day(hit.checks.health_checked_at) ?? "never"}`,
+        `tool list ${typeof hit.checks.tools_listed === "string" ? hit.checks.tools_listed : "never"}`,
+        `login ${day(hit.checks.auth_checked_at) ?? "never"}`,
+      ];
+      // Only while the daily checks fail: since when, and the last check that worked.
+      const failing = day(hit.checks.unusable_since);
+      if (failing) parts.push(`failing since ${failing}, last worked ${day(hit.checks.last_ok_at) ?? "never"}`);
+      entry.last_checked = parts.join(" · ");
     }
     if (Array.isArray(hit.also_listed_as) && hit.also_listed_as.length) entry.also_listed_as = hit.also_listed_as;
+    // One place per clone family: the others are not on the page; search an id to see one.
+    const more = hit.more_like_this;
+    if (more && typeof more.count === "number" && more.count > 0) {
+      entry.more_like_this = {
+        count: more.count,
+        note: "Other listings on the same host with nearly the same tools, not shown separately",
+        ...(Array.isArray(more.ids) && more.ids.length ? { ids: more.ids.filter((id): id is string => typeof id === "string").slice(0, 5) } : {}),
+      };
+    }
     // What other agents' calls showed (distinct installs, last 30 days).
     if (hit.usage && typeof hit.usage.agents_tried_30d === "number") {
       entry.agents_30d = {
@@ -617,11 +657,16 @@ export function compactSearchResult(
     }
     if (seen.length) entry.your_calls = seen.slice(0, 3).map((o) => ({ tool: o.tool, outcome: o.outcome, at: o.at.slice(0, 16).replace("T", " ") }));
     const lastByTool = new Map(seen.map((o) => [o.tool, o] as const).reverse());
-    const loginProbed = day(hit.checks?.auth_checked_at);
     if (opts.view !== "names") {
-      entry.relevant_tools = picked.slice(0, perServer).map((t) =>
+      const tools = picked.slice(0, perServer).map((t) =>
         compactTool(observedLogin && !t.login_walled && t.login === "none" ? { ...t, login: "unknown" } : t,
-          { signedIn, lastCall: lastByTool.get(String(t.name ?? "")), loginProbed }));
+          { signedIn, lastCall: lastByTool.get(String(t.name ?? "")) }));
+      // Most servers' tools need the same (54 of 69 measured, 2026-12-07): say it once, above them.
+      if (tools.length > 1 && tools.every((t) => t.before_call === tools[0].before_call)) {
+        entry.before_call = tools[0].before_call;
+        for (const t of tools) delete t.before_call;
+      }
+      entry.relevant_tools = tools;
     }
     return [entry];
   });
@@ -904,6 +949,30 @@ export function targetPlaceholders(target: unknown): string[] {
   let text = target;
   try { text = decodeURI(target); } catch { /* keep raw */ }
   return [...new Set([...text.matchAll(/\{([A-Za-z_][\w.-]{0,40})\}/g)].map((m) => m[1]))];
+}
+
+/**
+ * What to put in each placeholder of a template target, as the publisher's
+ * registry entry describes it: "perfex_host: The host of your own Perfex CRM
+ * installation (required)", "dateStyle: How dates are rendered (default
+ * friendly; one of friendly, iso)". Undefined when the listing says nothing.
+ */
+export function targetFillIn(variables: unknown, placeholders: string[]): Record<string, string> | undefined {
+  if (!Array.isArray(variables)) return undefined;
+  const out: Record<string, string> = {};
+  for (const v of variables as Array<Record<string, unknown>>) {
+    const name = typeof v?.name === "string" ? v.name : "";
+    if (!name || !placeholders.includes(name)) continue;
+    const parts: string[] = [];
+    if (typeof v.description === "string" && v.description.trim()) parts.push(clip(v.description, 200));
+    const extra: string[] = [];
+    if (typeof v.default === "string") extra.push(`default ${clip(v.default, 60)}`);
+    else if (v.required === true) extra.push("required");
+    if (Array.isArray(v.choices) && v.choices.length) extra.push(`one of ${v.choices.slice(0, 8).map((c) => clip(c, 40)).join(", ")}`);
+    if (extra.length) parts.push(`(${extra.join("; ")})`);
+    if (parts.length) out[name] = parts.join(" ");
+  }
+  return Object.keys(out).length ? out : undefined;
 }
 
 export function connectionProblem(message: string, target: string): string | undefined {

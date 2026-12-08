@@ -78,17 +78,34 @@ export function decisionState(input: DecisionInput): Record<string, string> {
 }
 
 /**
- * 12 hex chars over the prompt version and everything the model sees. The
- * model id is NOT part of it: a stored answer stays valid when the index is
- * rebuilt by an instance that has no key, and switching models is a
+ * 12 hex chars over the prompt version and the tool's content: its name,
+ * description and parameters, and its server's description. The server's
+ * NAME is shown to the model as context but is not part of the key, so clones
+ * of one server under other names share one answer instead of being asked
+ * one by one (Bundle 4 item 2.8; before 2026-12-07 the name was in the key).
+ * The model id is NOT part of it either: a stored answer stays valid when the
+ * index is rebuilt by an instance that has no key, and switching models is a
  * deliberate step (TOOLHUB_DECISION_REFRESH=1 asks again for every tool).
  */
 export function decisionFingerprint(input: DecisionInput, asks: readonly Ask[] = ALL_ASKS): string {
-  // Both questions hash exactly as before (answers stored by earlier runs stay valid); a single
+  const { server_name: _shownNotKeyed, ...content } = decisionState(input);
+  return fingerprintOf(content, asks);
+}
+
+/**
+ * The key answers were stored under before 2026-12-07 (server name included).
+ * Only used to recognise those stored answers, so they are kept, not asked again.
+ */
+export function legacyDecisionFingerprint(input: DecisionInput, asks: readonly Ask[] = ALL_ASKS): string {
+  return fingerprintOf(decisionState(input), asks);
+}
+
+function fingerprintOf(state: Record<string, string>, asks: readonly Ask[]): string {
+  // Both questions hash without a question list (as answers stored by earlier runs did); a single
   // question hashes differently, so a tool whose settled label changes is asked again.
   const full = asks.length === ALL_ASKS.length && ALL_ASKS.every((a) => asks.includes(a));
   return createHash("sha256")
-    .update(JSON.stringify(full ? [PIPELINE_VERSION, decisionState(input)] : [PIPELINE_VERSION, decisionState(input), [...asks].sort().join(",")]))
+    .update(JSON.stringify(full ? [PIPELINE_VERSION, state] : [PIPELINE_VERSION, state, [...asks].sort().join(",")]))
     .digest("hex")
     .slice(0, 12);
 }

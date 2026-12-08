@@ -247,6 +247,23 @@ describe("a domain name as target", () => {
       assert.notEqual(body.error_code, "invalid_arguments", "the local one was dropped, so there is only one");
     } finally { await c.close(); rmSync(dir, { recursive: true, force: true }); }
   });
+
+  test("a server announced by a Server Card or AI Catalog (streamable-http) is used too; an unknown transport is not", async () => {
+    // Found live 2026-12-08: github.com announces api.githubcopilot.com through an AI Catalog
+    // ("streamable-http"), and the connector answered "announces no MCP server".
+    resolverAnswer = { endpoints: [
+      { url: "https://unreachable.invalid/mcp/", transport: "streamable-http", declared_by: "https://unreachable.invalid/mcp/server-card" },
+      { url: "https://other.invalid/mcp", transport: "stdio" },
+    ] };
+    const dir = mkdtempSync(path.join(tmpdir(), "tc-dom-"));
+    const c = await connect(dir);
+    try {
+      const body = await c.call({ target: "code.example", method: "tools/list" });
+      assert.notEqual(body.error_code, "server_not_found", JSON.stringify(body));
+      assert.equal(body.from_domain.domain, "code.example");
+      assert.equal(body.from_domain.declared_by, "https://unreachable.invalid/mcp/server-card");
+    } finally { await c.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
 });
 
 describe("optional: the user confirms calls that may change something", () => {

@@ -80,7 +80,8 @@ silently dropped.
 **What it does:** looks up the engine in an in-memory registry and calls its
 `search()`. For Toolrator/toolhub engines the raw answer is reduced to a
 compact, call-ready list: per server a `target`, `health`, `has`,
-`signed_in_here` (a login for it is stored here), and the few most relevant
+`signed_in_here` (a login for it is stored here), `login_note` (its OAuth
+login announces no way to accept this connector), and the few most relevant
 tools with their `input` and one `before_call` line — what the tool needs
 first (a key, a sign-in, a payment the connector cannot make), whether the
 publisher says it only reads, where that is known from, and what this machine's

@@ -29,6 +29,7 @@ import type {
   SearchHit,
   SearchOptions,
   SearchResult,
+  StoredEmbedding,
   ToolDocument,
   ToolDocumentHit,
   ToolSearchOptions,
@@ -119,7 +120,8 @@ const BACKFILL_LEASE_ID = "label_backfill";
 /** Engine-side filter expressions for the server-level access filters. */
 export function serverAccessFilters(options?: { excludeUnhealthy?: boolean; noLogin?: boolean; auth?: string[] }): string[] {
   const out: string[] = [];
-  if (options?.excludeUnhealthy) out.push(`health_status != "unhealthy"`);
+  // "unhealthy" (did not answer) and "empty" (answered, listed nothing): see access.ts UNUSABLE_HEALTH.
+  if (options?.excludeUnhealthy) out.push(`health_status NOT IN ["unhealthy", "empty"]`);
   if (options?.noLogin) out.push(`auth_status = "open"`);
   const auth = (options?.auth ?? []).filter((v) => /^[a-z_]+$/.test(v));
   if (auth.length > 0) {
@@ -159,7 +161,7 @@ function serverSettings(dimensions: number): Record<string, unknown> {
       "id", "mcp_name", "display_name", "description", "tags", "provider",
       "docs_url", "homepage_url", "base_url", "protocol_version",
       "capabilities", "health_status", "verified", "popularity", "updated_at",
-      "auth_status", "auth_source", "auth_methods",
+      "auth_status", "auth_source", "auth_methods", "oauth_clients", "url_variables",
     ],
     typoTolerance: { enabled: true, minWordSizeForTypos: { oneTypo: 4, twoTypos: 8 } },
     ...(dimensions > 0 ? { embedders: { default: { source: "userProvided", dimensions } } } : {}),
@@ -175,7 +177,7 @@ function toolSettings(dimensions: number): Record<string, unknown> {
       "id", "server_mcp_name", "server_display_name", "tool_name",
       "tool_description", "compact_schema", "provider", "tags", "health_status",
       "server_base_url", "server_health_last_checked", "server_verified",
-      "server_popularity", "updated_at", "decided",
+      "server_popularity", "updated_at", "decided", "checked_call",
     ],
     typoTolerance: { enabled: true, minWordSizeForTypos: { oneTypo: 4, twoTypos: 8 } },
     ...(dimensions > 0 ? { embedders: { default: { source: "userProvided", dimensions } } } : {}),
@@ -191,7 +193,7 @@ function toolSettings(dimensions: number): Record<string, unknown> {
 const SERVER_RESULT_ATTRIBUTES = [
   "id", "mcp_name", "display_name", "description", "tags", "provider", "docs_url", "homepage_url", "base_url",
   "protocol_version", "capabilities", "content_hash", "has_vector", "health_status", "auth_status", "auth_source",
-  "auth_methods", "verified", "popularity", "updated_at",
+  "auth_methods", "oauth_clients", "url_variables", "verified", "popularity", "updated_at",
 ];
 
 export class MeiliSearchAdapter implements SearchAdapter, LabelStore {
@@ -972,6 +974,60 @@ export class MeiliSearchAdapter implements SearchAdapter, LabelStore {
     return this.patchWithSplit(index, items.map((i) => ({ id: i.id, decided: i.decided })), "label tools");
   }
 
+  async readServerEmbeddings(mcpNames: string[]): Promise<Map<string, StoredEmbedding>> {
+    const out = new Map<string, StoredEmbedding>();
+    const uid = encodeURIComponent(this.indexName);
+    const fields = "id,mcp_name,semantic_hash,semantic_text,_vectors";
+    // One small GET per document (the server index has no filter on its key);
+    // eight at a time keeps a 50-document sync batch well under a second.
+    for (let i = 0; i < mcpNames.length; i += 8) {
+      await Promise.all(mcpNames.slice(i, i + 8).map(async (name) => {
+        const id = encodeURIComponent(encodeDocumentId(name));
+        const res = await fetch(`${this.host}/indexes/${uid}/documents/${id}?retrieveVectors=true&fields=${fields}`, {
+          headers: this.adminKey ? { Authorization: `Bearer ${this.adminKey}` } : {},
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (res.status === 404) return;
+        if (!res.ok) throw new Error(`read stored embedding of "${name}": HTTP ${res.status}`);
+        out.set(name, storedEmbeddingOf(await res.json()));
+      }));
+    }
+    return out;
+  }
+
+  async readToolEmbeddings(serverNames: string[]): Promise<Map<string, StoredEmbedding>> {
+    const out = new Map<string, StoredEmbedding>();
+    if (!this.toolIndexEnabled || serverNames.length === 0) return out;
+    const uid = encodeURIComponent(this.toolIndexName);
+    const GROUP = 50;
+    for (let g = 0; g < serverNames.length; g += GROUP) {
+      const values = serverNames.slice(g, g + GROUP).map((name) => `"${sanitizeFilterValue(name.toLowerCase())}"`);
+      let offset = 0;
+      while (true) {
+        const res = await fetch(`${this.host}/indexes/${uid}/documents/fetch`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...(this.adminKey ? { Authorization: `Bearer ${this.adminKey}` } : {}) },
+          body: JSON.stringify({
+            filter: `server_mcp_name IN [${values.join(", ")}]`,
+            fields: ["id", "semantic_hash", "semantic_text", "_vectors"],
+            retrieveVectors: true,
+            limit: VECTOR_PAGE_SIZE,
+            offset,
+          }),
+          signal: AbortSignal.timeout(30_000),
+        });
+        if (res.status === 404) return out; // no tool index yet
+        if (!res.ok) throw new Error(`read stored tool embeddings: HTTP ${res.status}`);
+        const body = (await res.json()) as { results?: Array<Record<string, unknown>> };
+        const results = Array.isArray(body.results) ? body.results : [];
+        for (const doc of results) if (typeof doc.id === "string") out.set(doc.id, storedEmbeddingOf(doc));
+        offset += results.length;
+        if (results.length < VECTOR_PAGE_SIZE) break;
+      }
+    }
+    return out;
+  }
+
   async readVectors(kind: "servers" | "tools", ids: string[]): Promise<Map<string, number[] | null>> {
     const uid = kind === "servers" ? this.indexName : this.toolIndexName;
     const out = new Map<string, number[] | null>();
@@ -1176,4 +1232,21 @@ function sanitizeFilterValue(value: string): string {
  */
 function encodeDocumentId(mcpName: string): string {
   return encodeServerId(mcpName);
+}
+
+/** Documents per page when reading vectors (a 384-dimension vector is ~3 KB of JSON). */
+const VECTOR_PAGE_SIZE = 500;
+
+/** A stored document as returned with retrieveVectors=true ({ embeddings: [[...]] } or a bare array). */
+function storedEmbeddingOf(doc: Record<string, unknown>): StoredEmbedding {
+  const raw = (doc._vectors as { default?: unknown } | undefined)?.default;
+  const emb = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as { embeddings?: unknown }).embeddings : raw;
+  let vector: number[] | null = null;
+  if (Array.isArray(emb) && Array.isArray(emb[0])) vector = emb[0] as number[];
+  else if (Array.isArray(emb) && typeof emb[0] === "number") vector = emb as number[];
+  return {
+    semantic_hash: typeof doc.semantic_hash === "string" ? doc.semantic_hash : undefined,
+    semantic_text: typeof doc.semantic_text === "string" ? doc.semantic_text : undefined,
+    vector: vector && vector.length > 0 ? vector : null,
+  };
 }

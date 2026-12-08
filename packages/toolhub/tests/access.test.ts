@@ -126,6 +126,9 @@ describe("per-tool and per-server cost", () => {
 
 test("ranking: only a failed health check counts; login and unknown are not penalties", () => {
   assert.equal(callabilityFactor({ health_status: "unhealthy" }), 0.6);
+  // 2.19: answered without a login but listed nothing ranks lower the same way.
+  assert.equal(callabilityFactor({ health_status: "empty" }), 0.6);
+  assert.equal(callabilityFactor({ health_status: "unknown" }), 1, "never checked is not a penalty");
   assert.equal(callabilityFactor({ health_status: "healthy", auth_status: "required" } as { health_status: string }), 1);
   assert.equal(callabilityFactor({}), 1);
 });
@@ -245,6 +248,14 @@ describe("free tier wording that is not a free tier (catalog sample 2026-12-04)"
     assert.equal(cost("A human completes it once (no charge is made)."), "unknown");
     assert.equal(cost("No account, no key, no cost."), "free");
     assert.equal(cost("Creates no charge."), "free");
+  });
+  test("a stated price is never read as $0, and a free sample next to a price is partly paid (N4, 2026-12-07)", () => {
+    // The decimal point of "$0.03" used to end a "closing price" match as "$0.", read as free.
+    assert.equal(cost("PAID over x402 inside this tool call (USDC on Base or Arc, $0.03 per lead returned, flat, with or without an email; default 3 leads = $0.09; set sample=true for 3 free leads first; the PaymentRequired quotes the exact total; no leads, no charge): local businesses by category."), "partly_paid");
+    assert.equal(cost("Real-time crypto prices, multichain gas, DeFi TVL. x402 pay-per-call, $0.001, no API key."), "paid");
+    assert.equal(cost("Read live Base ETH and USDC balance of one address. Returns a free sample plus the paid URL, $0.01 via x402."), "partly_paid");
+    assert.equal(cost("Pre-trade risk verdict, $0.01."), "paid");
+    assert.equal(cost("Returns 10 free fonts for a design brief."), "unknown", "free things as the topic, with no price, say nothing");
   });
   test("zero within a pool, credits otherwise, is partly paid", () => {
     assert.equal(cost("Generations cost 0 credits within the daily fair-use pool; otherwise this consumes credits from the account."), "partly_paid");

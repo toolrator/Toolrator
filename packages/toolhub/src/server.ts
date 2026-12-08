@@ -19,13 +19,14 @@ import { MemorySearchAdapter } from "./adapters/memory.js";
 import { MeiliSearchAdapter } from "./adapters/meilisearch.js";
 import { embeddingDimensions } from "./embedder.js";
 import { ToolLabeler } from "./labeling/index.js";
-import type { SearchAdapter, SearchOptions } from "./adapters/types.js";
+import type { LabelStore, SearchAdapter, SearchOptions } from "./adapters/types.js";
+import { dailyLabelPlanFromEnv, scheduleDailyLabels } from "./label-schedule.js";
 
 // ---------------------------------------------------------------------------
 // Adapter factory
 // ---------------------------------------------------------------------------
 
-async function createAdapter(config: SearchEngineConfig): Promise<SearchAdapter> {
+async function createAdapter(config: SearchEngineConfig): Promise<SearchAdapter & LabelStore> {
   if (config.searchBackend === "meilisearch") {
     const adapter = new MeiliSearchAdapter({
       url: config.meiliUrl,
@@ -126,7 +127,9 @@ export function createApp(
    * watchdogs keep their real signal. Container healthchecks and external
    * watchdogs use this route; /health keeps the full report for monitoring.
    */
-  app.get("/health/live", (c) => c.json({ status: "ok", service: "toolhub" }));
+  // Which code is live: optional BUILD_COMMIT / BUILD_DATE, set when the image is built.
+  const build = { commit: process.env.BUILD_COMMIT || "unknown", built_at: process.env.BUILD_DATE || "unknown" };
+  app.get("/health/live", (c) => c.json({ status: "ok", service: "toolhub", ...build }));
 
   /**
    * GET /health
@@ -135,7 +138,7 @@ export function createApp(
   app.get("/health", async (c) => {
     const health = await service.health();
     const status = health.status === "ok" ? 200 : 503;
-    return c.json(health, status);
+    return c.json({ ...health, ...build }, status);
   });
 
   /**
@@ -524,6 +527,14 @@ async function main(): Promise<void> {
   }
   const service = new SearchService(adapter, config, serviceLogger, undefined, labeler);
   const app = createApp(service, config);
+  // Once a day, label what indexing left open, within a budget (label-schedule.ts).
+  const dailyLabels = dailyLabelPlanFromEnv();
+  if (dailyLabels && labeler) {
+    scheduleDailyLabels(adapter, labeler.config, dailyLabels, serviceLogger);
+    console.log(`[search] Daily label run at ${String(dailyLabels.hourUtc).padStart(2, "0")}:00 UTC, budget $${dailyLabels.usd} (TOOLHUB_LABEL_DAILY_USD).`);
+  } else if (dailyLabels) {
+    console.warn("[search] TOOLHUB_LABEL_DAILY_USD is set but TOOLHUB_DECISION_API_KEY is not: no daily label run.");
+  }
 
   serve({ fetch: app.fetch, port: config.port, hostname: config.host }, (info) => {
     console.log(`\n✅ Toolhub is ready on http://${config.host}:${info.port}`);

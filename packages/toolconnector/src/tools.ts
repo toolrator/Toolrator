@@ -178,6 +178,9 @@ function isPrivateHost(url: string): boolean {
 /** "allbirds.com", "shop.example.co.uk": a host name without scheme or path. */
 const BARE_DOMAIN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
 
+/** Transports of a server a domain announces that the connector can call (see lookUpDomain). */
+const ANNOUNCED_TRANSPORTS = new Set(["mcp", "streamable-http", "sse"]);
+
 /** What the agent tells the user when a server needs a key; the key itself never enters the chat. */
 function keyAdvice(host: string): string {
   return `Ask the user to save their key for ${host} once: they run \`${saveKeyCommand(host)}\` in a terminal and paste the key there, never in this chat. ` +
@@ -597,9 +600,13 @@ export function registerAllTools(
       } };
     }
     // Only public https servers: a domain must not point the connector at this
-    // machine or its network.
+    // machine or its network. Every transport the connector speaks counts:
+    // "mcp" is what a shop's UCP profile declares, Server Cards and AI
+    // Catalogs say "streamable-http" (or the old "sse"). Until 2026-12-08 only
+    // "mcp" passed, so "use github.com" found no server although GitHub
+    // announces one.
     const endpoints = (Array.isArray(body?.endpoints) ? body.endpoints : [])
-      .filter((e: any) => e?.transport === "mcp" && typeof e?.url === "string" && /^https:\/\//i.test(e.url) && !isPrivateHost(e.url));
+      .filter((e: any) => ANNOUNCED_TRANSPORTS.has(e?.transport) && typeof e?.url === "string" && /^https:\/\//i.test(e.url) && !isPrivateHost(e.url));
     if (endpoints.length === 0) {
       return { error: {
         error_code: "server_not_found",

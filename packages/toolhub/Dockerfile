@@ -20,6 +20,10 @@ ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=7600 \
     SEARCH_BACKEND=meilisearch
+# Which code is live (shown by /health and /health/live). Optional build args.
+ARG BUILD_COMMIT=unknown
+ARG BUILD_DATE=unknown
+ENV BUILD_COMMIT=$BUILD_COMMIT BUILD_DATE=$BUILD_DATE
 EXPOSE 7600
 USER node
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \

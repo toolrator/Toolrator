@@ -304,7 +304,7 @@ test("custom catalogs keep tool indexes and embedding metadata isolated", async 
 test("server access filters become engine filter expressions", async () => {
   const { serverAccessFilters } = await import("../src/adapters/meilisearch.js");
   assert.deepEqual(serverAccessFilters(undefined), []);
-  assert.deepEqual(serverAccessFilters({ excludeUnhealthy: true, noLogin: true }), [`health_status != "unhealthy"`, `auth_status = "open"`]);
+  assert.deepEqual(serverAccessFilters({ excludeUnhealthy: true, noLogin: true }), [`health_status NOT IN ["unhealthy", "empty"]`, `auth_status = "open"`]);
   assert.deepEqual(serverAccessFilters({ auth: ["open", "partial"] }), [`auth_status IN ["open", "partial"]`]);
   assert.deepEqual(serverAccessFilters({ auth: ["unknown"] }), [`(auth_status NOT EXISTS OR auth_status = "unknown")`]);
   assert.deepEqual(serverAccessFilters({ auth: ["open", "bad\" OR 1"] }), [`auth_status IN ["open"]`], "only label-shaped values reach the filter");

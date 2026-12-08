@@ -107,6 +107,12 @@ describe("GET /health/live", () => {
     assert.equal(body.service, "toolhub");
     assert.equal(body.backend, undefined, "the liveness probe must not report or query the backend");
   });
+
+  test("says which code is live (unknown when the image was built without it)", async () => {
+    const body = (await (await get("/health/live")).json()) as { commit?: string; built_at?: string };
+    assert.equal(typeof body.commit, "string");
+    assert.equal(typeof body.built_at, "string");
+  });
 });
 
 describe("GET /health", () => {

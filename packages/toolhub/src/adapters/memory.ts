@@ -19,6 +19,7 @@ import type {
   SearchHit,
   SearchOptions,
   SearchResult,
+  StoredEmbedding,
   ToolDocument,
   ToolDocumentHit,
   ToolSearchOptions,
@@ -167,6 +168,24 @@ export class MemorySearchAdapter implements SearchAdapter, LabelStore {
 
   async getAllDocuments(): Promise<SearchDocument[]> {
     return [...this.documents.values()];
+  }
+
+  async readServerEmbeddings(mcpNames: string[]): Promise<Map<string, StoredEmbedding>> {
+    const out = new Map<string, StoredEmbedding>();
+    for (const name of mcpNames) {
+      const doc = this.documents.get(name.toLowerCase());
+      if (doc) out.set(name, storedEmbedding(doc));
+    }
+    return out;
+  }
+
+  async readToolEmbeddings(serverNames: string[]): Promise<Map<string, StoredEmbedding>> {
+    const keys = new Set(serverNames.map((name) => name.toLowerCase()));
+    const out = new Map<string, StoredEmbedding>();
+    for (const doc of this.toolDocuments.values()) {
+      if (keys.has(doc.server_mcp_name.toLowerCase())) out.set(doc.id, storedEmbedding(doc));
+    }
+    return out;
   }
 
   // -------------------------------------------------------------------------
@@ -401,7 +420,7 @@ function applyFilters(
   let result = items;
 
 
-  if (options?.excludeUnhealthy) result = result.filter((doc) => doc.health_status !== "unhealthy");
+  if (options?.excludeUnhealthy) result = result.filter((doc) => doc.health_status !== "unhealthy" && doc.health_status !== "empty");
   if (options?.noLogin) result = result.filter((doc) => doc.auth_status === "open");
   if (options?.auth && options.auth.length > 0) {
     const allowed = new Set(options.auth);
@@ -451,5 +470,14 @@ function computeFacets(
   return {
     tags: tagCounts,
     provider: providerCounts,
+  };
+}
+
+function storedEmbedding(doc: { semantic_hash?: string; semantic_text?: string; _vectors?: Record<string, number[]> }): StoredEmbedding {
+  const vector = doc._vectors?.default;
+  return {
+    semantic_hash: doc.semantic_hash,
+    semantic_text: doc.semantic_text,
+    vector: Array.isArray(vector) && vector.length > 0 ? [...vector] : null,
   };
 }

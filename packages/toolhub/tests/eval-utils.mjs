@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ---------------------------------------------------------------------------
-// Shared helpers for toolhub integration evaluations (quality + perf).
-// Extracted from tests/search-eval.mjs so both evals boot, seed and query
-// the same real toolhub instance identically.
+// Helpers for the toolhub perf eval: boot a real toolhub, seed the mockup
+// catalog, read and write baselines. (Search quality is measured end to end
+// by packages/toolconnector/benchmark/.)
 // ---------------------------------------------------------------------------
 
 import { spawn } from "node:child_process";
@@ -15,9 +15,6 @@ export const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const PKG_ROOT = path.resolve(SCRIPT_DIR, "..");
 export const FIXTURES_DIR = path.join(SCRIPT_DIR, "fixtures");
 export const CATALOG_PATH = path.join(FIXTURES_DIR, "mockup-catalog.json");
-export const REAL_CATALOG_PATH = path.join(FIXTURES_DIR, "real", "catalog.json");
-export const REAL_QUERIES_PATH = path.join(FIXTURES_DIR, "real-queries.json");
-export const REAL_BASELINE_PATH = path.join(FIXTURES_DIR, "search-eval-baseline-real.json");
 
 // ---------------------------------------------------------------------------
 // Toolhub server lifecycle

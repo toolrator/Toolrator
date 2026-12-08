@@ -15,6 +15,7 @@
 // ---------------------------------------------------------------------------
 
 import { sanitizeDecided } from "./labeling/types.js";
+import { validCheckedCall, withCheckedCall } from "./checked-call.js";
 
 /**
  * free         = the publisher says this call costs nothing
@@ -28,8 +29,8 @@ export interface ToolCost {
   cost: CostStatus;
   /** How payment happens when stated: "x402" (HTTP 402 micropayment) or "credits". Never an amount. */
   payment?: string;
-  /** Where the statement came from; decision_model = a decision model read the tool's text and input parameters. */
-  cost_source?: "tool_description" | "server_description" | "decision_model";
+  /** Where the statement came from; decision_model = a decision model read the tool's text and input parameters; checked_call = a real call to the tool (checked-call.ts). */
+  cost_source?: "tool_description" | "server_description" | "decision_model" | "checked_call";
 }
 
 export interface ServerCost {
@@ -65,7 +66,8 @@ const PAID_PATTERNS: Array<{ re: RegExp; payment?: string }> = [
   // "Cuesta 1 crédito" (the same sentence in Spanish, German, French)
   { re: new RegExp(String.raw`(?:costs?|cuesta|kostet|co[uû]te|uses?|consumes?)\s+${NUM}\s*(?:credits?|cr[eé]ditos?|kredits?|cr[eé]dits?)`, "i"), payment: "credits" },
   // A price tag as the closing clause: "Pre-trade risk verdict, $0.01.", "util_base32 at $0.001 USDC."
-  { re: new RegExp(String.raw`(?<!\b(?:budget|limit|cap|max|maximum|balance|worth|minimum|under|over|above|below|up\s+to|than)\s{1,3}(?:of\s+)?)(?:,|;|\u2014|\u2013|\bat|\bfor)\s*\$\s?${NUM}\s*(?:usdc|usd)?\s*(?:[.;)]|$)`, "i") },
+  // (The closing mark is never a decimal point: "$0.03 per lead" is not "$0." followed by text.)
+  { re: new RegExp(String.raw`(?<!\b(?:budget|limit|cap|max|maximum|balance|worth|minimum|under|over|above|below|up\s+to|than)\s{1,3}(?:of\s+)?)(?:,|;|\u2014|\u2013|\bat|\bfor)\s*\$\s?${NUM}(?![\d.,]*\d)\s*(?:usdc|usd)?\s*(?:[.;)](?!\d)|$)`, "i") },
   { re: new RegExp(String.raw`\bat\s+${NUM}\s*(?:usdc|usdt)\b`, "i"), payment: "x402?" },
   // "Consumes AI credits", "this spends credits" — credits are spent by this call (not "does not consume credits").
   { re: /(?<!\b(?:not|never|no|n't)\s)\b(?:consumes?|spends?)\s+(?:[\w-]+\s+){0,2}credits?\b(?!\s+(?:scores?|cards?|ratings?|reports?|checks?|limits?|history|unions?|risk|lines?|bureaus?|files?)\b)/i, payment: "credits" },
@@ -174,9 +176,18 @@ function remember<V>(memo: Map<string, V>, key: string, value: V): void {
   memo.set(key, value);
 }
 
+// A free sample or a few free results next to a stated price: some calls are
+// free, the rest cost ("$0.03 per lead; set sample=true for 3 free leads first").
+// Only read when the text also states a non-zero price.
+const FREE_SAMPLE = /\bfree\s+samples?\b|\bsamples?\s+(?:is|are)\s+free\b|\b\d+\s+free\s+(?:[\w-]+\s+)?(?:leads?|results?|records?|items?|credits?|calls?|requests?|queries|lookups|searches|pages?|images?|runs?|reports?)\b|\btry\s+(?:it\s+)?(?:for\s+)?free\b/i;
+
 function costFromTextUncached(text: string): Omit<ToolCost, "cost_source"> | null {
   const t = text.replace(/\s+/g, " ");
-  const paidMatch = PAID_PATTERNS.map((p) => ({ p, m: t.match(p.re) })).find((x) => x.m);
+  // The first pattern that states a price wins; a zero amount ("$0 per call")
+  // counts only when no pattern states a non-zero one.
+  const matches = PAID_PATTERNS.map((p) => ({ p, m: t.match(p.re) })).filter((x) => x.m);
+  const zeroMatch = matches.find((x) => isZero(x.m![1]));
+  const paidMatch = matches.find((x) => !isZero(x.m![1])) ?? zeroMatch;
   const payment = paidMatch
     ? (paidMatch.p.payment === "x402?" ? (/\bx402\b/i.test(t) ? "x402" : undefined) : paidMatch.p.payment) ?? (/\bx402\b/i.test(t) ? "x402" : undefined)
     : undefined;
@@ -194,11 +205,10 @@ function costFromTextUncached(text: string): Omit<ToolCost, "cost_source"> | nul
   if (!paidMatch && !deniedFree && FREE_STRONG.some((re) => re.test(t))) return { cost: "free" };
   if (!paidMatch && !deniedFree && !MONEY_MENTION.test(t) && FREE_WEAK.some((re) => re.test(t))) return { cost: "free" };
   if (!paidMatch) return null;
-  if (isZero(paidMatch.m![1])) {
-    // "0 credits within the daily fair-use pool; otherwise this consumes credits"
-    if (ZERO_THEN_PAID.test(t)) return payment ? { cost: "partly_paid", payment } : { cost: "partly_paid" };
-    return { cost: "free" }; // "0 credits", "$0 per call"
-  }
+  // "0 credits within the daily fair-use pool; otherwise this consumes credits"
+  if (zeroMatch && ZERO_THEN_PAID.test(t)) return payment ? { cost: "partly_paid", payment } : { cost: "partly_paid" };
+  if (paidMatch === zeroMatch) return { cost: "free" }; // "0 credits", "$0 per call"
+  if (FREE_SAMPLE.test(t)) return payment ? { cost: "partly_paid", payment } : { cost: "partly_paid" };
   return payment ? { cost: "paid", payment } : { cost: "paid" };
 }
 
@@ -279,7 +289,7 @@ export const LOGIN_STATUSES: readonly LoginStatus[] = ["none", "oauth", "api_key
 export const COST_STATUSES: readonly CostStatus[] = ["free", "partly_paid", "paid", "unknown"];
 export const AUTH_STATUSES = ["open", "partial", "required", "unknown"] as const;
 
-export type LoginSource = "tool_description" | "input_schema" | "server_description" | "server_probe" | "decision_model";
+export type LoginSource = "tool_description" | "input_schema" | "server_description" | "server_probe" | "decision_model" | "checked_call";
 
 // ---------------------------------------------------------------------------
 // Decision model picks (stored on the tool by the indexer, see labeling/)
@@ -486,7 +496,11 @@ export function toolLogin(tool: { description?: unknown; inputSchema?: unknown; 
     const wall = loginFromProbe(server.auth_status, server.auth_methods);
     // A real anonymous call that hit a wall beats the model: it names the kind
     // of login when it can ("oauth" vs "api_key"), and it contradicts "none".
-    const contradicted = wall !== null && wall !== "none" && (model === "none" || (wall !== "required" && wall !== model));
+    const walled = wall !== null && wall !== "none" && (model === "none" || (wall !== "required" && wall !== model));
+    // A required credential argument is machine-readable: the model may name
+    // its kind but may not say no login is needed (order: Bundle 5, 2.3).
+    const schemaSaysLogin = model === "none" && (loginFromSchema(tool.inputSchema) ?? loginFromCompactSchema(tool.compactSchema ?? tool.compact_schema)) !== null;
+    const contradicted = walled || schemaSaysLogin;
     if (!contradicted) return own === model ? { login: own, login_source: "tool_description" } : { login: model, login_source: "decision_model" };
   }
   // A wall the anonymous probe actually hit beats the tool's own "no key needed":
@@ -653,7 +667,9 @@ export function annotateHit<T extends LooseHit>(hit: T): T & { cost: ServerCost;
   const tools = rawTools.map((t) => {
     // The stored pick is read for the labels and not repeated in responses.
     const { decided, ...shown } = t;
-    return { ...shown, ...toolCost(t.description, info.cost, info.mixed, decided), ...toolLogin(t, hit) };
+    // What a real call returned beats what the texts say (checked-call.ts), while it is valid.
+    const labels = withCheckedCall(toolCost(t.description, info.cost, info.mixed, decided), toolLogin(t, hit), validCheckedCall(t.checked_call));
+    return { ...shown, ...labels.cost, ...labels.login };
   });
   // A server-wide statement with no tool list still tells the agent something.
   const summary = tools.length > 0
@@ -711,12 +727,19 @@ export function canonicalEndpoint(url: unknown): string | null {
  * with nearly the same tools (a mass-produced family) are only marked, so that
  * demoteMassListings can move them down.
  */
-export function mergeSameEndpoint<T extends LooseHit>(hits: T[]): { hits: Array<T & { also_listed_as?: string[] }>; merged: number; massListed: Set<object> } {
+export function mergeSameEndpoint<T extends LooseHit>(hits: T[]): {
+  hits: Array<T & { also_listed_as?: string[] }>;
+  merged: number;
+  massListed: Set<object>;
+  /** Members of a family (a listing with 3+ near copies on its host) → its best-ranked listing (itself for that one). */
+  familyHead: Map<object, object>;
+} {
   const byEndpoint = new Map<string, T & { also_listed_as?: string[] }>();
   const byHost = new Map<string, Array<{ names: Set<string>; head: object }>>();
   const byText = new Map<string, object>();
   const out: Array<T & { also_listed_as?: string[] }> = [];
   const nearCopies = new Map<object, number>();
+  const copyHead = new Map<object, object>();
   let merged = 0;
   for (const hit of hits) {
     const endpoint = canonicalEndpoint(hit.base_url);
@@ -749,7 +772,7 @@ export function mergeSameEndpoint<T extends LooseHit>(hits: T[]): { hits: Array<
     const textKey = names.size === 0 && desc.length >= 20 ? `${host}:${desc}` : null;
     const head = (names.size >= NEAR_COPY_MIN_TOOLS ? byHost.get(host)?.find((e) => nearlySameTools(e.names, names))?.head : undefined)
       ?? (textKey ? byText.get(textKey) : undefined);
-    if (head) { nearCopies.set(head, (nearCopies.get(head) ?? 0) + 1); continue; }
+    if (head) { nearCopies.set(head, (nearCopies.get(head) ?? 0) + 1); copyHead.set(copy, head); continue; }
     if (textKey) byText.set(textKey, copy);
     if (names.size >= NEAR_COPY_MIN_TOOLS) {
       const list = byHost.get(host) ?? [];
@@ -764,7 +787,66 @@ export function mergeSameEndpoint<T extends LooseHit>(hits: T[]): { hits: Array<
   const massListed = new Set<object>([...nearCopies].filter(([, n]) => n >= MASS_LISTING_COPIES).map(([hit]) => hit));
   const massHosts = new Set([...massListed].map((hit) => canonicalEndpoint((hit as LooseHit).base_url)?.split("/")[0]).filter(Boolean));
   if (massHosts.size) for (const hit of out) if (massHosts.has(canonicalEndpoint(hit.base_url)?.split("/")[0])) massListed.add(hit);
-  return { hits: out, merged, massListed };
+  const familyHead = new Map<object, object>();
+  for (const [member, head] of copyHead) {
+    if ((nearCopies.get(head) ?? 0) < MASS_LISTING_COPIES) continue;
+    familyHead.set(member, head);
+    familyHead.set(head, head);
+  }
+  return { hits: out, merged, massListed, familyHead };
+}
+
+/** What a family's one place says about the listings behind it. */
+export interface MoreLikeThis {
+  /** Listings of the same family hidden behind this one. */
+  count: number;
+  /** The first few of them, best-ranked first. */
+  ids: string[];
+}
+
+const MORE_LIKE_THIS_IDS = 10;
+
+/**
+ * One place per clone family (Bundle 6, N14; owner 2026-12-07). A family is
+ * what mergeSameEndpoint and the family map already call one: one host whose
+ * listings carry nearly the same tools (or, without tools, the same text),
+ * four or more of them in the candidate pool, or ten or more in the whole
+ * index (search-service.ts, massFamilyMap). Its best-ranked listing stays where it ranks and names the
+ * others in `more_like_this`; they leave the list. Nothing is deleted or
+ * relabelled, and every listing stays findable by its own name. The same
+ * mechanical rule for everyone.
+ *
+ * Heads are changed in place (callers pass copies), so sets keyed on them
+ * keep working.
+ */
+export function groupFamilies<T extends LooseHit>(hits: T[], familyOf: (hit: T) => string | null): {
+  hits: Array<T & { more_like_this?: MoreLikeThis }>;
+  /** Names of the listings that left the list. */
+  hidden: Set<string>;
+  /** Family key of every listing that stayed as its family's place. */
+  keyOf: Map<string, string>;
+} {
+  const heads = new Map<string, T & { more_like_this?: MoreLikeThis }>();
+  const out: Array<T & { more_like_this?: MoreLikeThis }> = [];
+  const hidden = new Set<string>();
+  const keyOf = new Map<string, string>();
+  for (const hit of hits) {
+    const key = familyOf(hit);
+    if (!key) { out.push(hit); continue; }
+    const head = heads.get(key);
+    if (!head) {
+      heads.set(key, hit);
+      keyOf.set(hit.mcp_name, key);
+      out.push(hit);
+      continue;
+    }
+    const more = head.more_like_this ?? { count: 0, ids: [] };
+    more.count++;
+    if (more.ids.length < MORE_LIKE_THIS_IDS) more.ids.push(hit.mcp_name);
+    head.more_like_this = more;
+    hidden.add(hit.mcp_name);
+  }
+  return { hits: out, hidden, keyOf };
 }
 
 export const NEAR_COPY_MIN_TOOLS = 5;
@@ -845,7 +927,7 @@ function listingQuality(hit: LooseHit): number {
 
 /** Whether a (cost-annotated) server passes the agent's filters. */
 export function passesFilters(hit: LooseHit & { cost?: ServerCost; access?: ServerAccess }, f: AccessFilters): boolean {
-  if (f.excludeUnhealthy && hit.health_status === "unhealthy") return false;
+  if (f.excludeUnhealthy && isUnusableHealth(hit.health_status)) return false;
   if (f.noLogin && hit.auth_status !== "open") return false;
   // The probe could list tools anonymously, but every tool says it needs a
   // key or sign-in ("Requires an OpenQR API key"): not usable without login.
@@ -868,11 +950,24 @@ export function passesFilters(hit: LooseHit & { cost?: ServerCost; access?: Serv
 }
 
 /**
- * Ranking multiplier for "will a call work". Only a failed health check
- * counts: a dead endpoint should not tie with one that answers. Login and
+ * Health values that mean "the last check found nothing usable":
+ *  - "unhealthy": the server did not answer;
+ *  - "empty": it answered without asking for a login but listed no tools,
+ *    resources or prompts.
+ * A server whose tools appear only after a sign-in is neither (it is labelled
+ * as needing a login).
+ */
+export const UNUSABLE_HEALTH: readonly string[] = ["unhealthy", "empty"];
+export function isUnusableHealth(status: unknown): boolean {
+  return typeof status === "string" && UNUSABLE_HEALTH.includes(status);
+}
+
+/**
+ * Ranking multiplier for "will a call work". Only a failed check counts: a
+ * dead or empty endpoint should not tie with one that answers. Login and
  * unknown status are facts for the agent to filter on, not penalties — a
  * server that needs sign-in is often exactly the right one.
  */
 export function callabilityFactor(hit: { health_status?: unknown }): number {
-  return hit.health_status === "unhealthy" ? 0.6 : 1;
+  return isUnusableHealth(hit.health_status) ? 0.6 : 1;
 }

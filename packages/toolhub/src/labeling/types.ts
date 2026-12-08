@@ -11,9 +11,10 @@
 //   (not "unknown"); `*_p` is its probability in percent. Whether a pick is
 //   confident enough to show is decided at query time (see access.ts), so a
 //   threshold change needs no new model calls.
-// - `h` fingerprints everything the model saw (tool text, schema, server
-//   context, model id, prompt version). Same `h` = same question: the stored
-//   answer is reused instead of asking again, across re-indexes and syncs.
+// - `h` fingerprints the content the model read (tool text, schema, the
+//   server's description, prompt version; not the server's name, not the
+//   model id). Same `h` = same question: the stored answer is reused instead
+//   of asking again, across re-indexes, syncs and clones of a server.
 //   A tool with only `h` was asked and the model had no answer.
 //
 // The state lives in the index (server document tools + tool documents), not

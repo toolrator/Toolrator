@@ -66,14 +66,14 @@ version changes and verify root `npm ci`.
   and never call external services or read real credentials. Keep new tests in
   the same style; fixture files live in `tests/fixtures/`. Test files must be
   named `*.test.ts` under `tests/` (toolhub also has `*.test.mjs`).
-- toolhub has **eval suites** beyond `npm test`:
-  - `npm run eval:search[:real][:update]` — search-quality eval; on `main` a
-    scheduled CI job (`search-quality.yml` → `update-baseline`) rewrites
-    `tests/fixtures/search-eval-baseline.json` via
-    `chore(toolhub): update search eval baseline` commits. If the baseline goes
-    red locally, run `npm run eval:search:update` and commit the refresh.
-  - `npm run eval:perf[:constrained|:quick][:update]` — perf eval; the report
-    JSONs are gitignored, CI caches the ONNX model between runs.
+- **Search benchmark** (`packages/toolconnector/benchmark/`, not part of
+  `npm test`): real agent tasks run through the published connector against the
+  live search; every answer is checked by a fixed rule, a model only picks tools
+  and fills in arguments. Needs an OpenAI-compatible model endpoint
+  (`BENCH_LLM_URL`, `BENCH_LLM_KEY`, `BENCH_LLM_MODEL`). Its rules are unit-tested
+  in `tests/benchmark-checks.test.ts`.
+- toolhub perf eval beyond `npm test`: `npm run eval:perf[:constrained|:quick][:update]`;
+  the report JSONs are gitignored, CI caches the ONNX model between runs.
 - One-wire compat check for MCP features: `npm run test:compliance` (toolconnector).
 
 ## Code Style
@@ -132,7 +132,6 @@ All MCP code targets the **stateless MCP `2026-07-28`** revision:
 - **Title format**: `[toolconnector] Brief description` (Conventional-Commits-ish
   titles also accepted; scope = package name).
 - CI per package (`.github/workflows/tool*-ci.yml`): typecheck → build → tests.
-  Search-quality eval runs when `packages/toolhub` changes.
 - Conventional commits recommended for individual commits; PR titles with the
   bracketed package prefix are preferred.
 - Keep PRs scoped to the package(s) you actually changed. Security issues:

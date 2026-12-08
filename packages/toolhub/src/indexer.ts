@@ -15,9 +15,10 @@
 //      warning — they remain lexically searchable without a vector
 // ---------------------------------------------------------------------------
 
+import { sanitizeCheckedCall } from "./checked-call.js";
 import { createHash } from "node:crypto";
 import { LRUCache } from "lru-cache";
-import type { SearchAdapter, SearchDocument } from "./adapters/types.js";
+import type { SearchAdapter, SearchDocument, StoredEmbedding, ToolDocument, UrlVariable } from "./adapters/types.js";
 import type { EmbeddingProvider } from "./embedder.js";
 import {
   buildToolDocuments,
@@ -37,7 +38,11 @@ import {
 import { sanitizeDecided } from "./labeling/types.js";
 import { cleanPublisherText, cleanPublisherTextDeep } from "./text-clean.js";
 
+/** OAuth client types a listing's login can announce (SearchDocument.oauth_clients). */
+export const OAUTH_CLIENTS = ["client_id_metadata", "dynamic_registration"] as const;
+
 /** Allowed characters in mcp_name: lowercase alphanumeric, hyphens, underscores, dots, and slashes. */
+
 const MCP_NAME_REGEXP = /^[a-z0-9][a-z0-9._\/-]{0,127}$/;
 
 /** Maximum number of tags per document. */
@@ -159,6 +164,9 @@ function serverToolShape(tool: unknown): unknown {
   // search reads from a server card.
   const decided = sanitizeDecided(src.decided);
   if (decided) out.decided = decided;
+  // What a real call returned (checked-call.ts): an observation sent with the document.
+  const checked = sanitizeCheckedCall(src.checked_call);
+  if (checked) out.checked_call = checked;
   return out;
 }
 
@@ -171,6 +179,11 @@ export interface IndexBatchResult {
   skipped: number;
   /** Tool documents created/updated for the upserted servers. */
   toolsIndexed: number;
+  /**
+   * Vectors kept from the stored documents because the text they were made
+   * from did not change (servers + tools). Only the rest was embedded.
+   */
+  vectorsReused?: number;
 }
 
 export interface IndexerOptions {
@@ -259,9 +272,18 @@ export class Indexer {
 
     await this.labelDocuments(valid, false);
 
-    // Embed everything in one batched call
+    // Facts (health, login, labels, popularity) change far more often than
+    // the text a vector is made from: keep the stored vector of every
+    // document whose embedding input is unchanged and embed only the rest.
+    const reusedServers = await this.reuseStoredVectors(
+      valid.map((doc) => ({ key: doc.mcp_name, doc })),
+      (names) => this.adapter.readServerEmbeddings?.(names),
+      valid.map((doc) => doc.mcp_name),
+    );
+
+    // Embed everything else in one batched call
     const vectors = await this.embedTexts(
-      valid.map((doc) => doc.semantic_text ?? ""),
+      valid.map((doc) => (reusedServers.has(doc) ? "" : doc.semantic_text ?? "")),
       "document",
     );
 
@@ -269,7 +291,7 @@ export class Indexer {
     for (let i = 0; i < valid.length; i++) {
       const doc = valid[i];
       doc.content_hash = computeContentHash(doc);
-      const vector = vectors[i];
+      const vector = reusedServers.get(doc) ?? vectors[i];
       if (vector) {
         doc._vectors = { default: vector };
         doc.has_vector = true;
@@ -284,16 +306,68 @@ export class Indexer {
     await this.adapter.index(valid.map((doc) => this.withBoundedCapabilities(doc)));
 
     let toolsIndexed = 0;
+    let toolVectorsReused = 0;
     if (rebuildTools && this.adapter.toolIndexEnabled) {
       // Tool documents are built from the FULL capabilities, so trimming the
       // server copy above never costs a server any of its searchable tools.
-      toolsIndexed = await this.rebuildToolsForServers(valid);
+      ({ toolsIndexed, vectorsReused: toolVectorsReused } = await this.rebuildToolsForServers(valid));
     }
 
+    const vectorsReused = reusedServers.size + toolVectorsReused;
     this.logger.info(
-      `[indexer] Indexed ${valid.length} documents (${skipped} skipped, ${indexedWithoutVector} without vector, ${toolsIndexed} tools)`
+      `[indexer] Indexed ${valid.length} documents (${skipped} skipped, ${indexedWithoutVector} without vector, ${toolsIndexed} tools, ${vectorsReused} vectors kept)`
     );
-    return { indexed: valid.length, indexedWithoutVector, skipped, toolsIndexed };
+    return { indexed: valid.length, indexedWithoutVector, skipped, toolsIndexed, vectorsReused };
+  }
+
+  /**
+   * Hash of the embedding model and the text a vector is made from. A stored
+   * document with the same hash already carries the vector this text would get.
+   */
+  semanticHash(text: string): string {
+    return createHash("sha256")
+      .update(`${this.embedder.provider}|${this.embedder.model}|${this.embedder.dimensions}\n${text}`)
+      .digest("hex")
+      .slice(0, 24);
+  }
+
+  /** The stored vector, if it was made from exactly this text with this model. */
+  private reusableVector(stored: StoredEmbedding | undefined, text: string, hash: string): number[] | null {
+    if (!stored?.vector || !text) return null;
+    if (stored.semantic_hash) return stored.semantic_hash === hash ? stored.vector : null;
+    // Documents written before semantic_hash existed: same text and the
+    // current dimensions. (A model change is caught by the embedding
+    // fingerprint, which rebuilds every vector through reindex().)
+    const dims = this.embedder.dimensions;
+    return stored.semantic_text === text && (dims <= 0 || stored.vector.length === dims) ? stored.vector : null;
+  }
+
+  /**
+   * Sets semantic_hash on every item and returns the items whose stored
+   * vector can be kept. Never throws: when the stored state cannot be read,
+   * everything is embedded as before.
+   */
+  private async reuseStoredVectors<T extends SearchDocument | ToolDocument>(
+    items: Array<{ key: string; doc: T }>,
+    read: (refs: string[]) => Promise<Map<string, StoredEmbedding>> | undefined,
+    refs: string[],
+  ): Promise<Map<T, number[]>> {
+    const reused = new Map<T, number[]>();
+    for (const { doc } of items) doc.semantic_hash = this.semanticHash(doc.semantic_text ?? "");
+    if (items.length === 0 || this.embedder.provider === "null") return reused;
+    let stored: Map<string, StoredEmbedding> | undefined;
+    try {
+      stored = await read(refs);
+    } catch (err) {
+      this.logger.warn(`[indexer] Could not read stored vectors, embedding again: ${(err as Error)?.message ?? err}`);
+      return reused;
+    }
+    if (!stored) return reused;
+    for (const { key, doc } of items) {
+      const vector = this.reusableVector(stored.get(key), doc.semantic_text ?? "", doc.semantic_hash!);
+      if (vector) reused.set(doc, vector);
+    }
+    return reused;
   }
 
   /**
@@ -308,7 +382,12 @@ export class Indexer {
 
     doc.semantic_text = this.buildSemanticText(doc);
     await this.labelDocuments([doc], false);
-    const vector = (await this.embedTexts([doc.semantic_text], "document"))[0];
+    const kept = await this.reuseStoredVectors(
+      [{ key: doc.mcp_name, doc }],
+      (names) => this.adapter.readServerEmbeddings?.(names),
+      [doc.mcp_name],
+    );
+    const vector = kept.get(doc) ?? (await this.embedTexts([doc.semantic_text], "document"))[0];
     if (vector) {
       doc._vectors = { default: vector };
       doc.has_vector = true;
@@ -355,6 +434,7 @@ export class Indexer {
     }
 
     await this.labelDocuments(valid, true);
+    for (const doc of valid) doc.semantic_hash = this.semanticHash(doc.semantic_text ?? "");
 
     // Embed + index server documents (one batched call).
     let indexedWithoutVector = 0;
@@ -381,6 +461,7 @@ export class Indexer {
     let docs: ReturnType<typeof buildToolDocuments> = [];
     if (this.adapter.toolIndexEnabled) {
       docs = buildToolDocuments(valid, this.toolBuildOptions);
+      for (const doc of docs) doc.semantic_hash = this.semanticHash(doc.semantic_text ?? "");
       if (docs.length > 0) {
         // Every tool is stored as a document; only the deterministic per-server
         // subset is embedded (maxToolsEmbedded bounds embedding cost). The
@@ -477,7 +558,7 @@ export class Indexer {
    * capabilities (all tool texts embedded in one batched call): upserts the
    * current tools, then deletes the tools the servers no longer have.
    */
-  private async rebuildToolsForServers(servers: SearchDocument[]): Promise<number> {
+  private async rebuildToolsForServers(servers: SearchDocument[]): Promise<{ toolsIndexed: number; vectorsReused: number }> {
     const perServer = servers.map((server) => ({
       server,
       docs: buildToolDocumentsForServer(server, this.toolBuildOptions),
@@ -487,9 +568,17 @@ export class Indexer {
     // subset is embedded (maxToolsEmbedded bounds embedding cost). The
     // remainder stay lexically searchable with has_vector: false.
     const embedTargets = pickEmbeddedDocs(allDocs, this.toolBuildOptions.maxToolsEmbedded);
-    const vectors = embedTargets.length > 0
-      ? await this.embedTexts(embedTargets.map((doc) => doc.semantic_text ?? ""), "document")
+    for (const doc of allDocs) doc.semantic_hash = this.semanticHash(doc.semantic_text ?? "");
+    // An unchanged tool text keeps its stored vector (see indexBatch).
+    const reused = await this.reuseStoredVectors(
+      embedTargets.map((doc) => ({ key: doc.id, doc })),
+      (names) => this.adapter.readToolEmbeddings?.(names),
+      perServer.filter((entry) => entry.docs.length > 0).map((entry) => entry.server.mcp_name),
+    );
+    const embedded = embedTargets.length > reused.size
+      ? await this.embedTexts(embedTargets.map((doc) => (reused.has(doc) ? "" : doc.semantic_text ?? "")), "document")
       : [];
+    const vectors = embedTargets.map((doc, i) => reused.get(doc) ?? embedded[i] ?? null);
     for (let i = 0; i < embedTargets.length; i++) {
       if (vectors[i]) {
         embedTargets[i]._vectors = { default: vectors[i] as number[] };
@@ -511,7 +600,7 @@ export class Indexer {
     const current = new Set(allDocs.map((doc) => doc.id));
     const stale = before.filter((id) => !current.has(id));
     if (stale.length > 0) await this.adapter.deleteTools(stale);
-    return allDocs.length;
+    return { toolsIndexed: allDocs.length, vectorsReused: reused.size };
   }
 
   private async embedTexts(texts: string[], kind: "document" | "query"): Promise<Array<number[] | null>> {
@@ -591,6 +680,8 @@ export class Indexer {
       auth_status: normalizeAuthStatus(raw.auth_status),
       auth_source: normalizeAuthSource(raw.auth_source),
       auth_methods: truncate(nonEmptyString(raw.auth_methods)?.toLowerCase(), 120),
+      ...(normalizeUrlVariables(raw.url_variables) ? { url_variables: normalizeUrlVariables(raw.url_variables) } : {}),
+      ...(Array.isArray(raw.oauth_clients) ? { oauth_clients: [...new Set((raw.oauth_clients as unknown[]).filter((c): c is string => typeof c === "string" && (OAUTH_CLIENTS as readonly string[]).includes(c)))] } : {}),
       verified: raw.verified === true,
       popularity: normalizePopularity(raw.popularity),
       updated_at: nonEmptyString(raw.updated_at) ?? new Date().toISOString(),
@@ -660,28 +751,11 @@ export class Indexer {
 
   /**
    * Server-overview semantic text (D7): display name + provider + description
-   * + tags + top tool names. Detailed tool content lives in the tool index.
-   * Bounded by TOOLHUB_MAX_SEMANTIC_CHARS (the embedder chunks beyond the
-   * model budget, but the cap bounds cost for pathological descriptions).
+   * + tags + as many tool names as fit. Detailed tool content lives in the
+   * tool index. See serverSemanticText.
    */
   private buildSemanticText(doc: SearchDocument): string {
-    const providerStr = doc.provider ? ` by ${doc.provider}` : "";
-    const tagsStr = doc.tags.length > 0 ? `. Tags: ${doc.tags.join(", ")}` : "";
-
-    let capabilitiesStr = "";
-    if (doc.capabilities) {
-      const tools = (doc.capabilities as Record<string, unknown>).tools;
-      const toolNames = Array.isArray(tools)
-        ? tools
-            .map((t: any) => (t && typeof t === "object" && typeof t.name === "string" ? t.name : ""))
-            .filter(Boolean)
-        : [];
-      if (toolNames.length > 0) {
-        capabilitiesStr = `. Tools: ${toolNames.join(", ")}`;
-      }
-    }
-
-    const text = `${doc.display_name}${providerStr}. ${doc.description || ""}${tagsStr}${capabilitiesStr}`;
+    const text = serverSemanticText(doc, this.embedder.maxInputChars);
     if (text.length > this.maxSemanticChars) {
       this.logger.warn(
         `[indexer] Semantic text for "${doc.mcp_name}" exceeds ${this.maxSemanticChars} chars (${text.length}) — truncating`
@@ -690,6 +764,44 @@ export class Indexer {
     }
     return text;
   }
+}
+
+/** Room the embedder's passage prefix ("passage: ") takes from one piece. */
+const EMBED_PREFIX_ROOM = 16;
+
+/**
+ * What a server's vector is made from (13.19): what the server says it is,
+ * then tool names only while the whole text still fits ONE embedding piece.
+ *
+ * A text longer than one piece is cut into pieces whose vectors are averaged.
+ * A server with hundreds of tools then gets the average of hundreds of
+ * unrelated names: a vector in the middle of everything, close enough to
+ * every question to take a top place for questions it has nothing to do
+ * with. Its tools are still found one by one in the tool index. The same
+ * cap holds for every server; a server with few tools keeps all its names.
+ * A description longer than one piece is the publisher's own text and is
+ * kept whole (bounded by TOOLHUB_MAX_SEMANTIC_CHARS).
+ */
+export function serverSemanticText(doc: Pick<SearchDocument, "display_name" | "provider" | "description" | "tags" | "capabilities">, onePieceChars: number): string {
+  const providerStr = doc.provider ? ` by ${doc.provider}` : "";
+  const tagsStr = doc.tags.length > 0 ? `. Tags: ${doc.tags.join(", ")}` : "";
+  const base = `${doc.display_name}${providerStr}. ${doc.description || ""}${tagsStr}`;
+
+  const tools = doc.capabilities ? (doc.capabilities as Record<string, unknown>).tools : undefined;
+  const toolNames = Array.isArray(tools)
+    ? tools.map((t: any) => (t && typeof t === "object" && typeof t.name === "string" ? t.name : "")).filter(Boolean)
+    : [];
+  if (toolNames.length === 0) return base;
+
+  // No known piece size (no embedder): keep every name, as before.
+  const room = onePieceChars > EMBED_PREFIX_ROOM ? onePieceChars - EMBED_PREFIX_ROOM : Infinity;
+  let text = `${base}. Tools: ${toolNames[0]}`;
+  if (text.length > room) return base;
+  for (const name of toolNames.slice(1)) {
+    if (text.length + 2 + name.length > room) break;
+    text += `, ${name}`;
+  }
+  return text;
 }
 
 // ---------------------------------------------------------------------------
@@ -756,6 +868,29 @@ function normalizeTags(input: unknown): string[] {
   return [...out];
 }
 
+/** The placeholders of a template address: well-formed entries only, bounded. */
+function normalizeUrlVariables(value: unknown): UrlVariable[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const text = (v: unknown, max: number) => (typeof v === "string" && v.trim() ? v.replace(/\s+/g, " ").trim().slice(0, max) : undefined);
+  const out: UrlVariable[] = [];
+  for (const item of value.slice(0, 12)) {
+    if (!isRecord(item)) continue;
+    const name = typeof item.name === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(item.name) ? item.name : null;
+    if (!name) continue;
+    const description = text(item.description, 300);
+    const fallback = text(item.default, 200);
+    const choices = Array.isArray(item.choices) ? item.choices.map((c) => text(c, 100)).filter((c): c is string => !!c).slice(0, 20) : [];
+    out.push({
+      name,
+      ...(description ? { description } : {}),
+      required: item.required === true,
+      ...(fallback !== undefined ? { default: fallback } : {}),
+      ...(choices.length ? { choices } : {}),
+    });
+  }
+  return out.length ? out : undefined;
+}
+
 function normalizeHealthStatus(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const v = value.trim().toLowerCase();
@@ -812,7 +947,7 @@ function sanitizeUrl(value: string | undefined): string | undefined {
  * Used by incremental sync diagnostics.
  */
 export function computeContentHash(doc: SearchDocument): string {
-  const { semantic_text, _vectors, content_hash, has_vector, id, updated_at, ...rest } = doc;
+  const { semantic_text, semantic_hash, _vectors, content_hash, has_vector, id, updated_at, ...rest } = doc;
   // The decision model's picks (capabilities.tools[].decided) ARE part of it:
   // search memoizes the cost/login labels per content_hash, so a document
   // whose labels changed must not keep its old hash.

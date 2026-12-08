@@ -11,6 +11,8 @@ import {
   carryOverLabels,
   decisionConfigFromEnv,
   decisionFingerprint,
+  decisionInputFor,
+  legacyDecisionFingerprint,
   parseDecision,
   sanitizeDecided,
 } from "../src/labeling/index.js";
@@ -75,6 +77,27 @@ describe("decision request and response", () => {
     assert.deepStrictEqual(parseDecision({ answers: { cost: { type: "choice", choice: "free", confidence: 7 } } }, "abc12345"), { h: "abc12345" }, "a probability above 1 is not a probability");
   });
 
+  test("reads the response shape of SubQ's public docs (docs.subq.ai, checked 2026-12-07)", () => {
+    // Field names as in the docs' example: model, answers.<id>.{type, choice, probabilities, confidence}, usage.
+    const body = {
+      model: "subq-snap-1.3",
+      answers: {
+        cost: { type: "choice", choice: "partly_paid", probabilities: { free: 0.05, paid: 0.03, partly_paid: 0.88, unknown: 0.04 }, confidence: 1 },
+        login: { type: "choice", choice: "api_key", probabilities: { none: 0.02, oauth: 0.04, api_key: 0.91, unknown: 0.03 }, confidence: 0.79 },
+      },
+      usage: { input_tokens: 477, output_tokens: 0 },
+    };
+    // The probability of the pick counts, not the vendor's separate "confidence".
+    assert.deepStrictEqual(parseDecision(body, "abc12345"), { h: "abc12345", cost: "partly_paid", cost_p: 88, login: "api_key", login_p: 91 });
+    const req = buildDecisionRequest("subq-snap-latest", { tool_name: "t" });
+    assert.strictEqual(typeof req.state, "string", "the docs allow a string, object or array state");
+    for (const q of Object.values(req.questions) as Array<{ type: string; criteria: Record<string, string> }>) {
+      assert.strictEqual(q.type, "choice");
+      const n = Object.keys(q.criteria).length;
+      assert.ok(n >= 2 && n <= 2500, "2–2,500 options per choice question");
+    }
+  });
+
   test("the fingerprint follows what the model sees, not the model id", () => {
     const base = { tool_name: "t", tool_description: "d", input_parameters: "p: string", server_name: "s", server_description: "sd" };
     assert.strictEqual(decisionFingerprint(base), decisionFingerprint({ ...base }));
@@ -106,6 +129,46 @@ describe("decision request and response", () => {
     assert.strictEqual(sanitizeDecided({ cost: "paid", cost_p: 99 }), undefined, "no fingerprint, not ours");
     assert.strictEqual(sanitizeDecided({ h: "abc12345", cost: "paid" })?.cost, undefined, "a pick without a probability is dropped");
     assert.strictEqual(sanitizeDecided("paid"), undefined);
+  });
+});
+
+describe("labels by content: clones share them (Bundle 4 item 2.8)", () => {
+  const tool = { name: "forecast", description: "Forecast for a city.", inputSchema: { type: "object", properties: { city: { type: "string" } } } };
+
+  test("the server's name is shown to the model but is not part of the fingerprint", () => {
+    const a = decisionInputFor(server("a", [tool]), tool)!;
+    const b = decisionInputFor({ ...server("b", [tool]), display_name: "A clone under another name" }, tool)!;
+    assert.strictEqual(decisionFingerprint(a), decisionFingerprint(b));
+    assert.notStrictEqual(legacyDecisionFingerprint(a), legacyDecisionFingerprint(b), "the old key had the name in it");
+    const c = decisionInputFor({ ...server("c", [tool]), description: "Paid forecasts." }, tool)!;
+    assert.notStrictEqual(decisionFingerprint(a), decisionFingerprint(c), "the server's description still counts");
+  });
+
+  test("clones indexed together are asked once; a clone indexed later reuses the answer", async () => {
+    const model = mockModel(() => ({ cost: { choice: "free", p: 93 } }));
+    const labeler = new ToolLabeler(config, { fetch: model.fetchImpl, logger: quiet });
+    const first = [server("one", [tool]), { ...server("two", [tool]), display_name: "Second copy" }];
+    const stats = await labeler.labelServers(first);
+    assert.strictEqual(model.requests.length, 1);
+    assert.strictEqual(stats.asked, 1);
+    assert.strictEqual(decidedOf(first[0]).cost, "free");
+    assert.strictEqual(decidedOf(first[1]).cost, "free");
+    const later = { ...server("three", [tool]), display_name: "Third copy" };
+    const again = await labeler.labelServers([later]);
+    assert.strictEqual(model.requests.length, 1, "no new request");
+    assert.strictEqual(again.sharedReused, 1);
+    assert.strictEqual(decidedOf(later).cost, "free");
+  });
+
+  test("an answer stored under the old key (with the server name) is kept and re-stamped, not asked again", async () => {
+    const model = mockModel(() => ({ cost: { choice: "paid", p: 99 } }));
+    const doc = server("old", [tool]);
+    const input = decisionInputFor(doc, tool)!;
+    const previous = new Map([["old", new Map([["forecast", { h: legacyDecisionFingerprint(input), cost: "free" as const, cost_p: 90 }]])]]);
+    const stats = await new ToolLabeler(config, { fetch: model.fetchImpl, logger: quiet }).labelServers([doc], previous);
+    assert.strictEqual(model.requests.length, 0);
+    assert.strictEqual(stats.reused, 1);
+    assert.deepStrictEqual(decidedOf(doc), { h: decisionFingerprint(input), cost: "free", cost_p: 90 });
   });
 });
 
@@ -257,6 +320,20 @@ describe("ToolLabeler", () => {
     for (let i = 0; i < 12; i++) assert.ok(decidedOf(doc, i), `tool ${i} labeled`);
   });
 
+  test("an overloaded or briefly unavailable provider (503, 529) is waited out like a rate limit", async () => {
+    for (const status of [503, 529]) {
+      let calls = 0;
+      const ok = mockModel(() => ({ cost: { choice: "free", p: 90 } }));
+      const fetchImpl = (async (url: string, init: RequestInit) => (++calls <= 3 ? new Response("{\"detail\":{\"error_type\":\"overloaded_error\"}}", { status }) : ok.fetchImpl(url as any, init))) as unknown as typeof fetch;
+      const sleep = () => new Promise<void>((r) => setImmediate(r));
+      const doc = server("w", Array.from({ length: 6 }, (_, i) => ({ name: `t${i}`, description: `Tool ${i}.` })));
+      const stats = await new ToolLabeler(config, { fetch: fetchImpl, concurrency: 2, sleep, logger: quiet }).labelServers([doc]);
+      assert.strictEqual(stats.stopped, undefined, `HTTP ${status}`);
+      assert.ok(stats.throttled >= 1);
+      assert.strictEqual(stats.answered, 6);
+    }
+  });
+
   test("a rate limit that never clears stops the run after a few tries", async () => {
     const model = mockModel(() => 429);
     let clock = 1_000_000;
@@ -389,6 +466,10 @@ describe("how a stored pick becomes a label", () => {
     assert.deepStrictEqual(toolLogin(tool, { auth_status: "required", auth_methods: "" }), { login: "api_key", login_source: "decision_model" });
     // Unsure or absent: the rules decide as before.
     assert.deepStrictEqual(toolLogin({ description: "Get the forecast.", decided: pick("free", 99, "api_key", 70) }, { description: "" }), { login: "unknown" });
+    // A required key argument is machine-readable: the model may not say "no login" against it.
+    const keyed = { description: "Get the forecast.", inputSchema: { type: "object", properties: { api_key: { type: "string" } }, required: ["api_key"] }, decided: pick("free", 99, "none", 99) };
+    assert.deepStrictEqual(toolLogin(keyed, { description: "", auth_status: "open" }), { login: "api_key", login_source: "input_schema" });
+    assert.deepStrictEqual(toolLogin({ ...keyed, inputSchema: undefined, compactSchema: "input: { api_key: string(required) }" }, { description: "" }), { login: "api_key", login_source: "input_schema" });
   });
 });
 

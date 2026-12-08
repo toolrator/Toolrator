@@ -27,6 +27,7 @@ import { randomUUID } from "node:crypto";
 import { openQuestions } from "./access.js";
 import type { BackfillLease, LabelStore, LabelToolDoc, SearchDocument } from "./adapters/types.js";
 import {
+  SharedAnswers,
   ToolLabeler,
   buildDecisionRequest,
   questionsFromEnv,
@@ -242,6 +243,10 @@ export async function runLabelBackfill(store: LabelStore, labeler: ToolLabeler |
   const sample = { servers: [] as string[], tools: [] as string[] };
   let vectorsBefore: { servers: Map<string, number[] | null>; tools: Map<string, number[] | null> } | undefined;
 
+  // Dry run: clones on later pages reuse what earlier pages would ask (labels hang on the content).
+  const planShared = new SharedAnswers();
+  const plannedAsks = new Set<string>();
+
   try {
     for (let offset = options.startOffset ?? 0; offset < last; offset += pageSize) {
       if (lease && !(await lease.beat(offset))) {
@@ -278,7 +283,7 @@ export async function runLabelBackfill(store: LabelStore, labeler: ToolLabeler |
       const previous = mergePrevious(previousFromToolDocs(toolDocs), previousFromServerDocs(servers));
 
       report.servers += servers.length;
-      const plan = planLabels(docs, previous, { gate, questions: options.questions ?? questionsFromEnv() });
+      const plan = planLabels(docs, previous, { gate, questions: options.questions ?? questionsFromEnv(), shared: dryRun ? planShared : undefined });
       const toolCount = docs.reduce((n, d) => n + ((d.capabilities as { tools: unknown[] }).tools.length), 0);
       report.tools += toolCount;
       report.unreadable += toolCount - plan.settled - plan.notAsked - plan.reused - plan.jobs.length;
@@ -288,6 +293,9 @@ export async function runLabelBackfill(store: LabelStore, labeler: ToolLabeler |
         report.notAsked += plan.notAsked;
         report.reused += plan.reused;
         for (const job of plan.jobs) {
+          // The same content asked once per run, wherever it appears.
+          if (plannedAsks.has(job.h)) { report.reused++; continue; }
+          plannedAsks.add(job.h);
           report.asked++;
           if (job.asks.length === 2) report.askedBoth++; else if (job.asks[0] === "cost") report.askedCostOnly++; else report.askedLoginOnly++;
           report.inputTokens += estimateRequestTokens(job);

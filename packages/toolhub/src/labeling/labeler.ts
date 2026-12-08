@@ -10,8 +10,10 @@
 //      login are both settled is never sent to the model; a tool with one open
 //      label is asked only that question (TOOLHUB_DECISION_GATE=off asks both
 //      for every tool).
-//   3. Reuse the stored answer when the tool and its server still read the
-//      same (fingerprint `h`): the previous state comes from the live index.
+//   3. Reuse the stored answer when the tool still reads the same
+//      (fingerprint `h`, taken over the content, not the server's name): the
+//      previous state comes from the live index. An answer given to the same
+//      content on another server (a clone) is reused too.
 //   4. Ask the model for the rest — bounded in count, time, input tokens and
 //      concurrency, stopped for the run on an auth/payment/rate-limit answer.
 //
@@ -26,6 +28,7 @@ import {
   askDecisionModel,
   decisionConfigFromEnv,
   decisionFingerprint,
+  legacyDecisionFingerprint,
   DecisionError,
   type Ask,
   type DecisionConfig,
@@ -39,14 +42,16 @@ import { sanitizeDecided, type ToolDecided } from "./types.js";
 export type PreviousLabels = Map<string, Map<string, ToolDecided>>;
 
 export interface LabelStats {
-  /** Answers taken from the index (same fingerprint). */
+  /** Answers taken from the index (same fingerprint), including those of clones. */
   reused: number;
+  /** Of `reused`: answers given to the same content on another server. */
+  sharedReused: number;
   /** Requests sent to the model. */
   asked: number;
   /** Requests that came back with a usable response (the model may still have picked "unknown"). */
   answered: number;
   failed: number;
-  /** Requests the provider rejected as too frequent (HTTP 429); each was retried after a pause. */
+  /** Requests the provider rejected as too frequent or busy (HTTP 429, 503, 529); each was retried after a pause. */
   throttled: number;
   /** Tools left without an answer for this run (budget, deadline, breaker). */
   skipped: number;
@@ -167,7 +172,27 @@ interface Job {
  * labels. Also strips `decided` values that were not ours.
  */
 export function carryOverLabels(servers: SearchDocument[], previous?: PreviousLabels, opts: { refresh?: boolean; gate?: boolean; questions?: readonly Ask[] } = {}): number {
-  return new LabelPass(servers, previous, opts.refresh === true, opts.gate ?? gateFromEnv(), opts.questions ?? questionsFromEnv()).carry();
+  return new LabelPass(servers, previous, opts.refresh === true, opts.gate ?? gateFromEnv(), opts.questions ?? questionsFromEnv(), new SharedAnswers()).carry();
+}
+
+/**
+ * Answers by fingerprint, across servers: the same tool content on another
+ * server (a clone) gets the answer already given. Bounded; oldest go first.
+ */
+export class SharedAnswers {
+  private readonly map = new Map<string, ToolDecided>();
+  constructor(private readonly max = 200_000) {}
+  get(h: string): ToolDecided | undefined { return this.map.get(h); }
+  add(d: ToolDecided): void {
+    if (this.map.has(d.h)) this.map.delete(d.h);
+    this.map.set(d.h, d);
+    if (this.map.size > this.max) this.map.delete(this.map.keys().next().value as string);
+  }
+  addAll(previous: PreviousLabels | undefined): void {
+    if (!previous) return;
+    for (const tools of previous.values()) for (const d of tools.values()) this.add(d);
+  }
+  get size(): number { return this.map.size; }
 }
 
 /** TOOLHUB_DECISION_QUESTIONS="cost" | "login" | "cost,login" (default both). */
@@ -187,8 +212,8 @@ export interface LabelPlan {
 }
 
 /** What labelServers would do, without any network call and without touching the documents' own tools. */
-export function planLabels(servers: SearchDocument[], previous?: PreviousLabels, opts: { refresh?: boolean; gate?: boolean; questions?: readonly Ask[] } = {}): LabelPlan {
-  const pass = new LabelPass(servers, previous, opts.refresh === true, opts.gate ?? gateFromEnv(), opts.questions ?? questionsFromEnv());
+export function planLabels(servers: SearchDocument[], previous?: PreviousLabels, opts: { refresh?: boolean; gate?: boolean; questions?: readonly Ask[]; shared?: SharedAnswers } = {}): LabelPlan {
+  const pass = new LabelPass(servers, previous, opts.refresh === true, opts.gate ?? gateFromEnv(), opts.questions ?? questionsFromEnv(), opts.shared ?? new SharedAnswers());
   pass.carry();
   return { reused: pass.reused, settled: pass.settled, notAsked: pass.notAsked, jobs: pass.jobs.map(({ h, input, asks }) => ({ h, input, asks })) };
 }
@@ -201,6 +226,7 @@ export function gateFromEnv(env: NodeJS.ProcessEnv = process.env): boolean {
 class LabelPass {
   readonly jobs: Job[] = [];
   reused = 0;
+  sharedReused = 0;
   settled = 0;
   notAsked = 0;
   constructor(
@@ -209,7 +235,10 @@ class LabelPass {
     private readonly refresh: boolean,
     private readonly gate: boolean = true,
     private readonly questions: readonly Ask[] = ALL_ASKS,
-  ) {}
+    private readonly shared: SharedAnswers = new SharedAnswers(),
+  ) {
+    if (!refresh) shared.addAll(previous);
+  }
 
   /** Steps 1 and 2 for every server; collects what is left to ask. */
   carry(): number {
@@ -230,8 +259,17 @@ class LabelPass {
         const asks = open.filter((a) => this.questions.includes(a));
         if (asks.length === 0) { this.notAsked++; return; }
         const h = decisionFingerprint(input, asks);
-        const stored = this.refresh ? undefined : prev?.get(tool.name as string);
-        if (stored && stored.h === h) { this.reused++; next[i] = { ...tool, decided: stored }; return; }
+        if (!this.refresh) {
+          const stored = prev?.get(tool.name as string);
+          // Stored under today's key, or under the key used before 2026-12-07 (server name included):
+          // the same question either way; the answer is re-stamped with today's key.
+          if (stored && (stored.h === h || stored.h === legacyDecisionFingerprint(input, asks))) {
+            const decided = stored.h === h ? stored : { ...stored, h };
+            this.reused++; this.shared.add(decided); next[i] = { ...tool, decided }; return;
+          }
+          const clone = this.shared.get(h);
+          if (clone) { this.reused++; this.sharedReused++; next[i] = { ...tool, decided: clone }; return; }
+        }
         this.jobs.push({ h, input, asks, tools: next, at: i });
       });
       server.capabilities = { ...(server.capabilities as Record<string, unknown>), tools: next };
@@ -243,6 +281,8 @@ class LabelPass {
 export class ToolLabeler {
   /** Start times of recent requests (for LabelerOptions.maxPerMinute), shared by every labelServers call. */
   private readonly started: number[] = [];
+  /** Answers by fingerprint, kept for the life of the labeler: clones indexed later reuse them. */
+  readonly shared = new SharedAnswers();
   constructor(readonly config: DecisionConfig, private readonly options: LabelerOptions = {}) {}
 
   /** null (labeling off) unless TOOLHUB_DECISION_API_KEY is set. */
@@ -272,9 +312,9 @@ export class ToolLabeler {
    */
   async labelServers(servers: SearchDocument[], previous?: PreviousLabels, run: Pick<LabelerOptions, "maxInputTokens"> = {}): Promise<LabelStats> {
     const o = { ...this.options, ...(run.maxInputTokens !== undefined ? { maxInputTokens: run.maxInputTokens } : {}) };
-    const pass = new LabelPass(servers, previous, o.refresh === true, o.gate ?? gateFromEnv(), o.questions ?? questionsFromEnv());
+    const pass = new LabelPass(servers, previous, o.refresh === true, o.gate ?? gateFromEnv(), o.questions ?? questionsFromEnv(), this.shared);
     pass.carry();
-    const stats: LabelStats = { reused: pass.reused, asked: 0, answered: 0, failed: 0, throttled: 0, skipped: 0, settled: pass.settled, notAsked: pass.notAsked, inputTokens: 0 };
+    const stats: LabelStats = { reused: pass.reused, sharedReused: pass.sharedReused, asked: 0, answered: 0, failed: 0, throttled: 0, skipped: 0, settled: pass.settled, notAsked: pass.notAsked, inputTokens: 0 };
     const queue = pass.jobs.slice();
     if (queue.length === 0) return stats;
 
@@ -326,7 +366,9 @@ export class ToolLabeler {
           return decided;
         } catch (err) {
           const status = err instanceof DecisionError ? err.status : undefined;
-          if (status === 429) {
+          // 429 (rate limit), 503 (temporarily unavailable) and 529 (overloaded): the provider
+          // asks for a pause and a retry (SubQ's docs: "Retry 429 and 5xx with backoff").
+          if (status === 429 || status === 503 || status === 529) {
             stats.throttled++;
             okStreak = 0;
             allowed = Math.max(1, Math.floor(allowed / 2));
@@ -337,7 +379,7 @@ export class ToolLabeler {
             }
             if (attempt < MAX_ATTEMPTS && pauseUntil < deadline) continue;
             stats.failed++;
-            stop("decision API rate limit (HTTP 429) did not clear");
+            stop(status === 429 ? "decision API rate limit (HTTP 429) did not clear" : `decision API busy (HTTP ${status}) did not clear`);
             return null;
           }
           stats.failed++;
@@ -351,9 +393,8 @@ export class ToolLabeler {
     };
 
     const ask = (job: Job): Promise<ToolDecided | null> => {
-      // Identical questions share one request: the same tool text under the same server name and
-      // description (one server indexed twice). The fingerprint includes the server's name and
-      // description, so a clone family whose members are named differently is asked member by member.
+      // Identical questions share one request: the same tool content (the server's name is not part
+      // of the fingerprint), so clones indexed together are asked once.
       const shared = inflight.get(job.h);
       if (shared) return shared;
       stats.asked++;
@@ -375,6 +416,7 @@ export class ToolLabeler {
         let decided: ToolDecided | null;
         try { decided = await ask(job); } finally { active--; }
         if (decided) {
+          this.shared.add(decided);
           const tool = job.tools[job.at];
           if (isRecord(tool)) job.tools[job.at] = { ...tool, decided };
         } else {
@@ -386,7 +428,7 @@ export class ToolLabeler {
 
     const log = o.logger;
     if (log) {
-      const line = `[labeling] ${stats.settled} settled by rules, ${stats.reused} reused, ${stats.asked} asked (${stats.answered} answered, ${stats.failed} failed, ${stats.throttled} throttled), ${stats.skipped} left without a label`;
+      const line = `[labeling] ${stats.settled} settled by rules, ${stats.reused} reused (${stats.sharedReused} from clones), ${stats.asked} asked (${stats.answered} answered, ${stats.failed} failed, ${stats.throttled} throttled), ${stats.skipped} left without a label`;
       if (stats.stopped) log.warn(`${line} — stopped: ${stats.stopped}`);
       else log.info(line);
     }

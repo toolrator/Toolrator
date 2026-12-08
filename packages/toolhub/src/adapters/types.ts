@@ -53,6 +53,9 @@ export interface SearchDocument {
   /** Clean text summary used to generate semantic vector embeddings. */
   semantic_text?: string;
 
+  /** Hash of the embedding model plus semantic_text: the vector is current while this is unchanged. */
+  semantic_hash?: string;
+
   /** Pre-computed vector embeddings for hybrid/vector search. */
   _vectors?: Record<string, number[]>;
 
@@ -84,8 +87,33 @@ export interface SearchDocument {
   /** Auth kinds observed for this listing, e.g. 'oauth2.1,bearer'. */
   auth_methods?: string | null;
 
+  /**
+   * Which OAuth clients the listing's login accepts, from its own login
+   * metadata: `client_id_metadata` (a client id metadata document),
+   * `dynamic_registration` (RFC 7591). An empty list: neither announced, so
+   * only a client the login server already knows can sign in. Absent: not read.
+   */
+  oauth_clients?: string[];
+
+  /**
+   * A template base_url ("https://{perfex_host}/api/mcp"): what to fill in for
+   * each {placeholder}, from the publisher's registry entry. Absent: a plain
+   * address. A listing that needs the user's own value has health_status
+   * "needs_address".
+   */
+  url_variables?: UrlVariable[];
+
   /** ISO 8601 timestamp of the last update. */
   updated_at?: string;
+}
+
+/** One placeholder of a template address. */
+export interface UrlVariable {
+  name: string;
+  description?: string;
+  required: boolean;
+  default?: string;
+  choices?: string[];
 }
 
 /**
@@ -139,6 +167,9 @@ export interface ToolDocument {
   /** Clean text used to generate the tool's semantic vector. */
   semantic_text?: string;
 
+  /** Hash of the embedding model plus semantic_text (see SearchDocument.semantic_hash). */
+  semantic_hash?: string;
+
   /** Pre-computed vector embedding for the tool. */
   _vectors?: Record<string, number[]>;
 
@@ -150,6 +181,9 @@ export interface ToolDocument {
 
   /** What the decision model picked for cost and login (see labeling/types.ts); set only by the indexer. */
   decided?: import("../labeling/types.js").ToolDecided;
+
+  /** What a real call to the tool returned, and when (checked-call.ts); sent with the server document. */
+  checked_call?: import("../checked-call.js").CheckedCall;
 }
 
 /**
@@ -165,6 +199,8 @@ export interface RawTool {
   compactSchema?: string;
   /** The decision model's pick for this tool, when the document carries one. */
   decided?: import("../labeling/types.js").ToolDecided;
+  /** What a real call to the tool returned, when the document carries it (checked-call.ts). */
+  checked_call?: import("../checked-call.js").CheckedCall;
 }
 
 /**
@@ -248,6 +284,12 @@ export interface SearchHit extends SearchDocument {
 
   /** Other ids listing the identical tool set (merged into this hit). */
   also_listed_as?: string[];
+  /**
+   * This hit is its clone family's one place (same host, nearly the same
+   * tools): how many of the family's other listings stand behind it, and the
+   * first few of their ids. They are not in the list themselves.
+   */
+  more_like_this?: { count: number; ids: string[] };
 
   /** What kinds of tools the server has: counts per cost/login label and tags (see access.ts). */
   access?: import("../access.js").ServerAccess;
@@ -278,12 +320,14 @@ export interface ToolHit {
   cost?: "free" | "paid" | "partly_paid" | "unknown";
   /** How payment happens when stated ("x402", "credits"). */
   payment?: string;
-  cost_source?: "tool_description" | "server_description" | "decision_model";
+  cost_source?: "tool_description" | "server_description" | "decision_model" | "checked_call";
   /** What a caller needs first: none | oauth | api_key | required | unknown (see access.ts). */
   login?: "none" | "oauth" | "api_key" | "required" | "unknown";
-  login_source?: "tool_description" | "input_schema" | "server_description" | "server_probe" | "decision_model";
+  login_source?: "tool_description" | "input_schema" | "server_description" | "server_probe" | "decision_model" | "checked_call";
   /** The stored decision model pick; used for the labels above and not part of responses. */
   decided?: import("../labeling/types.js").ToolDecided;
+  /** What a real call to the tool returned, and when (checked-call.ts). */
+  checked_call?: import("../checked-call.js").CheckedCall;
 }
 
 /**
@@ -336,6 +380,8 @@ export interface SearchResult {
     fallbackReason?: string;
     /** Listings folded into another hit because their tool set is identical. */
     duplicatesMerged?: number;
+    /** Listings that stand behind their clone family's one place (`more_like_this`). */
+    familyListingsGrouped?: number;
     /** Candidates removed by the access filters after retrieval (filters the engine applied are not counted). */
     filteredOut?: number;
   };
@@ -474,6 +520,17 @@ export interface SearchAdapter {
    */
   getAllDocuments(): Promise<SearchDocument[]>;
 
+  /**
+   * What existing server documents were embedded from, with their vectors,
+   * keyed by mcp_name. Lets a re-index keep the vector of a document whose
+   * text did not change (only facts such as health or login did), instead of
+   * embedding it again. Optional: without it every upsert is embedded.
+   */
+  readServerEmbeddings?(mcpNames: string[]): Promise<Map<string, StoredEmbedding>>;
+
+  /** The same for the tool documents of these servers, keyed by tool document id. */
+  readToolEmbeddings?(serverNames: string[]): Promise<Map<string, StoredEmbedding>>;
+
   // -------------------------------------------------------------------------
   // Tool index (D7 parent-child model) — optional capabilities
   // -------------------------------------------------------------------------
@@ -536,6 +593,13 @@ export interface SearchAdapter {
  * `current` describes what the running config wants; `active` describes what
  * the indexes were actually built with. A mismatch means a reindex is needed.
  */
+/** The embedding state of a stored document (see SearchAdapter.readServerEmbeddings). */
+export interface StoredEmbedding {
+  semantic_hash?: string;
+  semantic_text?: string;
+  vector: number[] | null;
+}
+
 export interface EmbeddingMeta {
   id: "embedding";
   current_fingerprint: string;

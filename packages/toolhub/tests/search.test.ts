@@ -2,11 +2,12 @@ import { test, describe } from "node:test";
 import assert from "node:assert";
 import { MemorySearchAdapter } from "../src/adapters/memory.js";
 import { SearchService } from "../src/search-service.js";
-import { Indexer } from "../src/indexer.js";
+import { Indexer, serverSemanticText } from "../src/indexer.js";
 import { loadConfig } from "../src/config.js";
 import type { EmbeddingProvider } from "../src/embedder.js";
 import { chunkText, Embedder, poolVectors } from "../src/embedder.js";
 import { encodeServerId, toolDocumentId } from "../src/tool-indexer.js";
+import { searchStarted, searchesRunning } from "../src/search-first.js";
 
 /**
  * Fake embedder: deterministic, instant, model-free. Keeps tests fast and
@@ -685,6 +686,117 @@ describe("local embedder streaming pooling", () => {
   });
 });
 
+describe("searches go before vector-making (N17)", () => {
+  const quiet = { info: () => {}, warn: () => {}, error: () => {} };
+
+  /** Embedder with a fake model that records each forward pass. */
+  function recordingEmbedder(): { embedder: Embedder; passes: string[][] } {
+    const embedder = new Embedder(quiet);
+    const dims = embedder.dimensions;
+    const passes: string[][] = [];
+    const extractor = async (texts: string[]) => {
+      passes.push(texts);
+      return { data: new Float32Array(texts.length * dims).fill(0.5) };
+    };
+    Object.assign(embedder, { pipelinePromise: Promise.resolve(extractor) });
+    return { embedder, passes };
+  }
+
+  function withEnv(env: Record<string, string | undefined>, fn: () => Promise<void>): () => Promise<void> {
+    return async () => {
+      const before: Record<string, string | undefined> = {};
+      for (const [k, v] of Object.entries(env)) {
+        before[k] = process.env[k];
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      try {
+        await fn();
+      } finally {
+        for (const [k, v] of Object.entries(before)) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+      }
+    };
+  }
+
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+  test("by default one model input goes into each pass, short texts share one", withEnv(
+    { TOOLHUB_EMBEDDING_BATCH_SIZE: "64", TOOLHUB_EMBEDDING_MAX_BATCH_CHARS: undefined },
+    async () => {
+      const { embedder, passes } = recordingEmbedder();
+      await embedder.embedMany(["a".repeat(1500), "b".repeat(1500), "c".repeat(1500)], "document");
+      assert.strictEqual(passes.length, 3, "three long texts: three passes");
+      passes.length = 0;
+      await embedder.embedMany(["short one", "short two", "short three"], "document");
+      assert.strictEqual(passes.length, 1, "short texts: one pass");
+      for (const pass of passes) assert.ok(pass.join("").length <= embedder.maxInputChars);
+    },
+  ));
+
+  test("document passes wait while a search runs; a query never waits", withEnv(
+    { TOOLHUB_EMBEDDING_BATCH_SIZE: "64", TOOLHUB_SEARCH_PAUSE_MS: "5000" },
+    async () => {
+      const { embedder, passes } = recordingEmbedder();
+      const ended = searchStarted();
+      let documentsDone = false;
+      const documents = embedder.embedMany(["tool text one", "x".repeat(3000)], "document").then((r) => {
+        documentsDone = true;
+        return r;
+      });
+      for (let i = 0; i < 5; i++) await tick();
+      assert.strictEqual(passes.length, 0, "no document pass while the search runs");
+
+      const query = await embedder.embedMany(["weather vienna"], "query");
+      assert.ok(query[0], "the search's own query is embedded at once");
+      assert.deepStrictEqual(passes, [["query: weather vienna"]]);
+      assert.strictEqual(documentsDone, false);
+
+      ended();
+      const vectors = await documents;
+      assert.ok(vectors.every(Boolean), "documents are embedded after the search ends");
+      assert.ok(passes.length >= 2 && passes.slice(1).every((p) => p.every((t) => t.startsWith("passage: "))));
+    },
+  ));
+
+  test("a search that never ends cannot stop indexing: each pause is limited", withEnv(
+    { TOOLHUB_EMBEDDING_BATCH_SIZE: "64", TOOLHUB_SEARCH_PAUSE_MS: "20" },
+    async () => {
+      const { embedder } = recordingEmbedder();
+      const ended = searchStarted();
+      try {
+        const t0 = performance.now();
+        const vectors = await embedder.embedMany(["one", "y".repeat(5000)], "document");
+        assert.ok(vectors.every(Boolean));
+        assert.ok(performance.now() - t0 < 2_000, "finished after short pauses");
+      } finally {
+        ended();
+      }
+    },
+  ));
+
+  test("a search and a server lookup count as running until they finish", async () => {
+    const { adapter, service } = makeService();
+    await service.indexer.indexBatch([{ mcp_name: "weather", display_name: "Weather", tags: [] }]);
+    const seen: number[] = [];
+    const search = adapter.search.bind(adapter);
+    const getByName = adapter.getByName.bind(adapter);
+    Object.assign(adapter, {
+      search: async (...args: Parameters<typeof search>) => (seen.push(searchesRunning()), search(...args)),
+      getByName: async (name: string) => (seen.push(searchesRunning()), getByName(name)),
+    });
+    assert.strictEqual(searchesRunning(), 0);
+    await service.search("weather in vienna");
+    await service.getByName("weather");
+    assert.ok(seen.length >= 2 && seen.every((n) => n === 1), `running while the index is asked: ${seen}`);
+    assert.strictEqual(searchesRunning(), 0, "ended afterwards");
+    await assert.rejects(() => service.search("x", { offset: 2000 }));
+    assert.strictEqual(searchesRunning(), 0, "ended after a failed search");
+  });
+});
+
 describe("Indexer - per-document field budget", () => {
   /**
    * A tool whose input schema alone burns tens of thousands of MeiliSearch
@@ -1215,6 +1327,8 @@ describe("Access truth in search results", () => {
         auth_status: "required", health_status: "healthy", capabilities: { tools: tools("locked") } },
       { mcp_name: "dead/weather", display_name: "Dead Weather", description: "Weather forecasts for any city.", base_url: "https://dead.example/mcp",
         auth_status: "open", health_status: "unhealthy", capabilities: { tools: tools("dead") } },
+      { mcp_name: "empty/weather", display_name: "Empty Weather", description: "Weather forecasts for any city, nothing listed.", base_url: "https://empty.example/mcp",
+        auth_status: "open", health_status: "empty" },
     ] as any);
     return service;
   }
@@ -1255,6 +1369,8 @@ describe("Access truth in search results", () => {
     assert.ok((free.toolHits ?? []).every((t) => t.cost !== "paid"), "no paid tool is offered under excludePaid");
     const alive = names(await service.search("weather forecasts", { limit: 20, excludeUnhealthy: true }));
     assert.ok(!alive.includes("dead/weather"));
+    assert.ok(!alive.includes("empty/weather"), "2.19: answered but listed nothing counts as unusable too");
+    assert.ok(names(await service.search("weather forecasts", { limit: 20 })).includes("empty/weather"), "without the filter it is still found (ranked lower)");
     const all = await service.search("weather forecasts", { limit: 20, noLogin: true, excludeUnhealthy: true });
     assert.ok(!names(all).includes("locked/weather") && !names(all).includes("dead/weather"));
     assert.ok(all.hits.every((h) => h.auth_status === "open" && h.health_status !== "unhealthy"));
@@ -1316,6 +1432,71 @@ describe("Access truth in search results", () => {
     assert.strictEqual(junk.hits.length, (await service.search("weather forecasts", { limit: 20 })).hits.length);
   });
 
+  test("a check result in the document changes what the filters find (one truth for labels and filters)", async () => {
+    const { service } = makeService({ SEARCH_MAX_LIMIT: "50" });
+    const at = new Date().toISOString();
+    await service.indexer.indexBatch([
+      { mcp_name: "checked/geo", display_name: "Checked Geo", description: "Geocoding for any address.", base_url: "https://checked.example/mcp",
+        auth_status: "open", health_status: "healthy", capabilities: { tools: [
+          { name: "geocode", description: "Geocode an address.", inputSchema: { type: "object", properties: {} }, checked_call: { outcome: "ok", at } },
+          { name: "geocode_batch", description: "Geocode many addresses.", inputSchema: { type: "object", properties: {} }, checked_call: { outcome: "payment_required", at } },
+          { name: "geocode_admin", description: "Admin view of geocoding.", inputSchema: { type: "object", properties: {} }, checked_call: { outcome: "auth_required", at } },
+        ] } },
+    ] as any);
+    const free = await service.search("geocode address", { limit: 20, cost: ["free"] });
+    assert.deepStrictEqual(names(free), ["checked/geo"]);
+    assert.deepStrictEqual(((free.hits[0].capabilities as any).tools as Array<{ name: string }>).map((t) => t.name), ["geocode"]);
+    assert.ok((free.toolHits ?? []).length > 0 && (free.toolHits ?? []).every((t) => t.name === "geocode" && t.cost_source === "checked_call"));
+    const paid = await service.search("geocode address", { limit: 20, cost: ["paid"] });
+    assert.deepStrictEqual((paid.toolHits ?? []).map((t) => t.name), ["geocode_batch"]);
+    const login = await service.search("geocode address", { limit: 20, login: ["required"] });
+    assert.deepStrictEqual(((login.hits[0].capabilities as any).tools as Array<{ name: string; login_source: string }>).map((t) => [t.name, t.login_source]), [["geocode_admin", "checked_call"]], "a login wall seen on an open server counts for that tool");
+    const all = await service.search("geocode address", { limit: 20 });
+    assert.strictEqual(all.hits[0].access?.cost.free, 1, "the counts on the page match the filter");
+    assert.strictEqual(all.hits[0].access?.cost.paid, 1);
+  });
+
+  test("which OAuth clients a login accepts travels to the result as stated; junk is dropped", async () => {
+    const { service } = makeService({ SEARCH_MAX_LIMIT: "50" });
+    await service.indexer.indexBatch([
+      { mcp_name: "oauth/notes", display_name: "OAuth Notes", description: "Notes behind an OAuth login.", base_url: "https://notes.example/mcp",
+        auth_status: "required", auth_methods: "oauth2.1", oauth_clients: ["client_id_metadata", "junk", "client_id_metadata"] },
+      { mcp_name: "oauth/code", display_name: "OAuth Code", description: "Code notes behind an OAuth login.", base_url: "https://code.example/mcp",
+        auth_status: "required", auth_methods: "oauth2.1", oauth_clients: [] },
+      { mcp_name: "oauth/unread", display_name: "OAuth Unread", description: "Notes, login not read.", base_url: "https://unread.example/mcp",
+        auth_status: "required", auth_methods: "oauth2.1" },
+    ] as any);
+    const r = await service.search("notes oauth login", { limit: 10 });
+    const by = (n: string) => r.hits.find((h) => h.mcp_name === n) as any;
+    assert.deepStrictEqual(by("oauth/notes").oauth_clients, ["client_id_metadata"]);
+    assert.deepStrictEqual(by("oauth/code").oauth_clients, [], "neither announced is kept as an empty list");
+    assert.strictEqual(by("oauth/unread").oauth_clients, undefined);
+  });
+
+  test("a template address keeps its placeholders and what to fill in; junk entries are dropped", async () => {
+    const { service } = makeService({ SEARCH_MAX_LIMIT: "50" });
+    await service.indexer.indexBatch([
+      { mcp_name: "tpl/crm", display_name: "Template CRM", description: "CRM you host yourself.", base_url: "https://{perfex_host}/api/mcp",
+        health_status: "needs_address",
+        url_variables: [
+          { name: "perfex_host", description: "  The host of your   own CRM ", required: true },
+          { name: "bad name!", required: true },
+          "junk",
+          { name: "style", required: false, default: "friendly", choices: ["friendly", "iso", 3] },
+        ] },
+      { mcp_name: "tpl/plain", display_name: "Plain CRM", description: "CRM at one address.", base_url: "https://crm.example/mcp", url_variables: [] },
+    ] as any);
+    const r = await service.search("crm", { limit: 10 });
+    const by = (n: string) => r.hits.find((h) => h.mcp_name === n) as any;
+    assert.strictEqual(by("tpl/crm").base_url, "https://{perfex_host}/api/mcp");
+    assert.strictEqual(by("tpl/crm").health_status, "needs_address");
+    assert.deepStrictEqual(by("tpl/crm").url_variables, [
+      { name: "perfex_host", description: "The host of your own CRM", required: true },
+      { name: "style", required: false, default: "friendly", choices: ["friendly", "iso"] },
+    ]);
+    assert.strictEqual(by("tpl/plain").url_variables, undefined);
+  });
+
   test("summary view drops tool lists and keeps count + access", async () => {
     const service = await catalog();
     const full = await service.search("weather forecasts", { limit: 20 });
@@ -1323,7 +1504,7 @@ describe("Access truth in search results", () => {
     assert.deepStrictEqual(names(summary), names(full));
     for (const h of summary.hits) {
       assert.strictEqual(h.capabilities, undefined);
-      assert.ok(typeof h.tool_count === "number" && h.tool_count > 0);
+      assert.ok(typeof h.tool_count === "number" && (h.mcp_name === "empty/weather" ? h.tool_count === 0 : h.tool_count > 0));
       assert.ok(Array.isArray(h.access?.tags));
     }
     assert.ok(JSON.stringify(summary.hits).length < JSON.stringify(full.hits).length);
@@ -1425,6 +1606,39 @@ describe("pagination slices one ranking", () => {
     const repeated = paged.filter((name, i) => paged.indexOf(name) !== i);
     assert.deepStrictEqual(repeated, [], `${repeated.length} repeated across pages`);
   });
+
+  test("a backend whose top results shift with the requested size still pages without repeats", async () => {
+    // Like a hybrid search: asked for more, it orders its top part slightly
+    // differently. Page 3 used to ask for more than page 2 and so ranked a
+    // different first window (live, "send email": 2 names repeated).
+    class ShiftingAdapter extends MemorySearchAdapter {
+      async search(query: string, options?: any) {
+        const res = await super.search(query, options);
+        if ((options?.limit ?? 0) <= 50) return res;
+        return { ...res, hits: [...res.hits.slice(0, 50).reverse(), ...res.hits.slice(50)] };
+      }
+      async searchTools(query: string, options?: any) {
+        const res = await super.searchTools(query, options);
+        if ((options?.limit ?? 0) <= 50) return res;
+        return { ...res, hits: [...res.hits.slice(0, 50).reverse(), ...res.hits.slice(50)] };
+      }
+    }
+    const adapter = new ShiftingAdapter();
+    const config = loadConfig({ SEARCH_BACKEND: "memory", PORT: "7600", SEARCH_ADMIN_TOKEN: "test-token", SEARCH_DEFAULT_LIMIT: "2", SEARCH_MAX_LIMIT: "50" });
+    const service = new SearchService(adapter, config, console, fakeEmbedder());
+    const docs = Array.from({ length: 120 }, (_, i) => ({
+      mcp_name: `shift${i}/mail`, display_name: `Shift ${i}`, description: `Send email ${i}.`,
+      base_url: `https://s${i}.example${i}.org/mcp`, health_status: "healthy",
+      capabilities: { tools: [{ name: `send_${i}`, description: "send email", inputSchema: { type: "object", properties: {} } }] },
+    }));
+    await service.indexer.indexBatch(docs as any);
+    const paged: string[] = [];
+    for (let offset = 0; offset < 100; offset += 20) {
+      paged.push(...(await service.search("send email", { limit: 20, offset })).hits.map((h) => h.mcp_name));
+    }
+    const repeated = paged.filter((name, i) => paged.indexOf(name) !== i);
+    assert.deepStrictEqual(repeated, [], `${repeated.length} repeated across pages: ${repeated.join(", ")}`);
+  });
 });
 
 describe("mass-produced listing families across the whole index", () => {
@@ -1462,6 +1676,45 @@ describe("mass-produced listing families across the whole index", () => {
     assert.ok(famBefore >= 0 && famAfter >= 0, "the family hit is found");
     assert.ok(famAfter >= Math.min(famBefore + 5, after.length - 1), `moved down: ${famBefore} -> ${famAfter}`);
     assert.strictEqual(after.indexOf("registry/com.suite/app0"), before.indexOf("registry/com.suite/app0") - (famBefore < before.indexOf("registry/com.suite/app0") ? 1 : 0), "the suite's server keeps its place");
+  });
+
+  test("a family takes one place; the others stand behind it, still findable by name (N14)", async () => {
+    const { service } = makeService({ SEARCH_MAX_LIMIT: "50" });
+    await service.indexer.indexBatch([...family, ...suite, ...legit] as any);
+    await service.refreshMassFamilies();
+    const r = await service.search("sensor reading value discarded", { limit: 20 });
+    const fam = r.hits.filter((h) => h.mcp_name.startsWith("registry/io.github.spammer/"));
+    assert.strictEqual(fam.length, 1, `one place: ${fam.map((h) => h.mcp_name).join(", ")}`);
+    assert.ok(fam[0].more_like_this && fam[0].more_like_this.count >= 3, "it says how many stand behind it");
+    assert.ok(fam[0].more_like_this!.ids.every((id) => id.startsWith("registry/io.github.spammer/")));
+    assert.strictEqual(r.diagnostics?.familyListingsGrouped, fam[0].more_like_this!.count);
+    assert.ok(!(r.toolHits ?? []).some((t) => fam[0].more_like_this!.ids.includes(t.server_mcp_name)), "their tools are not listed on their own");
+    const suiteHits = (await service.search("suite app", { limit: 20 })).hits.filter((h) => h.mcp_name.startsWith("registry/com.suite/"));
+    assert.ok(suiteHits.length >= 2 && suiteHits.every((h) => !h.more_like_this), "a publisher's different servers are not a family");
+    const byName = await service.search("Sensor 7", { limit: 5 });
+    assert.ok(byName.hits.some((h) => h.mcp_name === "registry/io.github.spammer/s7" || h.more_like_this?.ids.includes("registry/io.github.spammer/s7")));
+  });
+
+  test("when one family fills the candidates, search looks deeper so other servers get places", async () => {
+    const { service } = makeService({ SEARCH_MAX_LIMIT: "50" });
+    const crowd = Array.from({ length: 120 }, (_, i) => ({
+      mcp_name: `registry/io.github.crowd/t${i}`, display_name: `UTC time ${i}`, description: `UTC time now, variant ${i}.`,
+      base_url: `https://crowd.workers.dev/s/t${i}/mcp`, health_status: "healthy",
+      capabilities: { tools: [...generic, { name: `utc_${i}`, description: "UTC time.", inputSchema: schema }] },
+    }));
+    const others = Array.from({ length: 4 }, (_, i) => ({
+      mcp_name: `registry/org.clock${i}/clock`, display_name: `World clock ${i}`, description: `World clock: the current time in UTC and every zone (${i}).`,
+      base_url: `https://clock${i}.example.org/mcp`, health_status: "healthy",
+      capabilities: { tools: [{ name: "current_hour", description: "Current hour in a zone.", inputSchema: schema }] },
+    }));
+    await service.indexer.indexBatch([...crowd, ...others] as any);
+    await service.refreshMassFamilies();
+    const r = await service.search("utc time", { limit: 10 });
+    const names = r.hits.map((h) => h.mcp_name);
+    const raw = await (service as any).adapter.search("utc time", { limit: 50 });
+    assert.ok(raw.hits.every((h: { mcp_name: string }) => h.mcp_name.startsWith("registry/io.github.crowd/")), "the first 50 candidates are all one family");
+    assert.strictEqual(names.filter((n) => n.startsWith("registry/io.github.crowd/")).length, 1, names.join(", "));
+    assert.strictEqual(names.filter((n) => n.startsWith("registry/org.clock")).length, 4, names.join(", "));
   });
 });
 
@@ -1576,4 +1829,25 @@ describe("Toolhub - trailing place in a query", () => {
     assert.strictEqual(trailingPlace("find me a hotel in Lisbon for tonight"), null, "only at the end");
     assert.strictEqual(trailingPlace("in Berlin"), null, "something must remain");
   });
+});
+
+test("a server's vector text holds tool names only while it fits one embedding piece (13.19)", () => {
+  const doc = { display_name: "Weather", provider: "Acme", description: "Forecasts and current weather.", tags: ["weather"] };
+  const few = serverSemanticText({ ...doc, capabilities: { tools: [{ name: "forecast" }, { name: "current" }] } }, 2048);
+  assert.strictEqual(few, "Weather by Acme. Forecasts and current weather.. Tags: weather. Tools: forecast, current");
+
+  // 400 unrelated tools: averaging their pieces once put this server near every question.
+  const many = { ...doc, capabilities: { tools: Array.from({ length: 400 }, (_, i) => ({ name: `unrelated_tool_number_${i}` })) } };
+  const capped = serverSemanticText(many, 512);
+  assert.ok(capped.length <= 512 - 16, `fits one piece: ${capped.length}`);
+  assert.ok(capped.startsWith("Weather by Acme. Forecasts and current weather."), "what the server says it is comes first");
+  assert.ok(capped.includes("unrelated_tool_number_0, unrelated_tool_number_1"), "the first names still go in");
+  assert.ok(!capped.includes("unrelated_tool_number_399"));
+
+  // No embedder (piece size 0): every name, as before.
+  assert.ok(serverSemanticText(many, 0).includes("unrelated_tool_number_399"));
+  // A description that alone fills the piece is kept whole; no names are added.
+  const long = { ...doc, description: "x".repeat(600), capabilities: { tools: [{ name: "forecast" }] } };
+  assert.ok(!serverSemanticText(long, 512).includes("Tools:"));
+  assert.ok(serverSemanticText(long, 512).includes("x".repeat(600)));
 });

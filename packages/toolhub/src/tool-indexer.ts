@@ -8,6 +8,7 @@
 // names cannot overwrite one another after lossy character replacement.
 // ---------------------------------------------------------------------------
 
+import { sanitizeCheckedCall } from "./checked-call.js";
 import type { RawTool, SearchDocument, ToolDocument } from "./adapters/types.js";
 import { generateCompactSchema } from "./compact-schema.js";
 import { sanitizeDecided } from "./labeling/types.js";
@@ -88,6 +89,7 @@ export function buildToolDocumentsForServer(
       content_hash: server.content_hash ? `${server.content_hash}:tools:${hashString(semanticText)}` : hashString(semanticText),
       has_vector: false,
       ...(tool.decided ? { decided: tool.decided } : {}),
+      ...(tool.checked_call ? { checked_call: tool.checked_call } : {}),
     };
   });
 }
@@ -115,6 +117,7 @@ function extractRawTools(server: SearchDocument): RawTool[] {
       compactSchema: compactSchemaOf(t),
       annotations: isRecord(t.annotations) ? (t.annotations as Record<string, unknown>) : undefined,
       decided: sanitizeDecided((t as { decided?: unknown }).decided),
+      checked_call: sanitizeCheckedCall((t as { checked_call?: unknown }).checked_call),
     }));
 }
 

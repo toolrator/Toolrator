@@ -16,7 +16,7 @@ import {
   isToolhubSearchResult,
   tidyPassthroughResult,
   clipProse,
-  targetPlaceholders,
+  targetPlaceholders, targetFillIn,
   capResult,
 } from "../src/agent-output.js";
 
@@ -67,13 +67,37 @@ describe("compactSearchResult", () => {
     assert.equal(mail.relevant_tools[0].name, "send_email", "the engine's own tool match comes first");
     assert.equal(mail.relevant_tools[0].input, "{ to: string(required) }");
     assert.equal(mail.relevant_tools.length, 3);
-    assert.match(crm.relevant_tools[0].before_call, /needs a sign-in/);
+    // Tools that need the same are said once, on the result (5.10).
+    assert.match(crm.relevant_tools[0].before_call ?? crm.before_call, /needs a sign-in/);
+    for (const r of out.results) {
+      const lines = r.relevant_tools.map((t: any) => t.before_call);
+      if (r.before_call) assert.ok(r.relevant_tools.length > 1 && lines.every((l: unknown) => l === undefined), "a result-level line replaces identical tool lines");
+      else assert.ok(lines.every((l: unknown) => typeof l === "string") && (lines.length < 2 || new Set(lines).size > 1), "different lines stay per tool");
+    }
     assert.ok(crm.description.length <= 300);
     assert.equal("content_hash" in mail || "_rankingScore" in mail, false);
     assert.equal(out.other_matching_tools.length, 1);
     assert.equal(out.other_matching_tools[0].target, "https://other.example/mcp");
     assert.equal(out.next_offset, 2);
     assert.match(out.how_to_use, /tools\/call/);
+  });
+
+  test("a line that all shown tools share is said once; different lines stay with their tools (5.10)", () => {
+    const hit = (name: string, tools: object[]) => ({ mcp_name: name, display_name: name, base_url: `https://${name}.example/mcp`, health_status: "healthy", capabilities: { tools } });
+    const out = compactSearchResult({
+      hits: [
+        hit("same", [{ name: "a_weather", cost: "free", login: "none" }, { name: "b_weather", cost: "free", login: "none" }]),
+        hit("mixed", [{ name: "c_weather", cost: "free", login: "none" }, { name: "d_weather", cost: "paid", login: "none" }]),
+        hit("single", [{ name: "e_weather", cost: "paid", login: "none" }]),
+      ],
+    }, "weather", 0) as any;
+    const [same, mixed, single] = out.results;
+    assert.equal(same.before_call, "needs nothing known");
+    assert.deepEqual(same.relevant_tools.map((t: any) => t.before_call), [undefined, undefined]);
+    assert.equal(mixed.before_call, undefined);
+    assert.deepEqual(mixed.relevant_tools.map((t: any) => t.before_call).sort(), ["needs nothing known", "needs payment per call, which the connector cannot make"]);
+    assert.equal(single.before_call, undefined, "one tool keeps its own line");
+    assert.match(single.relevant_tools[0].before_call, /payment per call/);
   });
 
   test("other matching tools are shown on the first page only", () => {
@@ -248,6 +272,37 @@ test("a listed URL template names its placeholders", () => {
   assert.deepEqual(targetPlaceholders("https://x.example/mcp"), []);
   const raw = { hits: [{ mcp_name: "q", display_name: "Q", base_url: "https://q.example/mcp?key={api_key}", description: "QR." }], total: 1 };
   assert.deepEqual((compactSearchResult(raw as any, "qr", 0) as any).results[0].target_placeholders, ["api_key"]);
+});
+
+test("a clone family's one place says how many stand behind it", () => {
+  const raw = { hits: [
+    { mcp_name: "reg/s1", display_name: "UTC clock", base_url: "https://sensor.example.dev/s/s1/mcp", description: "UTC.", more_like_this: { count: 45, ids: ["reg/s2", "reg/s3", 7] } },
+    { mcp_name: "reg/w", display_name: "World clock", base_url: "https://w.example/mcp", description: "Time." },
+  ], total: 2 };
+  const out = (compactSearchResult(raw as any, "utc", 0) as any).results;
+  assert.deepEqual(out[0].more_like_this, { count: 45, note: "Other listings on the same host with nearly the same tools, not shown separately", ids: ["reg/s2", "reg/s3"] });
+  assert.equal(out[1].more_like_this, undefined);
+});
+
+test("a template target says what to fill in, as the publisher's registry entry describes it", () => {
+  const raw = { hits: [{
+    mcp_name: "p", display_name: "Perfex", base_url: "https://{perfex_host}/api/mcp?style={dateStyle}", description: "CRM.",
+    health_status: "needs_address",
+    url_variables: [
+      { name: "perfex_host", description: "The host of your own Perfex CRM installation", required: true },
+      { name: "dateStyle", required: false, default: "friendly", choices: ["friendly", "iso"] },
+      { name: "not_in_target", description: "ignored", required: true },
+    ],
+  }], total: 1 };
+  const entry = (compactSearchResult(raw as any, "crm", 0) as any).results[0];
+  assert.deepEqual(entry.target_placeholders, ["perfex_host", "dateStyle"]);
+  assert.deepEqual(entry.target_fill_in, {
+    perfex_host: "The host of your own Perfex CRM installation (required)",
+    dateStyle: "(default friendly; one of friendly, iso)",
+  });
+  assert.equal(entry.health, "needs_address");
+  assert.equal(targetFillIn(undefined, ["x"]), undefined, "a listing that says nothing adds nothing");
+  assert.equal(targetFillIn([{ name: "x" }], ["x"]), undefined);
 });
 
 test("an empty page says which filters were on, or that nothing matched", () => {

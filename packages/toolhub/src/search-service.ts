@@ -13,6 +13,7 @@
 //   5. classify intent (server-first heuristic, see classifyIntent)
 // ---------------------------------------------------------------------------
 
+import { validCheckedCall, withCheckedCall } from "./checked-call.js";
 import type { SearchEngineConfig } from "./config.js";
 import { computeEmbeddingFingerprint } from "./fingerprint.js";
 import type {
@@ -31,10 +32,13 @@ import type { ToolLabeler } from "./labeling/index.js";
 import { generateCompactSchema } from "./compact-schema.js";
 import { LRUCache } from "lru-cache";
 import { createEmbedder, type EmbeddingProvider } from "./embedder.js";
+import { searchStarted } from "./search-first.js";
+import { limitSpans, nameMatch, nameSpans, pickNamed, uncoveredSpans, words, type NameSpan } from "./name-rule.js";
 import {
   annotateHit,
   AUTH_STATUSES,
   callabilityFactor,
+  isUnusableHealth,
   COST_STATUSES,
   LOGIN_STATUSES,
   narrowHitTools,
@@ -42,6 +46,7 @@ import {
   toolLogin,
   toolPasses,
   mergeSameEndpoint,
+  groupFamilies,
   demoteMassListings,
   canonicalEndpoint,
   nearlySameTools,
@@ -249,9 +254,19 @@ export class SearchService {
 
   /**
    * Execute a search query with input validation, limit enforcement,
-   * LRU caching, and the D7 dual-index hybrid flow.
+   * LRU caching, and the D7 dual-index hybrid flow. While it runs, document
+   * embedding pauses between passes (search-first.ts).
    */
   async search(queryRaw: string, options?: SearchOptions): Promise<SearchResult> {
+    const ended = searchStarted();
+    try {
+      return await this.runSearch(queryRaw, options);
+    } finally {
+      ended();
+    }
+  }
+
+  private async runSearch(queryRaw: string, options?: SearchOptions): Promise<SearchResult> {
     const query = normalizeQuery(queryRaw);
     const limit = normalizeLimit(
       options?.limit,
@@ -435,7 +450,14 @@ export class SearchService {
     const window = Math.ceil((offset + limit) / PAGE_WINDOW) * PAGE_WINDOW;
     const serverPool = (w: number) => Math.min(Math.max(this.config.searchServerTopK, w) * (filtering ? 2 : 1), 1000);
     const toolPool = (w: number) => Math.min(Math.max(this.config.searchToolTopK, w), 1000);
-    const candidateCount = serverPool(window);
+    // The backend's own top results depend on how many it is asked for (a
+    // hybrid search merges its keyword and vector lists per limit), so the
+    // first window is always retrieved at the first window's size, whatever
+    // the page: page 3 then ranks the same first 50 as page 2 did ("send
+    // email" live: 2 names repeated at the page 2/3 boundary). Deeper windows
+    // are retrieved on their own in rankPool.
+    const firstWindow = useToolIndex ? PAGE_WINDOW : window;
+    const candidateCount = serverPool(firstWindow);
 
     // 1. Server index search (top-K for RRF; offset applied after the merge)
     // "weather in Berlin": the place is the tool's argument, not what the
@@ -464,6 +486,9 @@ export class SearchService {
       ? this.adapter.search(query, { ...sanitizedOptions, identityOnly: true, vector: undefined, offset: 0, limit: 20 })
           .catch(() => null)
       : Promise.resolve(null);
+    // The name rule's lookups (name-rule.ts) run alongside, so they add no
+    // round trip; page 1 decides later which of them count.
+    const namePromise = useToolIndex ? this.lookUpNames(query, sanitizedOptions) : null;
 
     // 2. Tool index search — skipped for /suggest (lexicalOnly) and browse-all
     let toolResult: ToolSearchResult | null = null;
@@ -471,7 +496,7 @@ export class SearchService {
     const toolPromise = useToolIndex
       ? this.adapter.searchTools(keywordQuery, {
           vector,
-          limit: toolPool(window),
+          limit: toolPool(firstWindow),
           tags: sanitizedOptions.tags,
           provider: sanitizedOptions.provider,
           withScores: true,
@@ -499,9 +524,43 @@ export class SearchService {
 
     // 4. Rank one pool: the candidates of the first `w` positions.
     const annotations = new Map<SearchHit, ReturnType<typeof this.annotated>>();
-    const rankPool = async (w: number) => {
-      const servers = useToolIndex ? withIdentity(backendHits.slice(0, serverPool(w))) : serverResult.hits;
-      const tools = toolResult?.hits.slice(0, toolPool(w)) ?? [];
+    // A deeper window: its own retrieval at that window's size.
+    const retrieveWindow = async (w: number) => {
+      const [deeperServers, deeperTools] = await Promise.all([
+        this.adapter.search(keywordQuery, {
+          ...sanitizedOptions,
+          vector,
+          ...(keywordQuery !== query ? { semanticQuery: query } : {}),
+          offset: 0,
+          limit: serverPool(w),
+        }),
+        toolResult
+          ? this.adapter.searchTools(keywordQuery, {
+              vector,
+              limit: toolPool(w),
+              tags: sanitizedOptions.tags,
+              provider: sanitizedOptions.provider,
+              withScores: true,
+            }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      return { backend: deeperServers.hits, tools: deeperTools?.hits ?? toolResult?.hits ?? [] };
+    };
+    type RankedPool = {
+      ordered: SearchHit[];
+      ranked: SearchHit[];
+      isRelevant: ((server: string, tool: { name?: unknown; description?: unknown }) => boolean) | null;
+      merged: number;
+      filteredOut: number;
+      hidden: Set<string>;
+      familyOf: Map<string, string>;
+    };
+    // `depth`: how many candidates are retrieved for the window of `w` places.
+    // It grows only when one clone family filled the candidates (below).
+    const rankPool = async (w: number, depth = w): Promise<RankedPool> => {
+      const source = useToolIndex && depth > firstWindow ? await retrieveWindow(depth) : { backend: backendHits, tools: toolResult?.hits ?? [] };
+      const servers = useToolIndex ? withIdentity(source.backend.slice(0, serverPool(depth))) : serverResult.hits;
+      const tools = source.tools.slice(0, toolPool(depth));
       // RRF merge of server hits with per-server tool rollup
       const merged0 = useToolIndex ? rrfMerge(servers, tools, this.config, query) : servers;
       // A server found only through one of its tools got a stand-in card
@@ -524,10 +583,16 @@ export class SearchService {
       // publisher on one worker host, ~30 identical generic tools each) is
       // still a family when a single copy is here.
       const families = this.massFamilyMap();
+      const indexFamily = (hit: object) => (families?.size && inMassFamily(hit as SearchHit, families) ? `index:${familyKey(hit as SearchHit)}` : null);
       if (families?.size) {
-        for (const hit of deduped.hits) if (inMassFamily(hit, families)) deduped.massListed.add(hit);
+        for (const hit of deduped.hits) if (indexFamily(hit)) deduped.massListed.add(hit);
       }
-      let passing = deduped.hits;
+      // One place per family (N14): its best-ranked listing names the others.
+      const grouped = groupFamilies(deduped.hits, (hit) => {
+        const head = deduped.familyHead.get(hit);
+        return indexFamily(hit) ?? (head ? indexFamily(head) ?? `pool:${(head as SearchHit).mcp_name}` : null);
+      });
+      let passing = grouped.hits;
       let isRelevant: ((server: string, tool: { name?: unknown; description?: unknown }) => boolean) | null = null;
       if (filtering && query) {
         // A server whose only passing tools are unrelated to the query ("web
@@ -559,7 +624,38 @@ export class SearchService {
       // One host must not fill a page (a publisher with dozens of near-identical
       // listings on one hostname crowded out every other answer).
       const ordered = query ? diversifyByHost(passing, query, this.config.maxResultsPerHost) : passing;
-      return { ordered, ranked, isRelevant, merged: deduped.merged, filteredOut: annotated.length - passingRaw.length };
+      const own: RankedPool = { ordered, ranked, isRelevant, merged: deduped.merged, filteredOut: annotated.length - passingRaw.length, hidden: grouped.hidden, familyOf: grouped.keyOf };
+      // One family filled the candidates ("utc time": 46 of 50 from one host),
+      // so the window would show almost nothing else. Look 4x deeper (at most
+      // twice: "utc time" still had one family in 190 of 200) and append what
+      // that adds, after these places: the order found here stays (a deeper
+      // retrieval reorders the top, and moved the best answer down).
+      if (useToolIndex && depth < 16 * w && depth < 1000 && grouped.hidden.size * 5 >= w && grouped.hits.length < w) {
+        const deeper = await rankPool(w, Math.min(1000, depth * 4));
+        return appendPool(own, deeper);
+      }
+      return own;
+    };
+    /** `first` keeps its places; `more` adds what it has that `first` does not list (by name, address or family). */
+    const appendPool = (first: RankedPool, more: RankedPool): RankedPool => {
+      const familyOf = new Map([...first.familyOf, ...more.familyOf]);
+      const keys = (hit: SearchHit) => [hit.mcp_name, canonicalEndpoint(hit.base_url), familyOf.get(hit.mcp_name)].filter((k): k is string => !!k);
+      const listed = new Set([...first.ordered.flatMap(keys), ...first.hidden]);
+      const ordered = [...first.ordered];
+      for (const hit of more.ordered) {
+        const own = keys(hit);
+        if (own.some((k) => listed.has(k))) continue;
+        for (const k of own) listed.add(k);
+        ordered.push(hit);
+      }
+      const seen = new Set(first.ranked.map((h) => h.mcp_name));
+      return {
+        ...first,
+        ordered,
+        ranked: [...first.ranked, ...more.ranked.filter((h) => !seen.has(h.mcp_name))],
+        hidden: new Set([...first.hidden, ...[...more.hidden].filter((n) => !ordered.some((h) => h.mcp_name === n))]),
+        familyOf,
+      };
     };
 
     // A deeper page needs a deeper pool, and ranking a deeper pool reorders
@@ -568,11 +664,16 @@ export class SearchService {
     // position once served does not change.
     let pool = await rankPool(useToolIndex ? PAGE_WINDOW : window);
     const merged = [...pool.ordered];
+    const hidden = new Set(pool.hidden);
     if (useToolIndex && window > PAGE_WINDOW) {
-      const keys = (hit: SearchHit) => [hit.mcp_name, canonicalEndpoint(hit.base_url)].filter((k): k is string => !!k);
+      // A family shown in an earlier window keeps its one place in later ones.
+      const familyOf = new Map(pool.familyOf);
+      const keys = (hit: SearchHit) => [hit.mcp_name, canonicalEndpoint(hit.base_url), familyOf.get(hit.mcp_name)].filter((k): k is string => !!k);
       const listed = new Set(merged.flatMap(keys));
       for (let w = 2 * PAGE_WINDOW; w <= window; w += PAGE_WINDOW) {
         pool = await rankPool(w);
+        for (const [name, key] of pool.familyOf) familyOf.set(name, key);
+        for (const name of pool.hidden) hidden.add(name);
         for (const hit of pool.ordered) {
           const own = keys(hit);
           if (own.some((k) => listed.has(k))) continue;
@@ -580,6 +681,15 @@ export class SearchService {
           merged.push(hit);
         }
       }
+    }
+    // The name rule (name-rule.ts): a server the question names ("stripe" in
+    // "stripe create invoice") whose other words fit it comes first. Only for
+    // names that page 1 does not already show as a server's exact name.
+    const named = namePromise ? this.namedFirst(await namePromise, merged, hidden, filters) : [];
+    if (named.length) {
+      const keys = new Set(named.flatMap((h) => [h.mcp_name, canonicalEndpoint(h.base_url)]).filter((k): k is string => !!k));
+      const rest = merged.filter((h) => !keys.has(h.mcp_name) && !keys.has(canonicalEndpoint(h.base_url) ?? ""));
+      merged.splice(0, merged.length, ...named, ...rest);
     }
     const { ranked, isRelevant, filteredOut } = pool;
     const page = (useToolIndex ? merged.slice(offset, offset + limit) : merged)
@@ -592,7 +702,8 @@ export class SearchService {
       : query
       ? this.extractToolHits(query, serverResult.hits, sanitizedOptions.maxTools)
       : [];
-    const annotatedToolHits = annotateToolHits(rawToolHits, ranked, merged, filters);
+    // Tools of listings that stand behind their family's place are not listed on their own.
+    const annotatedToolHits = annotateToolHits(rawToolHits.filter((t) => !hidden.has(t.server_mcp_name)), ranked, merged, filters);
     const toolHits = sanitizedOptions.view === "summary" ? annotatedToolHits.map(slimToolHit) : annotatedToolHits;
 
     const result: SearchResult = {
@@ -616,12 +727,49 @@ export class SearchService {
         usedToolIndex: toolResult !== null,
         fallbackReason: toolSearchError ?? (useToolIndex && !toolResult ? "tool_index_unavailable" : undefined),
         ...(pool.merged > 0 ? { duplicatesMerged: pool.merged } : {}),
+        ...(hidden.size > 0 ? { familyListingsGrouped: hidden.size } : {}),
+        ...(named.length > 0 ? { namedFirst: named.length } : {}),
         ...(filteredOut > 0 ? { filteredOut } : {}),
       },
     };
 
     if (!capacityFallback && cacheGeneration === this.cacheGeneration) this.resultCache.set(cacheKey, result);
     return result;
+  }
+
+  /** Name-only lookups for the parts of the question that could be a name. */
+  private async lookUpNames(query: string, sanitizedOptions: SearchOptions): Promise<NameLookups> {
+    const spans = limitSpans(nameSpans(query), MAX_NAME_LOOKUPS);
+    const found = new Map<string, SearchHit[]>();
+    await Promise.all(spans.map(async ({ span }) => {
+      const r = await this.adapter
+        .search(span, { ...sanitizedOptions, identityOnly: true, vector: undefined, semanticQuery: undefined, offset: 0, limit: NAME_LOOKUP_LIMIT })
+        .catch(() => null);
+      found.set(span, r?.hits ?? []);
+    }));
+    return { spans, found };
+  }
+
+  /**
+   * The servers the question names, to put first (at most NAMED_FIRST_MAX):
+   * only for names that page 1 does not already show exactly, with the
+   * same access labels and filters as every other hit. Never a server that
+   * the last check found dead or empty, nor one that stands behind its
+   * family's place.
+   */
+  private namedFirst({ spans, found }: NameLookups, ordered: SearchHit[], hidden: Set<string>, filters: AccessFilters): SearchHit[] {
+    const counted = uncoveredSpans(spans, ordered.slice(0, NAME_PAGE));
+    if (counted.length === 0) return [];
+    const filtering = hasAccessFilters(filters);
+    const out: SearchHit[] = [];
+    for (const { hit } of pickNamed(counted, found, NAMED_FIRST_MAX * 2)) {
+      if (out.length >= NAMED_FIRST_MAX) break;
+      if (hidden.has(hit.mcp_name) || isUnusableHealth(hit.health_status)) continue;
+      const annotated = this.annotated(hit);
+      if (filtering && !passesFilters(annotated, filters)) continue;
+      out.push(annotated);
+    }
+    return out;
   }
 
   // -------------------------------------------------------------------------
@@ -789,7 +937,12 @@ export class SearchService {
   async getByName(mcpNameRaw: string): Promise<SearchDocument | null> {
     const mcpName = mcpNameRaw.trim().toLowerCase();
     if (!mcpName) return null;
-    return this.adapter.getByName(mcpName);
+    const ended = searchStarted();
+    try {
+      return await this.adapter.getByName(mcpName);
+    } finally {
+      ended();
+    }
   }
 
   /**
@@ -845,14 +998,16 @@ export class SearchService {
   /**
    * annotateHit runs the cost/login readers over every tool (~35 µs each;
    * ~15 ms for a 50-candidate pool) and depends only on the document, so
-   * keep it per content_hash (which covers tools, health and auth).
+   * keep it per content_hash (which covers tools, health and auth) and per
+   * day: a checked call stops counting 45 days after it was made, without
+   * the document changing (checked-call.ts).
    */
   private annotationCache = new Map<string, ReturnType<typeof annotateHit<SearchHit>>>();
 
   private annotated(hit: SearchHit): ReturnType<typeof annotateHit<SearchHit>> {
     const hash = typeof hit.content_hash === "string" ? hit.content_hash : "";
     if (!hash) return annotateHit(hit);
-    const key = `${hit.mcp_name}\u0000${hash}`;
+    const key = `${hit.mcp_name}\u0000${hash}\u0000${Math.floor(Date.now() / 86_400_000)}`;
     const cached = this.annotationCache.get(key);
     if (cached) {
       // Ranking fields (_score, _rankingScore, …) belong to this search.
@@ -1046,10 +1201,14 @@ function trustFactor(
 
 const TOOL_ROLLUP_TOP_N = 5;
 
+/**
+ * The whole query is the server's name, or the start of it ("stripe" →
+ * "Stripe MCP by X"). Names are compared word by word (name-rule.ts), so
+ * "Canva MCP", "Stripe_connect" and a registry entry shown by its bare name
+ * ("com.webflow/mcp" is named "webflow") count too.
+ */
 function matchesIdentity(displayName: string | undefined, query: string): boolean {
-  const name = displayName?.trim().toLowerCase();
-  const q = query.trim().toLowerCase();
-  return !!q && !!name && (name === q || name.startsWith(`${q} `));
+  return nameMatch(displayName, words(query).join(" ")) !== null;
 }
 const TOOL_ROLLUP_DECAY = [1, 0.75, 0.55, 0.4, 0.3];
 
@@ -1085,14 +1244,21 @@ function annotateToolHits(
       // empty one: the agent then had to guess argument names for exactly
       // the tool it was about to call. The server card has the schema.
       ...(!t.compactSchema && serverToolCompact(server, t.name) ? { compactSchema: serverToolCompact(server, t.name) } : {}),
-      ...toolCost(t.description, info.cost, info.mixed, decided),
-      // The server card's copy of the tool carries the full input schema (a required api_key argument is a login signal).
-      ...(server ? toolLogin({ description: t.description, inputSchema: t.inputSchema ?? serverToolSchema(server, t.name), compactSchema: t.compactSchema || serverToolCompact(server, t.name), decided }, server) : { login: "unknown" as const }),
+      // What a real call returned beats what the texts say, while it is valid (checked-call.ts).
+      ...(() => {
+        const labels = withCheckedCall(
+          toolCost(t.description, info.cost, info.mixed, decided),
+          // The server card's copy of the tool carries the full input schema (a required api_key argument is a login signal).
+          server ? toolLogin({ description: t.description, inputSchema: t.inputSchema ?? serverToolSchema(server, t.name), compactSchema: t.compactSchema || serverToolCompact(server, t.name), decided }, server) : { login: "unknown" as const },
+          validCheckedCall(t.checked_call ?? serverTool(server, t.name)?.checked_call),
+        );
+        return { ...labels.cost, ...labels.login };
+      })(),
     };
     if (filtering) {
       if (server && !kept.has(server.mcp_name)) continue;
       if (!toolPasses(annotated, filters)) continue;
-      if (filters.excludeUnhealthy && t.server_health_status === "unhealthy") continue;
+      if (filters.excludeUnhealthy && isUnusableHealth(t.server_health_status)) continue;
       // Without the server card we cannot see its auth status: keep only what we can vouch for.
       if ((filters.noLogin || filters.auth?.length) && !server) continue;
       if (filters.noLogin && server!.auth_status !== "open") continue;
@@ -1134,6 +1300,7 @@ function buildToolHits(
       server_health_status: doc.health_status,
       server_health_last_checked: doc.server_health_last_checked,
       ...(doc.decided ? { decided: doc.decided } : {}),
+      ...(doc.checked_call ? { checked_call: doc.checked_call } : {}),
     });
     if (out.length >= cap) break;
   }
@@ -1205,6 +1372,16 @@ export function trailingPlace(query: string): { rest: string; place: string } | 
   const rest = m?.[1]?.trim();
   return rest && m?.[2] && /\p{L}{3,}/u.test(rest) ? { rest, place: m[2] } : null;
 }
+/** Name rule (name-rule.ts): the lookups of one search, by span. */
+interface NameLookups { spans: NameSpan[]; found: Map<string, SearchHit[]> }
+/** Name rule (name-rule.ts): the places it reads as "page 1". */
+const NAME_PAGE = 10;
+/** Name-only lookups per search at most (one per part of the question; one-word parts are kept first). */
+const MAX_NAME_LOOKUPS = 8;
+/** Servers each name-only lookup returns. */
+const NAME_LOOKUP_LIMIT = 10;
+/** Servers the name rule puts first, at most. */
+const NAMED_FIRST_MAX = 2;
 /** Places a hit standing for a mass-produced listing family moves down. */
 const MASS_LISTING_DEMOTION = 5;
 /** Searches (semantic plus lexical fallbacks) running at once; past it callers get 503. */
@@ -1282,9 +1459,9 @@ function slimToolHit({ name, server_mcp_name, server_display_name, cost, login }
   return { name, server_mcp_name, server_display_name, ...(cost ? { cost } : {}), ...(login ? { login } : {}) };
 }
 
-function serverTool(server: SearchHit | undefined, name: string): { inputSchema?: unknown; compactSchema?: unknown; compact_schema?: unknown; decided?: unknown } | undefined {
+function serverTool(server: SearchHit | undefined, name: string): { inputSchema?: unknown; compactSchema?: unknown; compact_schema?: unknown; decided?: unknown; checked_call?: unknown } | undefined {
   if (!server) return undefined;
-  const tools = Array.isArray(server.capabilities?.tools) ? (server.capabilities!.tools as Array<{ name?: unknown; inputSchema?: unknown; compactSchema?: unknown; compact_schema?: unknown; decided?: unknown }>) : [];
+  const tools = Array.isArray(server.capabilities?.tools) ? (server.capabilities!.tools as Array<{ name?: unknown; inputSchema?: unknown; compactSchema?: unknown; compact_schema?: unknown; decided?: unknown; checked_call?: unknown }>) : [];
   return tools.find((tool) => tool.name === name);
 }
 
