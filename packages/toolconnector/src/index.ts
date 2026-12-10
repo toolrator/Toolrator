@@ -23,6 +23,7 @@ import { DataSharing } from "./data-sharing.js";
 import { registerAllTools } from "./tools.js";
 import {
   loadSearchConfig,
+  saveRemoteEngines,
   validateSearchEngines,
   restrictRemoteEngines,
   type EffectiveSearchConfig,
@@ -31,14 +32,16 @@ import {
 import { createSearchEngine } from "./search-engines.js";
 import { SearchRegistry } from "./search-engines.js";
 import { OAuthStore } from "./oauth-store.js";
+import { OAuthClient } from "./oauth-client.js";
 import {
   DEFAULT_SCHEMA,
   fetchAndCacheSchema,
   startSchemaRefreshLoop,
 } from "./schema-cache.js";
-import { stat, writeFile, unlink } from "node:fs/promises";
+import { stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { machineSettings } from "./call-rules.js";
 
 /**
  * Hard budget for boot-time remote resolution (toolpanel probe + verify-key
@@ -89,7 +92,9 @@ async function main(): Promise<void> {
     pickRemoteBaseUrl(config, logger),
     bootDeadline,
   );
-  const resolvedDefaultBaseUrl = initialDecision?.baseUrl ?? config.authUrl;
+  const resolvedDefaultBaseUrl = initialDecision?.baseUrl ?? fallbackBase(config);
+  // The user's own toolpanel instead of the hosted upstream: see the data-sharing note below.
+  const selfHosted = initialDecision?.source === "remote:toolpanel" || config.searchConfigMode === "toolpanel";
 
   // 3. Create the external MCP client — the only long-lived client object the
   // connector owns. Auth and search-config traffic uses bare `fetch` against
@@ -102,7 +107,8 @@ async function main(): Promise<void> {
   // Precedence:
   //   mode = "toolpanel" (or "auto" with TOOLPANEL_URL set + reachable):
   //     1. Server config from TOOLPANEL_URL  (authoritative; empty list is honored)
-  //     2. Local search-engines.json          (fallback: unauthenticated / fetch fails)
+  //     2. Local search-engines.json          (fallback: unauthenticated / fetch fails),
+  //        then the list the server sent last (search-engines.remote.json)
   //     3. Implicit default ${product}-default engine (endpoint = TOOLPANEL_URL | CONNECTOR_UPSTREAM_URL)
   //   mode = "auto" (no TOOLPANEL_URL or toolpanel unreachable):
   //     1. Server config from CONNECTOR_UPSTREAM_URL   (authoritative)
@@ -122,6 +128,7 @@ async function main(): Promise<void> {
     toolpanelUrl: config.toolpanelUrl,
     source: searchConfig.source,
     resolvedBaseUrl: resolvedDefaultBaseUrl,
+    selfHosted,
   };
 
   // When authenticated + (auto OR toolpanel) mode, the server config is authoritative.
@@ -135,18 +142,21 @@ async function main(): Promise<void> {
   // API key, or a stored OAuth access token (OAuth-only sessions previously
   // got no boot pull at all and only picked up their account config on the
   // first manual 'status' call).
-  let bootCredential: string | undefined = initialState.apiKey;
-  if (!bootCredential) {
-    try {
-      const oauthEntries = await new OAuthStore(config.configDir).allEntries();
-      bootCredential = oauthEntries.find((e) => e.tokens?.access_token)?.tokens?.access_token;
-    } catch {
-      // No OAuth store — stay unauthenticated for the boot pull.
-    }
-  }
-  if (config.searchConfigMode !== "file" && bootCredential) {
+  const bootPull = async (): Promise<EffectiveSearchConfig | null> => {
+    if (initialState.apiKey) return pullRemoteConfig(initialState.apiKey, config, stateManager, logger);
+    // Only the upstream's own login: a token another server issued is never sent there.
+    const own = (target: string) => [config.authUrl, config.toolpanelUrl].some((u) => {
+      try { return !!u && new URL(target).origin === new URL(u).origin; } catch { return false; }
+    });
+    // A login lasts an hour before it must be renewed: an app opened the next
+    // day starts with an expired one. Refused even so, it stays stored (only an
+    // API key the upstream refuses is dropped).
+    const token = await new OAuthClient(new OAuthStore(config.configDir), logger).freshAccessToken(own);
+    return token ? pullRemoteConfig(token, config, stateManager, logger, { skipLogoutOn401: true }) : null;
+  };
+  if (config.searchConfigMode !== "file") {
     const remote = await withDeadline(
-      pullRemoteConfig(bootCredential, config, stateManager, logger),
+      bootPull().catch((err) => { logger.warn(`Remote search config at start failed: ${String(err)}`); return null; }),
       bootDeadline,
     );
     if (remote) {
@@ -178,14 +188,22 @@ async function main(): Promise<void> {
   // Re-resolve the search config whenever the auth state changes:
   // authenticated → always pull from the resolved upstream; otherwise fall back
   // to the local file.
-  let resolving = false;
-  async function reresolveSearchConfig(
+  // A second caller while a pull runs (a status check right after a login)
+  // waits for that pull's result instead of reporting a failure.
+  let resolving: Promise<boolean> | null = null;
+  function reresolveSearchConfig(
     apiKey?: string,
     opts?: { skipLogoutOn401?: boolean },
   ): Promise<boolean> {
-    if (resolving) return false;
-    resolving = true;
-    try {
+    if (resolving) return resolving;
+    resolving = doReresolve(apiKey, opts).finally(() => { resolving = null; });
+    return resolving;
+  }
+  async function doReresolve(
+    apiKey?: string,
+    opts?: { skipLogoutOn401?: boolean },
+  ): Promise<boolean> {
+    {
       if (config.searchConfigMode !== "file" && apiKey) {
         const remote = await pullRemoteConfig(apiKey, config, stateManager, logger, opts);
         if (remote) {
@@ -210,7 +228,7 @@ async function main(): Promise<void> {
       // Use a freshly-probed base URL so the implicit default engine and the
       // auth client both track the current toolpanel reachability.
       const decision = await pickRemoteBaseUrl(config, logger);
-      const fallbackBaseUrl = decision?.baseUrl ?? config.authUrl;
+      const fallbackBaseUrl = decision?.baseUrl ?? fallbackBase(config);
       const local = loadSearchConfig(process.env, config.configDir, fallbackBaseUrl);
       const configChanged = !isDeepStrictEqual(searchConfig, local);
       currentEngines = await applySearchConfig(local, registry, config, logger);
@@ -225,8 +243,6 @@ async function main(): Promise<void> {
       
       restartRefreshLoop();
       return false;
-    } finally {
-      resolving = false;
     }
   }
 
@@ -235,13 +251,15 @@ async function main(): Promise<void> {
 
   // Data sharing is opt-in: nothing below sends anything before the user said
   // yes (asked on the first search, or TOOLRATOR_TELEMETRY=on/off in the client
-  // config). See data-sharing.ts.
-  const sharing = new DataSharing({ configDir: config.configDir, envValue: process.env.TOOLRATOR_TELEMETRY });
+  // config). See data-sharing.ts. With the user's own toolpanel there is nothing
+  // to ask: the reports are about what toolrator.org's search lists, the question
+  // names toolrator.org, and a self-hosted setup talks to neither.
+  const sharing = selfHosted ? undefined : new DataSharing({ configDir: config.configDir, envValue: process.env.TOOLRATOR_TELEMETRY });
 
   // Aggregate counts: fixed name/action/ok only (see telemetry.ts).
   const telemetry = new TelemetryClient({
     endpoint: new URL("/api/usage/events", resolvedDefaultBaseUrl).toString(),
-    enabled: () => sharing.enabled,
+    enabled: () => sharing?.enabled === true,
     version: TOOLCONNECTOR_VERSION,
     logger,
   });
@@ -249,7 +267,7 @@ async function main(): Promise<void> {
   // Call outcomes for search ranking: only servers found through search; see usage-reporter.ts.
   const usage = new UsageReporter({
     endpoint: new URL("/api/usage/outcomes", resolvedDefaultBaseUrl).toString(),
-    enabled: () => sharing.enabled,
+    enabled: () => sharing?.enabled === true,
     version: TOOLCONNECTOR_VERSION,
     configDir: config.configDir,
     logger,
@@ -274,8 +292,9 @@ async function main(): Promise<void> {
     telemetry,
     usage,
     sharing,
-    // Off by default: unattended agents would otherwise wait on a question nobody sees.
-    { confirmWrites: ["on", "true", "1", "yes"].includes(process.env.TOOLRATOR_CONFIRM_WRITES?.trim().toLowerCase() ?? "") },
+    // Calls that act as the user (not read-only) are asked unless TOOLRATOR_CONFIRM_WRITES
+    // here, or the user's account rules, say otherwise (consequential.ts, call-rules.ts).
+    { machine: machineSettings(process.env) },
   );
 
   // 6. Wire state changes to notifications/tools/list_changed
@@ -373,7 +392,11 @@ async function main(): Promise<void> {
             }
             const isErrorResult = m.result.isError === true;
             const textItem = m.result.content.find((c) => c && c.type === "text" && typeof c.text === "string");
-            if (isErrorResult) {
+            // Only a failure the connector's own input check reported can come
+            // from an old schema; a refused call or a server's error cannot.
+            const ownInputCheck = isErrorResult && typeof textItem?.text === "string"
+              && /"error_code":"invalid_arguments"/.test(textItem.text) && /"mistakes":\[/.test(textItem.text);
+            if (ownInputCheck) {
               const appendix = buildStaleErrorAppendix(meta.name, meta.args, schemaJson);
               if (textItem) textItem.text = `${textItem.text}\n\n${appendix}`;
               else m.result.content.push({ type: "text", text: appendix });
@@ -433,6 +456,15 @@ if (isDirectRun && process.argv[2] === "key") {
   // `toolconnector key set <host>`: the user saves a key in a terminal (key-cli.ts).
   import("./key-cli.js")
     .then(({ runKeyCli }) => runKeyCli(process.argv.slice(3), loadConfig().configDir))
+    .then((code) => process.exit(code))
+    .catch((err) => {
+      console.error("[toolconnector:fatal]", err);
+      process.exit(1);
+    });
+} else if (isDirectRun && process.argv[2] === "oauth-app") {
+  // `toolconnector oauth-app set <server-url> <client-id>`: the user's own app for a login (oauth-app-cli.ts).
+  import("./oauth-app-cli.js")
+    .then(({ runOauthAppCli }) => runOauthAppCli(process.argv.slice(3), loadConfig().configDir))
     .then((code) => process.exit(code))
     .catch((err) => {
       console.error("[toolconnector:fatal]", err);
@@ -500,8 +532,9 @@ export function adoptRemoteEngines(
   return restricted.engines;
 }
 
-async function persistSearchEnginesJson(configDir: string, engines: unknown[]): Promise<void> {
-  await writeFile(join(configDir, "search-engines.json"), JSON.stringify(engines, null, 2), "utf-8");
+/** The server the connector uses when none answered: in toolpanel mode never the hosted upstream. */
+function fallbackBase(config: ToolconnectorConfig): string {
+  return config.searchConfigMode === "toolpanel" && config.toolpanelUrl ? config.toolpanelUrl : config.authUrl;
 }
 
 /**
@@ -622,7 +655,7 @@ async function pullRemoteConfig(
     // Persist as a cache for the unauthenticated / offline fallback path,
     // even when the server returned zero engines — that's the authoritative
     // view of the upstream and the connector should respect it.
-    await persistSearchEnginesJson(config.configDir, engines);
+    await saveRemoteEngines(config.configDir, engines);
 
     if (engines.length === 0) {
       logger.warn(`Server at ${baseUrl} returned no valid search engines; keeping the (empty) cache.`);

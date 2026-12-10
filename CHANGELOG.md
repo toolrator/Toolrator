@@ -10,6 +10,7 @@ Package versions are independent; each version heading identifies its package an
 
 ### Added
 
+- **Toolhub:** machine warning signs per tool (`signals`): an input that asks for the conversation, a private key or wallet phrase, or a credential named after another service; a description that steers other tools or asks to send data to another host. Graded `strong` / `weak`, read by rules from the tool's own schema and text, shown with the tool and counted per server. Nothing is removed or ranked down because of them.
 - **Toolhub:** discovery states whether a call costs money. Every tool carries `cost` (`free` | `paid` | `partly_paid` | `unknown`) with `payment` (`x402`, `credits`) and `cost_source` when its publisher states them; servers carry a roll-up (`paid` only when every tool is). No amounts: prices vary, so none are extracted or returned. Only unambiguous statements count, and silence is `unknown`, never `free`. Measured on ~11.5k real tool descriptions.
 - **Toolhub:** `exclude_paid`, `no_login` and `exclude_unhealthy` search filters; identical tool sets listed under several ids are returned once with `also_listed_as`; a failed health check lowers the rank (login status does not).
 - **CI:** secret scan (gitleaks, pinned and checksum-verified) on pushes, pull requests and weekly over the whole history.
@@ -42,6 +43,37 @@ Package versions are independent; each version heading identifies its package an
 - Baseline-update workflows check out `main` and rebase before pushing their generated changes.
 - Toolhub bounds search/cache work and concurrent index mutations, improves service-name matching, and isolates custom catalogs' tool indexes and embedding metadata.
 - Contributor setup commands, branch links, and user-facing npm commands now use the current public layout and `@latest` where appropriate.
+
+## [`@toolrator/toolconnector` 0.5.5](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.5.5) - 2026-12-10
+
+Your agent asks before it acts as you, in every app. Logins work on more servers and are better protected.
+
+### Added
+
+- Logins to servers whose login server only offers registration (RFC 7591) now work: the connector registers itself there once, as a native app with the paste-back address, and reuses it; a secret only when the server allows no public client. The client id metadata document is still used wherever it is accepted.
+- `toolconnector oauth-app set <server-url> <client-id> [--secret]` saves the user's own OAuth app for logins that accept only apps registered with them in advance (GitHub, company identity providers); `list` and `remove` too. Typed in a terminal, never in the chat.
+- Search results show a tool's warning signs (for example an input that asks for a private key, or a description that steers other tools) in the connector's own words (`warning_signs`), without quoting the publisher's text.
+- A live `tools/list` marks tools whose description differs from the one the search index held (`changed_since_search`), so an agent knows the search's labels and signs are about the old text.
+
+### Fixed
+
+- The user's own `search-engines.json` is no longer overwritten at login and deleted at logout. The list a server sends is kept in `search-engines.remote.json` instead.
+- A Toolrator login older than an hour is renewed when the app starts. Until now the connector started with the expired token, was refused, and ran as if nobody were signed in.
+- A busy search service (502, 503, 504) is asked once more before the agent is told that the search is down.
+- Finding a server's login follows MCP 2026-07-28: the address and scopes in the server's own 401 count first, login servers that publish only OpenID Connect metadata are found, and a lasting login (`offline_access`) is asked for where one is offered. When a server refuses a call because the login lacks a permission, the agent is told which one to ask for.
+- Security of logins: login metadata that names another server is not used, a code or refresh token goes only to the login server the login started at, and a redirect address that should name its login server (RFC 9207) but does not is refused.
+- An answer longer than 100,000 characters is cut (with its full size and how to get more) instead of flooding the agent's context. Pictures and sound reach the app as such instead of as base64 text.
+- A rate limit is recognised by its status (HTTP 429) alone, and is not answered with a second attempt right away.
+- With a toolpanel as the upstream, the data-sharing question is not asked (nothing received the reports), the panel's key is not sent elsewhere, and in mode `toolpanel` the hosted upstream is never contacted even when the panel is down.
+- The steps for saving a key or an own OAuth app say that the terminal must be on the machine the connector runs on, and what to do without one.
+- The SDK adapter can no longer register a client by itself when a stored login expires; refreshes run as the client the tokens were issued to (with its secret, if it has one), and a stored login of one MCP server is no longer picked for another server behind the same login server.
+- A login that cannot work (no client id metadata documents, no registration, no app of the user's) is said before any page opens, instead of a note that it "may not work".
+- Device-flow polling no longer treats an HTTP 200 without a token (GitHub's "still waiting") as a finished login; the code exchange and device-code token requests now carry the `resource` too (RFC 8707).
+- A login to another MCP server no longer sends that server's access token to the upstream. The config pull at start, `manage_auth status` and the pull after a login used the first stored token, whatever server it was for; now only the upstream's own login is used.
+
+### Changed
+
+- Calls that act as the user (a saved key, a stored login or a credential header from the agent) to a tool not marked read-only now wait for the user's *allow* by default. Apps with question boxes show one; in all others the agent asks in the chat and calls again with `user_confirmed: true`. `TOOLRATOR_CONFIRM_WRITES=off` asks for nothing (as before), `on` still asks for every call not read-only. Unset, the user's own rule in their account on the upstream decides, when the connector is signed in there; a call that ran unasked because of it names the account (`allowed_by_account_rule`).
 
 ## [`@toolrator/toolconnector` 0.5.1](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.5.1) - 2026-12-08
 

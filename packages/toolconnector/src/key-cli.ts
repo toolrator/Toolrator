@@ -21,7 +21,7 @@ const USAGE = [
 ].join("\n");
 
 /** Read one line without echoing it (a TTY), or all of stdin (piped). */
-async function readSecret(prompt: string): Promise<string> {
+export async function readSecret(prompt: string): Promise<string> {
   if (!process.stdin.isTTY) {
     let data = "";
     for await (const chunk of process.stdin) data += chunk;

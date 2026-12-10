@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { stat } from "node:fs/promises";
 import { config } from "../config.js";
-import { readSearchEngines, writeSearchEngines, SearchEngineSchema, type SearchEngine } from "../storage.js";
+import { enginesForConnector, readSearchEngines, writeSearchEngines, SearchEngineSchema, type SearchEngine } from "../storage.js";
 import { recordAutoPullOk, recordVerifyKey } from "../whoami.js";
 
 const enginesPath = `${config.configDir}/search-engines.json`;
@@ -86,7 +86,7 @@ connector.get("/api/connector/config/auto", async (c) => {
       return new Response(null, { status: 304, headers: { "Last-Modified": mtime.toUTCString() } });
     }
   }
-  const engines = await readSearchEngines();
+  const engines = await enginesForConnector();
   void recordAutoPullOk(true, engines.length);
   return c.json({ searchEngines: engines }, 200, { "Last-Modified": mtime.toUTCString() });
 });

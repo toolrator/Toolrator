@@ -80,7 +80,7 @@ coverage in `tests/stdio-protocol.test.ts`.
 | 5.3 | Accept `requestState` + `inputResponses` on retry | SEP-2322 | ✅ | `tools.ts` | Exposed via `mcp_server` passthrough — `tools/call` with `params { requestState, inputResponses }`. |
 | 5.4 | Pass `inputResponses` + `requestState` to `tools/call` | SEP-2322 | ✅ | `mcp-client.ts` | Passed into client request parameters on retry. |
 | 5.5 | `resultType: "complete"` on all normal results | SEP-2322 | ✅ | `tools.ts` | Treated properly. |
-| 5.6 | The connector asks the user itself (form mode, never for secrets) | SEP-2322 | ✅ | `tools.ts` | The data-sharing question and, with `TOOLRATOR_CONFIRM_WRITES=on`, the allow/deny for calls that may change something. 2026-07-28 apps get `input_required`; 2025-11-25 apps get `elicitation/create` (50 s timeout). Apps without the form capability: the data question goes to the agent instead; search never waits. Tests: `data-sharing.test.ts`, `host-keys-and-domains.test.ts`. |
+| 5.6 | The connector asks the user itself (form mode, never for secrets) | SEP-2322 | ✅ | `tools.ts` | The data-sharing question and the allow/deny for consequential calls (acting as the user and not read-only; with `TOOLRATOR_CONFIRM_WRITES=on` every call not read-only). 2026-07-28 apps get `input_required`; 2025-11-25 apps get `elicitation/create` (50 s timeout). Apps without the form capability: the agent asks in the chat instead; search never waits. Tests: `data-sharing.test.ts`, `host-keys-and-domains.test.ts`. |
 
 ---
 
@@ -120,14 +120,15 @@ accepted by upstreams that front `verify-key` / `config/auto`.
 | # | Feature | Spec Ref | Status | Location | Notes |
 |---|---------|----------|--------|----------|-------|
 | 8.1 | Validate `iss` parameter on auth responses (RFC 9207) | SEP-2468 | ✅ | `oauth-client.ts` | `completePasteBack` rejects `iss` mismatches (mix-up defense); absent `iss` tolerated for legacy ASs. |
-| 8.2 | `application_type` during Dynamic Client Registration | SEP-837 | ➖ | — | Not using DCR — client identity comes from CIMD (Client ID Metadata Documents). |
-| 8.3 | Credential binding to issuing AS | SEP-2352 | ✅ | `oauth-store.ts` | Entries keyed by issuer; `tokens(ctx)` returns matching-issuer tokens, most-recent otherwise. |
+| 8.2 | `application_type` during Dynamic Client Registration | SEP-837 | ✅ | `oauth-client.ts` | Registers as `native` (loopback paste-back redirect). DCR is only the fallback after the user's own app and CIMD. |
+| 8.3 | Credential binding to issuing AS | SEP-2352 | ✅ | `oauth-store.ts` | Entries keyed by issuer (this target's own entry first); registrations and the user's apps keyed by issuer and never used at another AS; the SDK adapter's `clientInformation(ctx)` is issuer-stamped and the SDK cannot register by itself. |
 | 8.4 | Protected Resource Metadata discovery (RFC 9728) | — | ✅ | `oauth-client.ts` | `discoverAsForTarget` probes path-inserted + origin PRM, then AS metadata. |
 | 8.5 | Authorization code + PKCE (S256 mandatory) | OAuth 2.1 | ✅ | `oauth-client.ts` | Paste-back redirect (no loopback listener); verifier persisted 0600 before the browser hop. |
 | 8.6 | Device authorization grant (RFC 8628) | — | ✅ | `oauth-client.ts` | Preferred when the AS advertises `device_authorization_endpoint`; poll interval honored, `slow_down` handled. |
 | 8.7 | Refresh token rotation + reuse detection | OAuth BCP | ✅ | `oauth-client.ts` | Server-side rotation; a rejected refresh drops the entry and requires a fresh login. |
 | 8.8 | Client ID Metadata Documents (CIMD) | — | ✅ | `oauth-store.ts` | `client_id` = `https://toolrator.org/.well-known/oauth-client/toolconnector.json`; no client secrets stored. |
-| 8.9 | Resource indicator binding (RFC 8707) | — | ✅ | `oauth-client.ts` | `resource` from PRM forwarded on device authorize + token requests. |
+| 8.9 | Resource indicator binding (RFC 8707) | — | ✅ | `oauth-client.ts` | `resource` from PRM forwarded on the authorize / device authorize requests and on the code exchange and device-code token requests. |
+| 8.10 | Client registration order (pre-registered → CIMD → DCR → ask the user) | MCP 2026-07-28 client registration | ✅ | `oauth-client.ts`, `oauth-app-cli.ts` | The user's own app is saved in a terminal (`toolconnector oauth-app set`), never via a tool; a login with no usable way fails before any page opens. |
 
 ---
 

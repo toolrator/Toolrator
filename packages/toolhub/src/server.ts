@@ -15,6 +15,7 @@ import { timingSafeEqual, createHash } from "node:crypto";
 
 import { loadConfig, type SearchEngineConfig } from "./config.js";
 import { SearchService, SearchBusyError } from "./search-service.js";
+import { explainServer } from "./explain.js";
 import { MemorySearchAdapter } from "./adapters/memory.js";
 import { MeiliSearchAdapter } from "./adapters/meilisearch.js";
 import { embeddingDimensions } from "./embedder.js";
@@ -233,6 +234,25 @@ export function createApp(
       return c.json({ error: "mcp server not found" }, 404);
     }
     return c.json({ mcp_server: doc });
+  });
+
+  /**
+   * GET /explain/<name>
+   * What this index knows about one server, as findings (explain.ts): fact,
+   * source and date, effect on agents, where to fix it. Same slash rule as /mcp/*.
+   */
+  app.get("/explain/*", async (c) => {
+    let name: string;
+    try {
+      name = decodeURIComponent(c.req.path.slice("/explain/".length));
+    } catch {
+      return c.json({ error: "mcp server not found" }, 404);
+    }
+    const doc = await service.getByName(name);
+    if (!doc) {
+      return c.json({ error: "mcp server not found" }, 404);
+    }
+    return c.json({ explanation: explainServer(doc) });
   });
 
   /**

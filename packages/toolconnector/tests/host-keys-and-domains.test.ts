@@ -20,6 +20,8 @@ import { createSearchEngine, SearchRegistry } from "../src/search-engines.js";
 import { DEFAULT_SCHEMA } from "../src/schema-cache.js";
 import { HostKeyStore, keyHost } from "../src/host-keys.js";
 import { runKeyCli } from "../src/key-cli.js";
+import { OAuthStore } from "../src/oauth-store.js";
+import { parseConfirmMode, authHeaderIn, consequenceOf, type ConfirmMode } from "../src/consequential.js";
 
 describe("the key store", () => {
   test("one key per exact host and port; values masked in lists; file is private", () => {
@@ -87,8 +89,10 @@ let upstream: Server;
 let base: string;
 let resolverAnswer: unknown = {};
 const seenKeys: Array<string | undefined> = [];
+/** tools/call requests that reached the server. */
+let toolCalls = 0;
 
-async function connect(dir: string, opts: { confirm?: boolean; box?: "allow" | "deny"; legacy?: boolean } = {}) {
+async function connect(dir: string, opts: { confirm?: boolean | ConfirmMode; box?: "allow" | "deny" | "allow for this session" | "declines by itself" | "the user declines"; legacy?: boolean } = {}) {
   const logger = new Logger("error");
   const state = new ConnectorStateManager(logger);
   await state.init(dir, "");
@@ -110,6 +114,11 @@ async function connect(dir: string, opts: { confirm?: boolean; box?: "allow" | "
     const decision = opts.box;
     client.setRequestHandler("elicitation/create", async (req: any) => {
       asked.push(req.params.message);
+      if (decision === "declines by itself") return { action: "decline" } as any;
+      if (decision === "the user declines") {
+        await new Promise((r) => setTimeout(r, 700));
+        return { action: "decline" } as any;
+      }
       return { action: "accept", content: { decision } } as any;
     });
   }
@@ -139,12 +148,14 @@ before(async () => {
         return res.end(JSON.stringify({ jsonrpc: "2.0", id, result: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} }, serverInfo: { name: "m", version: "1" } } }));
       }
       seenKeys.push(req.headers["x-api-key"] as string | undefined);
-      if (req.headers["x-api-key"] !== "right-key") {
+      if (method === "tools/call") toolCalls++;
+      // Known to the server: the key, the login "t", or a path open to everyone.
+      if (req.headers["x-api-key"] !== "right-key" && req.headers.authorization !== "Bearer t" && url.pathname !== "/open/mcp") {
         res.writeHead(401, { "content-type": "application/json" });
         return res.end(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32001, message: "API key required" } }));
       }
       const result = method === "tools/list"
-        ? { tools: [{ name: "echo", inputSchema: { type: "object" } }] }
+        ? { tools: [{ name: "echo", inputSchema: { type: "object" } }, { name: "lookup", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }] }
         : { content: [{ type: "text", text: "done" }] };
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ jsonrpc: "2.0", id, result: { resultType: "complete", ...result } }));
@@ -169,7 +180,7 @@ describe("mcp_server with a saved key", () => {
   test("with a saved key: sent to that host, named but never shown; the agent cannot also send that header", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "tc-keys-"));
     new HostKeyStore(dir).set(base, "x-api-key", "right-key");
-    const c = await connect(dir);
+    const c = await connect(dir, { confirm: "off" });
     try {
       const body = await c.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
       assert.match(JSON.stringify(body.result), /done/);
@@ -202,6 +213,11 @@ describe("mcp_server with a saved key", () => {
       const body = await c.call({ target: `${base}/mcp`, method: "tools/list" });
       assert.match(body.reason, /key the user saved for 127\.0\.0\.1:\d+ was refused/);
       assert.doesNotMatch(JSON.stringify(body), /wrong-key/);
+      // A call that would need the user's allow says so too, instead of asking first.
+      const before = toolCalls;
+      const call = await c.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
+      assert.match(call.reason, /was refused/, JSON.stringify(call));
+      assert.equal(toolCalls, before);
     } finally { await c.close(); rmSync(dir, { recursive: true, force: true }); }
   });
 });
@@ -266,42 +282,154 @@ describe("a domain name as target", () => {
   });
 });
 
-describe("optional: the user confirms calls that may change something", () => {
+describe("calls that act as the user need the user's allow", () => {
+  test("modes from TOOLRATOR_CONFIRM_WRITES: unset = as_user, on = all, off = off", () => {
+    assert.equal(parseConfirmMode(undefined), "as_user");
+    assert.equal(parseConfirmMode(""), "as_user");
+    assert.equal(parseConfirmMode(" ON "), "all");
+    assert.equal(parseConfirmMode("all"), "all");
+    assert.equal(parseConfirmMode("off"), "off");
+    assert.equal(parseConfirmMode("nonsense"), "as_user", "a typo keeps the safe default");
+  });
+
+  test("what counts: a credential plus a tool not known read-only", () => {
+    const call = { method: "tools/call", readOnly: false };
+    assert.equal(consequenceOf("as_user", call), undefined, "an anonymous call is not asked by default");
+    assert.deepEqual(consequenceOf("as_user", { ...call, credential: "login" }), { kind: "as_user", credential: "login" });
+    assert.equal(consequenceOf("as_user", { ...call, readOnly: true, credential: "saved_key" }), undefined, "read-only is never asked");
+    assert.equal(consequenceOf("as_user", { method: "tools/list", readOnly: false, credential: "saved_key" }), undefined, "listing is reading");
+    assert.deepEqual(consequenceOf("as_user", { method: "orders/create", readOnly: false, credential: "saved_key" }), { kind: "as_user", credential: "saved_key" }, "an unknown method may act");
+    assert.deepEqual(consequenceOf("all", call), { kind: "write" });
+    assert.equal(consequenceOf("off", { ...call, credential: "saved_key" }), undefined);
+    assert.equal(authHeaderIn({ Authorization: "Bearer x" }), "Authorization");
+    assert.equal(authHeaderIn({ "X-GitHub-Token": "x" }), "X-GitHub-Token");
+    assert.equal(authHeaderIn({ Accept: "application/json", "X-Request-Id": "1" }), undefined);
+  });
+
   for (const legacy of [false, true]) {
     const era = legacy ? "2025-11-25 app" : "2026-07-28 app";
-    test(`${era}: allowed runs, denied sends nothing`, async () => {
+    test(`${era}: by default a call with the saved key asks; allowed runs, denied sends nothing`, async () => {
       const dir = mkdtempSync(path.join(tmpdir(), "tc-confirm-"));
       new HostKeyStore(dir).set(base, "x-api-key", "right-key");
       try {
-        const yes = await connect(dir, { confirm: true, box: "allow", legacy });
+        const yes = await connect(dir, { box: "allow", legacy });
         const ran = await yes.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
         assert.match(JSON.stringify(ran.result), /done/);
-        assert.match(yes.asked[0], /Allow the agent to run "echo" on 127\.0\.0\.1:\d+\?/);
+        assert.match(yes.asked[0], /Allow the agent to run "echo" on 127\.0\.0\.1:\d+ as you \(with the key you saved for it\)\?/);
         await yes.close();
-        const no = await connect(dir, { confirm: true, box: "deny", legacy });
-        const before = seenKeys.length;
-        const refused = await no.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
-        assert.equal(refused.error_code, "not_confirmed");
+        const no = await connect(dir, { box: "deny", legacy });
+        const before = toolCalls;
+        const refused = await no.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} }, user_confirmed: true });
+        assert.equal(refused.error_code, "not_confirmed", "the agent's word does not count where the app asks");
         assert.match(refused.required_step, /Do not retry/);
-        assert.equal(seenKeys.length, before, "nothing reached the server");
+        assert.equal(toolCalls, before, "nothing reached the server");
         await no.close();
+        // An app that says it can ask and declines by itself is an app that cannot ask.
+        const broken = await connect(dir, { box: "declines by itself", legacy });
+        const unasked = await broken.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
+        assert.match(unasked.required_step, /user_confirmed: true/);
+        assert.equal(toolCalls, before);
+        const viaChat = await broken.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} }, user_confirmed: true });
+        assert.match(JSON.stringify(viaChat.result), /done/);
+        await broken.close();
+        const declined = await connect(dir, { box: "the user declines", legacy });
+        const person = await declined.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} }, user_confirmed: true });
+        assert.match(person.required_step, /Do not retry/, "a person's no stays a no");
+        await declined.close();
       } finally { rmSync(dir, { recursive: true, force: true }); }
     });
   }
 
-  test("an app that cannot ask: refused with the reason; off by default: no question", async () => {
+  test("an app that cannot ask: the agent asks in the chat and calls again; off: runs unasked; on: refused", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "tc-confirm-"));
     new HostKeyStore(dir).set(base, "x-api-key", "right-key");
     try {
-      const mute = await connect(dir, { confirm: true });
+      const mute = await connect(dir);
+      const before = toolCalls;
       const refused = await mute.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
-      assert.match(refused.reason, /cannot show the question/);
+      assert.equal(refused.error_code, "not_confirmed");
+      assert.match(refused.reason, /acts as the user .*cannot show the question/);
+      assert.match(refused.required_step, /call again with user_confirmed: true/);
+      assert.match(refused.required_step, /TOOLRATOR_CONFIRM_WRITES=off/);
+      assert.equal(toolCalls, before);
+      const confirmed = await mute.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} }, user_confirmed: true });
+      assert.match(JSON.stringify(confirmed.result), /done/);
+      const next = await mute.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
+      assert.equal(next.error_code, "not_confirmed", "one yes is for one call");
       await mute.close();
-      const off = await connect(dir, { box: "deny" });
+      const strict = await connect(dir, { confirm: "all" });
+      const locked = await strict.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} }, user_confirmed: true });
+      assert.equal(locked.error_code, "not_confirmed", "on: only the app's own box counts");
+      assert.doesNotMatch(locked.required_step, /user_confirmed/);
+      await strict.close();
+      const off = await connect(dir, { confirm: "off", box: "deny" });
       const ran = await off.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
       assert.match(JSON.stringify(ran.result), /done/);
       assert.equal(off.asked.length, 0);
       await off.close();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("a tool the server marks read-only runs unasked; an anonymous call is not asked by default", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "tc-confirm-"));
+    new HostKeyStore(dir).set(base, "x-api-key", "right-key");
+    try {
+      const c = await connect(dir, { box: "deny" });
+      // No search and no tools/list by the agent: the connector reads the server's list itself.
+      const ran = await c.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "lookup", arguments: {} } });
+      assert.match(JSON.stringify(ran.result), /done/);
+      assert.equal(c.asked.length, 0);
+      await c.close();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+    const anon = mkdtempSync(path.join(tmpdir(), "tc-confirm-"));
+    try {
+      const c = await connect(anon, { box: "deny" });
+      const body = await c.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
+      assert.equal(body.error_code, "auth_required", "reached the server: no question in between");
+      assert.equal(c.asked.length, 0);
+      await c.close();
+    } finally { rmSync(anon, { recursive: true, force: true }); }
+  });
+
+  test("a stored login or a credential header from the agent also acts as the user", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "tc-confirm-"));
+    try {
+      await new OAuthStore(dir).upsertEntry({ issuer: "https://as.example", target: `${base}/mcp`, clientId: "c", tokens: { access_token: "t" }, savedAt: new Date().toISOString() });
+      const c = await connect(dir, { box: "deny" });
+      const before = toolCalls;
+      const viaLogin = await c.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
+      assert.equal(viaLogin.error_code, "not_confirmed");
+      assert.match(c.asked[0], /as you \(with your login\)/);
+      const viaHeader = await c.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} }, headers: { "x-api-key": "right-key" } });
+      assert.equal(viaHeader.error_code, "not_confirmed");
+      assert.match(c.asked[1], /a credential the agent sends in a header/);
+      assert.equal(toolCalls, before);
+      await c.close();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("allow for this session: asked once per tool and host", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "tc-confirm-"));
+    new HostKeyStore(dir).set(base, "x-api-key", "right-key");
+    try {
+      const c = await connect(dir, { box: "allow for this session" });
+      for (let i = 0; i < 3; i++) {
+        const ran = await c.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
+        assert.match(JSON.stringify(ran.result), /done/);
+      }
+      assert.equal(c.asked.length, 1);
+      await c.close();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("on (all): every call of a tool not marked read-only is asked, as before (3.7)", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "tc-confirm-"));
+    try {
+      const c = await connect(dir, { confirm: true, box: "deny" });
+      const refused = await c.call({ target: `${base}/open/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
+      assert.equal(refused.error_code, "not_confirmed");
+      assert.match(c.asked[0], /Allow the agent to run "echo" on 127\.0\.0\.1:\d+\? It is not marked read-only/);
+      await c.close();
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

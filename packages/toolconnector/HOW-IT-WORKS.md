@@ -177,7 +177,7 @@ A field the chosen action does not read is refused with an explanation.
 | `complete_oauth` | Finishes a paste-back login: takes the full redirect URL the user pasted, validates it, exchanges the code, stores tokens |
 | `oauth_status` | Lists stored OAuth connections (issuer, target, masked token, expiry, scope) and any in-flight login |
 | `oauth_logout` | Removes stored OAuth tokens (after best-effort local revocation) |
-| `logout` | Clears *everything*: API key credentials, OAuth tokens, in-flight flows, and the cached `search-engines.json` |
+| `logout` | Clears *everything*: API key credentials, OAuth tokens, in-flight flows, and the cached engine list (`search-engines.remote.json`). The user's own `search-engines.json` stays |
 | `data_sharing` | Records the user's yes/no to the data-sharing question as relayed by the agent (`answer`), or shows the current answer. An answer fixed in the client config (`TOOLRATOR_TELEMETRY`) wins and is not changed |
 
 > **Why the enum is static:** MCP clients cache the tool list from session
@@ -214,10 +214,22 @@ form (MCP elicitation, form mode — never for secrets):
   question. Stored in `data-sharing.json` with where it came from (config,
   the app's form, or relayed by the agent) and the policy version; a new
   policy version asks again. A later "no" drops anything still queued.
-- **Confirm before acting** (off unless `TOOLRATOR_CONFIRM_WRITES=on`): a
-  `tools/call` of a tool not marked read-only waits for *allow* in the form.
-  Anything else — deny, closing the box, an app that cannot show forms —
-  returns `not_confirmed` and the call is not made.
+- **Confirm before acting** (`src/consequential.ts`): one tool reaches every
+  server, so an "always allow" in the app would allow everything everywhere.
+  By default a call waits for *allow* in the form when it acts as the user (a
+  saved key, a stored login, or a credential header from the agent) and the
+  tool is not known read-only. *Allow for this session* stops the question for
+  that tool on that host. Anything else (deny, closing the box) returns
+  `not_confirmed` and the call is not made. "Read-only" is known from a search
+  or the server's own `tools/list`; when it is not known yet, the connector
+  reads that list before it asks (10 seconds at most).
+  Many apps cannot show a question box, and some say they can and decline it
+  by themselves (an answer within half a second counts as that). There the
+  `not_confirmed` answer tells the agent to ask in the chat and to call again
+  with `user_confirmed: true`. This trusts the agent; refusing instead would
+  make every sign-in useless in those apps. `TOOLRATOR_CONFIRM_WRITES=on` asks
+  for every tool not marked read-only and accepts only the box; `off` asks for
+  nothing.
 
 ---
 
@@ -229,10 +241,11 @@ The connector resolves a list of engines at boot (and re-resolves it when the
 login state changes). Sources, in the order they're tried:
 
 1. **`CONNECTOR_SEARCH_CONFIG`** — an env var pointing at a JSON file.
-2. **`<configDir>/search-engines.json`** — the config-dir file. Note: this
-   file is also *written* by the connector as a cache of the remote config,
-   so for logged-in users it usually holds whatever the upstream last sent.
-3. **The implicit default engine** — if no file exists, one engine is
+2. **`<configDir>/search-engines.json`** — the user's own list. The connector
+   never writes or removes it.
+3. **`<configDir>/search-engines.remote.json`** — what the upstream last sent
+   (not in mode `file`). Written after every pull, removed at logout.
+4. **The implicit default engine** — if no file exists, one engine is
    synthesized: id `<product>-default` (default `toolconnector-default`),
    endpoint = whichever upstream was resolved at boot.
 
@@ -258,8 +271,8 @@ attempts with 400 ms linear backoff, because a single transient 401 must not
 wipe a working login (only 401 on *all* attempts triggers logout, and even
 then not when the pull was triggered by a fresh OAuth login). Then
 `GET /api/connector/config/auto` returns the authoritative engine list, which
-is validated, applied, and persisted to `search-engines.json` as the offline
-cache. An empty list from the server is honored (and cached) — the server is
+is validated, applied, and persisted to `search-engines.remote.json` as the
+offline cache. An empty list from the server is honored (and cached) — the server is
 authoritative even about "nothing".
 
 ### 4.2 Engine configuration format
@@ -331,7 +344,7 @@ the shell:
 | `CONNECTOR_ALLOW_REMOTE_STDIO` | off | `1` lets remote engine configs start `mcp-stdio` programs |
 | `CONNECTOR_REMOTE_TOKEN_ENV` | — | Env var names a remote config may use as an engine credential |
 | `TOOLRATOR_TELEMETRY` | unset (ask) | The user's data-sharing answer, fixed: `on` / `off` |
-| `TOOLRATOR_CONFIRM_WRITES` | off | `on`: calls of tools not marked read-only need the user's allow |
+| `TOOLRATOR_CONFIRM_WRITES` | unset (as user) | Unset: calls acting as the user that are not read-only need the user's allow; `on`: every call not read-only, in the app's box only; `off`: none |
 | `TOOLCONNECTOR_VERSION` | from package.json | Version reported to clients |
 
 The version is read from `package.json` at runtime via `createRequire` — it
@@ -345,7 +358,8 @@ is never hardcoded in source.
 
 | File | Who writes it | What it is |
 |---|---|---|
-| `search-engines.json` | connector (remote-config cache) | Cached engine list; also the manual config file in `file` mode |
+| `search-engines.json` | **the user** | Their own engine list |
+| `search-engines.remote.json` | connector | The engine list the upstream sent last; removed at logout |
 | `oauth-tokens.json` | connector | Stored OAuth tokens, keyed by authorization-server issuer, 0600, atomic writes |
 | `oauth-pending.json` | connector | An in-flight login (PKCE verifier or device code), 10-minute TTL, 0600 |
 | `schemas/<engineId>.json` | connector | Cached engine argument schemas |
@@ -430,14 +444,17 @@ The verifier was persisted (0600) *before* the browser hop — an intercepted
 redirect is worthless without it, and it never leaves the config dir. No port
 is ever bound.
 
-**Client identity (CIMD):** the client_id is itself a URL —
-`https://toolrator.org/.well-known/oauth-client/toolconnector.json` — which
-the AS fetches to learn about the client. No Dynamic Client Registration, no
-client secret exists anywhere; the token endpoint is used with
-`token_endpoint_auth_method: none`, so PKCE + exact `redirect_uri` carry the
-proof. Other servers' authorization servers must accept CIMD
-(`client_id_metadata_document_supported`); when they do not say so,
-`start_oauth` still runs but warns that the login may not work. Scopes: the
+**Client identity:** per login server, in the MCP spec's order: the user's
+own app (`toolconnector oauth-app set`, for logins that accept only apps
+registered in advance); else the client id metadata document — the client_id
+is itself a URL, `https://toolrator.org/.well-known/oauth-client/toolconnector.json`,
+public, no secret — where the AS accepts those
+(`client_id_metadata_document_supported`); else a registration the
+connector made there earlier; else it registers itself once (RFC 7591, native,
+the paste-back address, a secret only when the AS allows no public client). A
+login server with none of these fails at `start_oauth` before any page is
+opened. Clients are kept per issuer in `oauth-clients.json` (0600); tokens
+are stored with the client they were issued to. Details: [OAUTH.md](./OAUTH.md). Scopes: the
 Toolrator set for the Toolrator cloud, otherwise what the server publishes.
 
 **Refresh:** the SDK transport attaches stored tokens automatically and
@@ -488,6 +505,12 @@ This mapping is locked by `tests/errors.test.ts` — changing it fails CI.
 - **Stateless per call:** every call opens a fresh connection and tears it
   down afterwards. No sessions, no stale-session bugs; connection setup cost
   is accepted by design.
+- **Time limit:** a call to another server gives up after 45 s, below the
+  ~60 s many apps allow a whole tool call, so the agent gets the connector's
+  explanation (and the `may_have_run` warning) instead of the app's timeout.
+- **A server that asks the user** (`input_required`): the answer carries
+  `user_input_needed` with the questions and how to repeat the call
+  (`requestState` + `inputResponses`).
 - **Protocol versioning:** the SDK v2 client negotiates automatically
   (`mode: "auto"`), which under MCP 2026-07-28 means no `initialize`
   handshake at all — every request carries the protocol version in `_meta`.
@@ -644,6 +667,7 @@ would start from.
 | **Tasks extension** | `tasks/get` / `tasks/update` / `tasks/cancel` — polling-based handling of long-running operations |
 | **toolpanel** | The self-hostable control panel (`../toolpanel`) that can act as the connector's configuration source |
 | **CIMD** | Client ID Metadata Documents — the client_id is a URL the AS fetches; replaces Dynamic Client Registration; no secrets |
+| **DCR** | Dynamic Client Registration (RFC 7591) — the client registers itself at the AS; deprecated in MCP 2026-07-28 but still widely the only way; the connector's fallback |
 | **PKCE** | Proof Key for Code Exchange — the code verifier/challenge pair that makes an intercepted authorization code useless |
 | **paste-back** | A CLI-friendly OAuth variant where the browser lands on a dead loopback URL and the user copies the redirect URL back to the agent |
 | **PRM** | Protected Resource Metadata (RFC 9728) — how an MCP server advertises *which* authorization server protects it |

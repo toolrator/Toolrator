@@ -3,6 +3,7 @@ import { join } from "node:path";
 
 import type { Logger } from "./config.js";
 import { OAuthStore } from "./oauth-store.js";
+import { removeRemoteEngines } from "./search-config.js";
 
 export const schemaTimestamps = {
   lastUpdated: 0,
@@ -147,11 +148,7 @@ export class ConnectorStateManager {
    */
   async logout(configDir: string): Promise<void> {
     await this.clearCredentials(configDir);
-    try {
-      await unlink(join(configDir, "search-engines.json"));
-    } catch {
-      // Ignore if it doesn't exist
-    }
+    await removeRemoteEngines(configDir);
     this.setState({ authState: "anonymous" });
   }
 

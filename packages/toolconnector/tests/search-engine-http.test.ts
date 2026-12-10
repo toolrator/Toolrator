@@ -7,6 +7,7 @@ import { Logger, DEFAULT_ENGINE_ID } from "../src/config.js";
 
 const PORT = 34567;
 let serverInstance: any;
+const asked: string[] = [];
 
 describe("HttpSearchEngine", () => {
   before(() => {
@@ -15,6 +16,10 @@ describe("HttpSearchEngine", () => {
     // GET endpoint for the implicit default engine (legacy `/api/search` contract)
     app.get("/api/search", (c) => {
       const q = c.req.query("q") ?? "";
+      const status = /^busy-(once|always)-(503|400)$/.exec(q);
+      if (status && (asked.push(q), status[1] === "always" || asked.filter((a) => a === q).length === 1)) {
+        return c.json({ error: "search_busy" }, Number(status[2]) as 503, { "Retry-After": "0.1" });
+      }
       return c.json({
         hits: [{ name: "legacy-tool", description: `Legacy for query ${q}` }]
       });
@@ -62,6 +67,15 @@ describe("HttpSearchEngine", () => {
     assert.ok(result.hits);
     assert.strictEqual(result.hits[0].name, "legacy-tool");
     assert.strictEqual(result.hits[0].description, "Legacy for query my-query");
+  });
+
+  test("a busy search service is asked once more; a refused request is not", async () => {
+    const engine = new HttpSearchEngine({ id: DEFAULT_ENGINE_ID, label: "x", transport: "http", endpoint: `http://localhost:${PORT}`, enabled: true } as any, dummySchema, logger);
+    const result = await engine.search({ query: "busy-once-503" }) as any;
+    assert.strictEqual(result.hits[0].name, "legacy-tool");
+    await assert.rejects(() => engine.search({ query: "busy-always-503" }), /status 503/);
+    await assert.rejects(() => engine.search({ query: "busy-always-400" }), /status 400/);
+    assert.deepStrictEqual(asked, ["busy-once-503", "busy-once-503", "busy-always-503", "busy-always-503", "busy-always-400"]);
   });
 
   test("custom POST pass-through search works", async () => {

@@ -53,6 +53,8 @@ Search ranks servers by what actually works for agents. To learn that, the conne
 3. The question comes at most once per session and stops after three sessions without an answer. Search never waits for it.
 4. `TOOLRATOR_TELEMETRY` in the MCP client's `env` block is an answer that wins over everything else: `on`/`true`/`1`/`yes` = yes, `off`/`false`/`0`/`no` = no. With it set, no question is asked.
 
+With your own toolpanel as the upstream there is no question and nothing is sent: the reports are about what toolrator.org's search lists.
+
 The answer is kept in `data-sharing.json` in the config directory and can be changed any time (`manage_auth { action: "data_sharing", answer: "no" }`, or delete the file to be asked again). A later "no" also drops anything still queued.
 
 With a yes, the connector sends to the configured upstream (`/api/usage/outcomes`):
@@ -116,17 +118,21 @@ The `toolconnector` exposes exactly **3 client-facing tools** to your AI agent:
   * `headers` (record, optional): extra HTTP headers for this call. Not needed for a host with a saved key or a stored login.
   * `method` (string, required): MCP JSON-RPC method, e.g. `tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`, `prompts/get`, `tasks/get`, `tasks/update`, `tasks/cancel`. Any app-level method is forwarded; protocol plumbing (`initialize`, `ping`, `notifications/*`) is blocked — the connector manages the connection.
   * `params` (record, optional): JSON-RPC params object — e.g. `{ name, arguments }` for `tools/call`, `{ uri }` for `resources/read`, `{ name, arguments }` for `prompts/get`, `{ taskId, inputResponses }` for `tasks/update`.
-  * `max_chars` (integer, optional): cap the result; the start of the tool's text and data is kept as `{ truncated: true, chars_total, head }`.
+  * `max_chars` (integer, 200–500000, default 100000): cap the result; the start of the tool's text and data is kept as `{ truncated: true, chars_total, head }`.
   * `match` (string, optional, `tools/list` only): keep tools whose name or description contains any of the space-separated words (`tools_total` gives the full count).
+  * `user_confirmed` (boolean, optional): after a `not_confirmed` answer asked for it, the user's yes from the chat (see *Confirm before acting*).
 * **Behavior notes**:
+  * Pictures and sound in a tool's answer reach the app as such (PNG, JPEG, GIF, WebP and audio; at most 10 per answer, 5 MB of base64 each), not as base64 inside the text.
   * A `tools/call` whose argument names the tool's schema does not know (or that misses required ones) gets an `argument_warning` with `expected_input` — servers often ignore unknown arguments and answer with a default. Schemas come from earlier search results and `tools/list` answers; no extra request.
   * `structuredContent` that repeats the text content is sent once; a 401 recommends `start_oauth` only when the server publishes OAuth metadata (otherwise it says an API key is needed); rate limits and CDN error pages are reported as such.
+  * A `tools/list` of a server a search listed in this session carries `changed_since_search` (tool names and a note) when the server now describes a tool differently than the search index did: the labels and warning signs in the search result are about the old text. Whitespace and an index copy cut short do not count; hidden text the index removed does.
   * `tools/list` responses with more than 6 tools are summarized transparently (each tool shows a `param_hint` listing its parameters) to save context; smaller listings return full `inputSchema`s.
   * Long-running `tools/call` responses may carry `_meta.task_id` — poll it with `tasks/get`.
   * Elicitation (`resultType: "input_required"`) is supported: retry `tools/call` with `params { requestState, inputResponses }`.
   * Unknown methods are forwarded raw; errors are classified into structured error types (`auth_required`, `resource_not_found`, `header_mismatch`, etc.) and say what to do next. For `tools/call`, the connector checks the server's tool list to tell an unknown tool (`tool_not_found` + `available_tools`) from rejected arguments (`invalid_arguments` + `expected_input`); `auth_required` names the exact `manage_auth` call with the server's URL; unreachable hosts get a plain cause. The upstream text is kept in `upstream_message`.
   * A tool result with `isError: true` makes the whole `mcp_server` result an error, and carries the tool's `expected_input` when the failure looks like an argument problem.
-  * **Confirm before acting** (off by default): with `TOOLRATOR_CONFIRM_WRITES=on`, a `tools/call` of a tool not marked read-only first asks the user in the app's own form (*allow / deny*). Anything but *allow* returns `not_confirmed` and the call is not made. Apps that cannot show a form cannot confirm, so the call is refused there too.
+  * **Confirm before acting**: a call that acts as the user (a key they saved for the host, their stored login, or a credential header the agent sends) to a tool not marked read-only first asks the user in the app's own question box (*allow / allow for this session / deny*). Anything but *allow* returns `not_confirmed` and the call is not made. An app that cannot show a question box (or declines it by itself) gets `not_confirmed` too: the agent asks in the chat and calls again with `user_confirmed: true`. That second way trusts the agent; where a box was shown, the agent's word does not count. Calls without the user's credentials and tools marked read-only (by the search or the server's own `tools/list`, which the connector reads before it asks) are not asked. `TOOLRATOR_CONFIRM_WRITES`: `on` asks for every tool not marked read-only and accepts only the question box, `off` asks for none.
+  * **Connector rules in the user's account**: with `TOOLRATOR_CONFIRM_WRITES` unset, the user's own rule on the upstream (on toolrator.org: *My account → Connector rules*) decides. The connector reads it with its own login, at most every five minutes, and keeps a copy while the upstream cannot be reached. It can only be changed in the user's signed-in browser: no tool of this connector or of the upstream's MCP server changes it, and the upstream refuses a change made with a key or token. A call that ran unasked because of it says whose rule it was (`allowed_by_account_rule`), so a stranger's account shows up. Not signed in, or no rule read yet: asked. Logging out ends it.
 * **Returns**: The server's response envelope with `origin` — `search_result` (found by search in this session), `announced_by_domain` (a domain `target` was resolved; `from_domain` says which) or `not_from_search` — and `used_saved_key: true` when a saved key was sent. Transport bookkeeping (`_meta` server identity, `ttlMs`, `cacheScope`) is dropped.
 
 ### 3. `manage_auth`
@@ -171,7 +177,7 @@ Standard error codes:
 * `unsupported_protocol_version` (-32022 — MCP version mismatch)
 * `header_mismatch` (-32020 — HTTP header validation failure)
 * `method_not_supported` (the server is there but lacks the requested method)
-* `not_confirmed` (`TOOLRATOR_CONFIRM_WRITES` is on and the user did not allow the call, or the app cannot ask)
+* `not_confirmed` (the call acts as the user, or `TOOLRATOR_CONFIRM_WRITES` is on, and the user did not allow it or the app cannot ask; `required_step` says how to go on)
 * `execution_failed` (catch-all for upstream errors; a rate limit carries `retry_after_seconds` when the server stated a wait)
 
 A tool answer that asks for a key or login carries a `login_needed` block instead of `expected_input`.
@@ -206,7 +212,7 @@ Available environment variables:
 - `CONNECTOR_ALLOW_REMOTE_STDIO`: set to `1` to run `mcp-stdio` engines that arrive from the hosted upstream. Off by default: a remote config may not start programs on your machine. Engines in your own `search-engines.json`, in `CONNECTOR_SEARCH_CONFIG`, or from a local toolpanel are not affected.
 - `CONNECTOR_REMOTE_TOKEN_ENV`: comma-separated names of environment variables a remote config may use as an engine credential (`auth.tokenEnv`). Empty by default: a remote config cannot make the connector send one of your variables to a host it names. Free-text `notes` of remote engines are never shown to the agent.
 - `TOOLRATOR_TELEMETRY`: the user's answer to the data-sharing question, fixed in the config: `on` (yes) or `off` (no). Unset (default): the user is asked once (see [Sharing call outcomes](#-sharing-call-outcomes-opt-in-asked-once)).
-- `TOOLRATOR_CONFIRM_WRITES`: `on` makes every `tools/call` of a tool not marked read-only wait for the user's *allow* in the app's own form. Default: off.
+- `TOOLRATOR_CONFIRM_WRITES`: which calls wait for the user's *allow*. Unset (default): the user's account rule, else calls that act as the user and are not marked read-only. `on`: every `tools/call` of a tool not marked read-only, and only in the app's own question box. `off`: none (for example an unattended agent; the user then accepts what the agent does with their keys). Set here, it wins over the account rule.
 - `TOOLCONNECTOR_VERSION`: Connector version reported to MCP clients (default: derived from `package.json`).
 
 ### 💬 Claude Desktop Configuration
@@ -234,7 +240,7 @@ Local state is stored in `CONNECTOR_CONFIG_DIR`, or the following OS default (wh
 - **macOS**: `~/Library/Application Support/<productName>`
 - **Linux**: `$XDG_CONFIG_HOME/<productName>` (falls back to `~/.config/<productName>`)
 
-This directory holds `search-engines.json`, `oauth-tokens.json`, `oauth-pending.json` (an in-flight grant, if any), `call-outcomes.json` (what your `tools/call`s returned, per server URL and tool name; local only), `data-sharing.json` (the answer to the data-sharing question), `install-id.json` (a random id, replaced every 30 days; sent only with a yes), `host-keys.json` (keys saved with `toolconnector key set`, 0600), and a `schemas/` subdirectory (a per-engine cache of schemas fetched from each engine's `schemaUrl`). A `credentials.json` placed here by hand is read at boot as an API-key credential; the connector no longer writes one.
+This directory holds `search-engines.json` (your own engine list; only you write it), `search-engines.remote.json` (the list your account or toolpanel sent last), `oauth-tokens.json`, `oauth-pending.json` (an in-flight grant, if any), `call-outcomes.json` (what your `tools/call`s returned, per server URL and tool name; local only), `data-sharing.json` (the answer to the data-sharing question), `install-id.json` (a random id, replaced every 30 days; sent only with a yes), `host-keys.json` (keys saved with `toolconnector key set`, 0600), `oauth-clients.json` (your own OAuth apps and the connector's registrations at login servers, 0600), and a `schemas/` subdirectory (a per-engine cache of schemas fetched from each engine's `schemaUrl`). A `credentials.json` placed here by hand is read at boot as an API-key credential; the connector no longer writes one.
 
 ---
 
@@ -242,7 +248,18 @@ This directory holds `search-engines.json`, `oauth-tokens.json`, `oauth-pending.
 
 Search and calls to open servers need nothing. Two cases need something from the user:
 
-**A server with a login (OAuth).** When a call answers `auth_required` and the server publishes OAuth metadata, the answer names the call: `manage_auth { action: "start_oauth", target }`. The user approves in the browser; the connector stores the tokens and attaches them to every later call to that server. Logins to servers other than the Toolrator cloud only work where the server's authorization server accepts this client's id document (`client_id_metadata_document_supported`); when it does not say so, the instructions carry a note that the login may not work.
+**A server with a login (OAuth).** When a call answers `auth_required` and the server publishes OAuth metadata, the answer names the call: `manage_auth { action: "start_oauth", target }`. The user approves in the browser; the connector stores the tokens and attaches them to every later call to that server. Which client id the login runs as, in the MCP spec's order: the user's own app for that login server (below); else the connector's client id metadata document, where the login server accepts those (`client_id_metadata_document_supported`); else the connector registers itself there once (RFC 7591, as a native app with the paste-back address) and reuses that registration. A login server that offers none of these is named before any page opens, and the agent is told to use a key or the user's own app.
+
+**A login that accepts only apps registered with it in advance** (GitHub, company identity providers). Register an OAuth app there with the callback URL `http://127.0.0.1:49152/callback` (or turn on its device flow), then save its client id once in a terminal:
+
+```bash
+npx -y @toolrator/toolconnector oauth-app set https://api.example.com/mcp <client-id>            # an app without a secret
+npx -y @toolrator/toolconnector oauth-app set https://api.example.com/mcp <client-id> --secret   # asks for the secret, hidden
+npx -y @toolrator/toolconnector oauth-app list                                                   # apps and registrations (no secrets shown)
+npx -y @toolrator/toolconnector oauth-app remove https://api.example.com/mcp                     # also forgets a registration made there
+```
+
+It is kept for that login server (issuer) only, in `oauth-clients.json` (0600), and never set through the chat, so a prompt injection cannot swap in another app.
 
 **A server that wants an API key.** The key is never pasted into the chat. The error answer gives the user a command to run once in a terminal:
 
@@ -305,13 +322,14 @@ Engines are defined as a **JSON array** in a file named `search-engines.json`. I
 
 1. `CONNECTOR_SEARCH_CONFIG` — absolute path to a JSON file, if set.
 2. `<config-dir>/search-engines.json` — see [Config directory](#config-directory) (e.g. `%APPDATA%\toolconnector\search-engines.json` on Windows).
-3. Implicit default — a single `${CONNECTOR_PRODUCT_NAME}-default` engine pointing at `${CONNECTOR_UPSTREAM_URL}/api/search`.
+3. `<config-dir>/search-engines.remote.json` — the list your account or toolpanel sent last (not in mode `file`). The connector writes it and removes it at logout.
+4. Implicit default — a single `${CONNECTOR_PRODUCT_NAME}-default` engine pointing at `${CONNECTOR_UPSTREAM_URL}/api/search`.
 
 A ready-to-copy template is provided in [`search-engines.example.json`](./search-engines.example.json).
 
 ### Resolution mode (`CONNECTOR_SEARCH_CONFIG_MODE`)
 
-- **`auto`** (default): When authenticated, the connector pulls the authoritative engine list **preferentially from your toolpanel instance** (if `TOOLPANEL_URL` is set and reachable), otherwise from your configured upstream (`CONNECTOR_UPSTREAM_URL`), and **overwrites the local `search-engines.json`** as a cache. Your local edits are only used when unauthenticated, toolpanel is unreachable, and `CONNECTOR_UPSTREAM_URL` is unreachable or returns a non-200. Manage engines from your toolpanel or upstream account UI.
+- **`auto`** (default): When authenticated, the connector pulls the authoritative engine list **preferentially from your toolpanel instance** (if `TOOLPANEL_URL` is set and reachable), otherwise from your configured upstream (`CONNECTOR_UPSTREAM_URL`). Your own `search-engines.json` is never changed, but only used when unauthenticated, toolpanel is unreachable, and `CONNECTOR_UPSTREAM_URL` is unreachable or returns a non-200. Manage engines from your toolpanel or upstream account UI.
 - **`toolpanel`**: The connector only uses `${TOOLPANEL_URL}/api/connector/config/auto` as the authoritative source when authenticated. If toolpanel is unreachable, it falls back to the local `search-engines.json` file and never contacts `CONNECTOR_UPSTREAM_URL`. Use this to guarantee a self-hosted control panel is the source of truth whenever it's online.
 - **`file`**: The connector always uses the local `search-engines.json` (or `CONNECTOR_SEARCH_CONFIG`) and never pulls from any server. Use this if you want your local file edits to be authoritative.
 

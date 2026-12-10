@@ -51,7 +51,8 @@ async function bootConnector(
     externalClient,
     configDir,
     logger,
-    undefined,
+    // The stored login is the upstream's own (a token for any other server is never sent there).
+    { authUrl: ISSUER },
     hooks.onRefreshSearchConfig,
     hooks.onOAuthLogin,
   );

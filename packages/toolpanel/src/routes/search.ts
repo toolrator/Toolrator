@@ -175,7 +175,11 @@ function buildUpstreamUrl(path: string, query: URLSearchParams): string {
 // search() issues a GET `${endpoint}/api/search?q=...&limit=...&offset=...`.
 search.get("/api/search", async (c) => {
   const q = new URLSearchParams();
-  const allowed = ["q", "limit", "offset", "tags", "provider", "maxTools"];
+  // Every parameter toolhub's GET /search reads, filters included: the
+  // connector sends exclude_paid, no_login, exclude_unhealthy, cost, login and
+  // auth, and a dropped filter silently returns servers the agent asked to skip.
+  const allowed = ["q", "limit", "offset", "tags", "provider", "maxTools", "view",
+    "exclude_paid", "no_login", "exclude_unhealthy", "cost", "login", "auth"];
   for (const k of allowed) {
     const v = c.req.query(k);
     if (v) q.append(k, v);

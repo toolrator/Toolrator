@@ -97,8 +97,8 @@ describe("search results reflect what this machine observed", () => {
       auth_status: "required", auth_methods: "oauth2.1", health_status: "healthy", ...(oauth_clients !== undefined ? { oauth_clients } : {}),
       capabilities: { tools: [{ name: "read_note", description: "Read a note.", cost: "unknown", login: "oauth" }] } }], total: 1 });
     const note = (h: unknown, signedIn = false) => (compactSearchResult(h as any, "notes", 0, { signedIn: () => signedIn }) as any).results[0].login_note;
-    assert.match(note(oauthHit([])), /does not accept this connector/);
-    assert.match(note(oauthHit(["dynamic_registration"])), /does not accept this connector/, "the connector does not register itself");
+    assert.match(note(oauthHit([])), /accepts only apps registered with it in advance/);
+    assert.equal(note(oauthHit(["dynamic_registration"])), undefined, "the connector registers itself (3.11)");
     assert.equal(note(oauthHit(["client_id_metadata"])), undefined);
     assert.equal(note(oauthHit()), undefined, "not read: nothing is claimed");
     assert.equal(note(oauthHit([]), true), undefined, "a login stored here already works");

@@ -6,8 +6,8 @@ import { saveKeyCommand } from "./host-keys.js";
 import type { Logger } from "./config.js";
 import { type ConnectorStateManager, schemaTimestamps } from "./state.js";
 import type { ExternalMcpClient } from "./mcp-client.js";
-import { OAuthStore, maskToken } from "./oauth-store.js";
-import { OAuthClient, acceptsThisClient, discoverAsForTarget } from "./oauth-client.js";
+import { OAuthStore, maskToken, type OAuthEntry } from "./oauth-store.js";
+import { OAuthClient, OAuthFlowError, discoverAsForTarget, ownAppStep } from "./oauth-client.js";
 import {
   describeSearchMcpEcosystem,
   describeMcpServer,
@@ -21,6 +21,8 @@ import { looksEmpty, type UsageOutcome, type UsageReporter } from "./usage-repor
 import { validateWhere, type WhereCondition } from "./where.js";
 import { checkSearchInput, COST_VALUES, DETAIL_VALUES, LOGIN_VALUES } from "./search-input.js";
 import { checkCallInput } from "./call-input.js";
+import { authHeaderIn, cannotAskReason, confirmQuestion, consequenceOf, type ConfirmMode, type Credential } from "./consequential.js";
+import { AccountRulesSource, decideCall, effectivePolicy, type MachineSettings } from "./call-rules.js";
 import {
   compactSearchResult,
   filterFullResult,
@@ -33,6 +35,7 @@ import {
   targetPlaceholders,
   trimPaymentChallenge,
   capResult,
+  splitMedia,
 } from "./agent-output.js";
 import { registerCurrentSchema } from "./stale-schema.js";
 import {
@@ -108,14 +111,29 @@ function advertised(schema: z.ZodType) {
 
 const CONFIRM_INPUT_KEY = "confirm_call";
 const CONFIRM_BOX_TIMEOUT_MS = 50_000;
+/** How long the server's tool list may take before the user is asked without it. */
+const LIST_BEFORE_ASKING_MS = 10_000;
 /** No default: allowing is a choice, not what happens when the box is just closed. */
 const CONFIRM_FORM = {
   type: "object",
   properties: {
-    decision: { type: "string", title: "Run this call?", enum: ["allow", "deny"] },
+    decision: { type: "string", title: "Run this call?", enum: ["allow", "allow for this session", "deny"] },
   },
   required: ["decision"],
 };
+/** The promise's value, or undefined when it takes longer. */
+async function withinMs<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), ms); });
+  try {
+    return await Promise.race([promise, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** A box answered "no" faster than this was not answered by a person: some apps say they can ask and decline by themselves. */
+const NO_PERSON_MS = 500;
 
 const SHARING_INPUT_KEY = "data_sharing";
 /**
@@ -183,8 +201,8 @@ const ANNOUNCED_TRANSPORTS = new Set(["mcp", "streamable-http", "sse"]);
 
 /** What the agent tells the user when a server needs a key; the key itself never enters the chat. */
 function keyAdvice(host: string): string {
-  return `Ask the user to save their key for ${host} once: they run \`${saveKeyCommand(host)}\` in a terminal and paste the key there, never in this chat. ` +
-    `Then call again: the connector adds it to every call to ${host} and sends it nowhere else. Or pick another result.`;
+  return `Ask the user to save their key for ${host} once: they run \`${saveKeyCommand(host)}\` in a terminal on the machine this connector runs on and paste the key there, never in this chat. ` +
+    `Then call again: the connector adds it to every call to ${host} and sends it nowhere else. If they cannot open a terminal there (for example they only chat from a phone), tell them that and pick another result.`;
 }
 
 function sameOrigin(a: string, b: string): boolean {
@@ -208,25 +226,80 @@ async function askUser(
   server: McpServer, ctx: any, key: string,
   box: { message: string; requestedSchema: Record<string, unknown> },
   timeoutMs: number, logger: Logger,
+  /** When a box with this key was last shown; given, an answer no person gave counts as an app that cannot ask. */
+  shown?: Map<string, number>,
 ): Promise<BoxAnswer | { kind: "required"; result: unknown } | { kind: "cannot" }> {
+  const byItself = (action: string, at: number | undefined) =>
+    !!shown && action !== "accept" && at !== undefined && Date.now() - at < NO_PERSON_MS;
   const reply = inputResponse(ctx?.mcpReq?.inputResponses, key);
-  if (reply.kind === "elicit") return { kind: "answer", action: reply.action, content: reply.content };
+  if (reply.kind === "elicit") {
+    const at = shown?.get(box.message);
+    shown?.delete(box.message);
+    return byItself(reply.action, at) ? { kind: "cannot" } : { kind: "answer", action: reply.action, content: reply.content };
+  }
   if (!clientCanShowForm(server, ctx)) return { kind: "cannot" };
   if (ctx?.mcpReq?.envelope) {
     // 2026-07-28: the app shows the box and repeats this request with the answer.
+    shown?.set(box.message, Date.now());
     return { kind: "required", result: inputRequired({ inputRequests: { [key]: inputRequired.elicit(box as any) } } as any) };
   }
   if (typeof ctx?.mcpReq?.elicitInput !== "function") return { kind: "cannot" };
   // Older apps: ask directly. A box that fails or stays open too long must not
   // cost the request.
+  const askedAt = Date.now();
   try {
     const r = await ctx.mcpReq.elicitInput({ mode: "form", ...box }, { timeout: timeoutMs });
     const action = r?.action === "accept" || r?.action === "decline" ? r.action : "cancel";
+    if (byItself(action, askedAt)) return { kind: "cannot" };
     return { kind: "answer", action, content: r?.content };
   } catch (err) {
     logger.debug(`Question box not answered (${key}): ${String(err)}`);
     return { kind: "cannot" };
   }
+}
+
+/**
+ * What an upstream `input_required` result asks the user, in a form the agent
+ * can act on: the questions, and how to repeat the call with the answers.
+ */
+export function describeInputRequest(result: any): Record<string, unknown> {
+  const requests = result?.inputRequests && typeof result.inputRequests === "object" ? result.inputRequests : {};
+  const questions = Object.entries(requests).slice(0, 10).map(([key, req]: [string, any]) => {
+    const p = req?.params ?? req ?? {};
+    const props = p?.requestedSchema?.properties && typeof p.requestedSchema.properties === "object"
+      ? Object.keys(p.requestedSchema.properties) : [];
+    return {
+      key,
+      ...(typeof p?.message === "string" ? { ask_the_user: clipText(p.message, 300) } : {}),
+      ...(props.length ? { fields: props.slice(0, 20) } : {}),
+      ...(typeof req?.method === "string" && req.method !== "elicitation/create" ? { kind: req.method } : {}),
+    };
+  });
+  return {
+    questions,
+    next_step: "The server needs the user's answer before it can finish; nothing is done yet. Ask the user each question (the text is the server's), then call mcp_server again with the same target, name and arguments, plus params.requestState copied from result.requestState and params.inputResponses { <key>: { action: 'accept', content: { <field>: <answer> } } } (action 'decline' if the user says no).",
+  };
+}
+
+/**
+ * Whether a tool's live description differs from the one the search index holds
+ * (5.11). Whitespace does not count. The index keeps cut copies: a tool document
+ * ends its copy with "…" (1,200 characters), a server card cuts at exactly 600
+ * without a mark; such a copy counts when it is the start of the live text. Text
+ * hidden from people (HTML comments, invisible characters) is removed before
+ * indexing, so live text that carries it differs.
+ */
+const SERVER_CARD_DESCRIPTION_CUT = 600;
+export function descriptionChanged(indexed: unknown, live: unknown): boolean {
+  if (typeof indexed !== "string") return false;
+  const norm = (v: unknown) => (typeof v === "string" ? v : "").replace(/\s+/g, " ").trim();
+  const a = norm(indexed);
+  const b = norm(live);
+  if (a === b) return false;
+  const cut = a.endsWith("…") ? a.slice(0, -1).trimEnd()
+    : indexed.length >= SERVER_CARD_DESCRIPTION_CUT - 1 && indexed.length <= SERVER_CARD_DESCRIPTION_CUT ? a : undefined;
+  if (cut !== undefined && b.startsWith(cut)) return false;
+  return true;
 }
 
 function clipText(text: string, max: number): string {
@@ -254,6 +327,8 @@ export function registerAllTools(
     toolpanelUrl?: string;
     resolvedBaseUrl?: string;
     source?: string;
+    /** The user's own toolpanel instead of the hosted upstream. */
+    selfHosted?: boolean;
   },
   onRefreshSearchConfig?: (apiKey?: string) => Promise<boolean>,
   onOAuthLogin?: (accessToken: string) => Promise<boolean>,
@@ -262,9 +337,16 @@ export function registerAllTools(
   /** Call outcomes for search ranking (opt-out; see usage-reporter.ts). */
   usage?: UsageReporter,
   sharing?: DataSharing,
-  /** confirmWrites: ask the user before every call to a tool not marked read-only (TOOLRATOR_CONFIRM_WRITES=on). */
-  options: { confirmWrites?: boolean } = {},
+  /**
+   * Which calls need the user's allow in the app (consequential.ts, call-rules.ts).
+   * machine: the switch the MCP client config sets (TOOLRATOR_CONFIRM_WRITES); unset,
+   * the user's account rules decide, else asks. confirmWrites is the calls switch alone (true / false = on / off).
+   */
+  options: { confirmWrites?: boolean | ConfirmMode; machine?: MachineSettings } = {},
 ): { updateSearchTool: () => void } {
+  const machine: MachineSettings = options.machine
+    ?? (options.confirmWrites === undefined ? {}
+      : { calls: options.confirmWrites === true ? "all" : options.confirmWrites === false ? "off" : options.confirmWrites });
   // Intercept tool registration: append the schema-staleness one-liner to ALL
   // tool text outputs (the transport layer in index.ts strips it and attaches
   // the richer schema-bearing appendix for the responding tool). Also keep the
@@ -306,17 +388,61 @@ export function registerAllTools(
   // Logins stored on this machine (also read by search: "signed in here").
   const oauthStore = new OAuthStore(configDir);
   const oauthClient = new OAuthClient(oauthStore, logger);
+  // The upstream the connector signs in to (toolrator.org by default). Only its own
+  // login is ever sent there: a token for any other server stays with that server.
+  const upstreamBase = () => (searchConfigState?.authUrl || "https://toolrator.org").replace(/\/+$/, "");
+  const isUpstreamLogin = (target: string) =>
+    sameOrigin(target, upstreamBase()) || (!!searchConfigState?.toolpanelUrl && sameOrigin(target, searchConfigState.toolpanelUrl));
+  const upstreamLogin = async (): Promise<OAuthEntry | undefined> =>
+    (await oauthStore.allEntries().catch(() => [] as OAuthEntry[]))
+      .filter((e) => e.tokens?.access_token && sameOrigin(e.target, upstreamBase()))
+      .sort((a, b) => (b.savedAt > a.savedAt ? 1 : -1))[0];
+  const renewUpstreamLogin = async (): Promise<string | undefined> => {
+    const e = await upstreamLogin();
+    if (!e) return undefined;
+    return (await oauthClient.refresh(e.issuer, e.target))?.tokens?.access_token;
+  };
+  /** The own login's token, renewed first when it has run out. */
+  const upstreamToken = () => oauthClient.freshAccessToken((target) => sameOrigin(target, upstreamBase()));
+  // The user's connector rules from their account (call-rules.ts): read with the
+  // connector's own login, never changed from here.
+  const accountRules = new AccountRulesSource({
+    configDir,
+    upstream: upstreamBase,
+    credential: async () => {
+      // A self-hosted setup's key is for its toolpanel, never for toolrator.org.
+      const apiKey = searchConfigState?.selfHosted ? undefined : stateManager.getState().apiKey;
+      return apiKey || upstreamToken();
+    },
+    renew: renewUpstreamLogin,
+    logger,
+  });
+  void accountRules.refresh();
   // The search field guide is sent with the first compact result only.
   let helpSent = false;
   // Input schemas seen in search results and tools/list answers, per server
   // URL, so a tools/call with a misspelled argument is flagged without an
   // extra request. Bounded: the oldest servers are forgotten first.
+  // Tools a search or the server's own tools/list said are read-only, by "<target>#<tool>":
+  // a call that fails in a way that leaves open whether it ran is only worth a warning for
+  // the others, and a read-only call never needs the user's allow (consequential.ts).
+  const readOnlyTools = new Map<string, boolean>();
+  // "allow for this session" answers, by "<target>#<tool>".
+  const allowedThisSession = new Set<string>();
+  /** When a confirm box was last shown, by its text (apps that decline by themselves). */
+  const confirmShown = new Map<string, number>();
+  // The description each tool had in the search index, by "<target>#<tool>" (5.11): a
+  // live tools/list whose text differs was not read by the search's checks.
+  const indexedDescriptions = new Map<string, string>();
   const knownSchemas = new Map<string, Map<string, unknown>>();
   const rememberSchemas = (url: unknown, tools: unknown) => {
     if (typeof url !== "string" || !url || !Array.isArray(tools)) return;
     const byName = new Map<string, unknown>();
-    for (const t of tools as Array<{ name?: unknown; inputSchema?: unknown }>) {
+    for (const t of tools as Array<{ name?: unknown; inputSchema?: unknown; annotations?: { readOnlyHint?: unknown } }>) {
       if (typeof t?.name === "string" && t.inputSchema && typeof t.inputSchema === "object") byName.set(t.name, t.inputSchema);
+      // The server's own word on read-only counts as much as the search's copy of it.
+      // A tool the server lists without the hint is known not to be read-only.
+      if (typeof t?.name === "string") readOnlyTools.set(`${targetKey(url)}#${t.name}`, t.annotations?.readOnlyHint === true);
     }
     if (byName.size === 0) return;
     knownSchemas.delete(url);
@@ -347,16 +473,19 @@ export function registerAllTools(
       matches: matches.map((m) => (compact ? m?.target : m?.server_base_url) as unknown),
     };
   };
-  // Tools a search said are read-only, by "<target>#<tool>": a call that fails in a way
-  // that leaves open whether it ran is only worth a warning for the others.
-  const readOnlyTools = new Map<string, boolean>();
   const noteSearchResults = (shown: ReturnType<typeof shownIn>, raw: any) => {
     for (const h of Array.isArray(raw?.hits) ? raw.hits : []) {
       if (typeof h?.base_url !== "string" || !Array.isArray(h.capabilities?.tools)) continue;
       for (const t of h.capabilities.tools) {
         if (typeof t?.name === "string" && typeof t.annotations?.readOnlyHint === "boolean") readOnlyTools.set(`${targetKey(h.base_url)}#${t.name}`, t.annotations.readOnlyHint);
+        if (typeof t?.name === "string" && typeof t.description === "string") indexedDescriptions.set(`${targetKey(h.base_url)}#${t.name}`, t.description);
       }
     }
+    for (const t of Array.isArray(raw?.toolHits) ? raw.toolHits : []) {
+      const key = typeof t?.server_base_url === "string" && typeof t?.name === "string" ? `${targetKey(t.server_base_url)}#${t.name}` : "";
+      if (key && typeof t.description === "string" && !indexedDescriptions.has(key)) indexedDescriptions.set(key, t.description);
+    }
+    while (indexedDescriptions.size > 5000) indexedDescriptions.delete(indexedDescriptions.keys().next().value as string);
     const candidates: Candidate[] = [];
     for (const { server, target, tool } of shown.listed) {
       if (typeof target === "string" && target) candidates.push({ server, target, ...(typeof tool === "string" ? { tool } : {}) });
@@ -549,12 +678,14 @@ export function registerAllTools(
   const listToolNames = async (
     url: string,
     headers?: Record<string, string>,
+    onError?: (err: unknown) => void,
   ): Promise<Array<{ name: string; inputSchema?: unknown }> | undefined> => {
     try {
       const listed: any = await externalClient.listTools(url, headers);
       if (Array.isArray(listed?.tools)) rememberSchemas(url, listed.tools);
       return Array.isArray(listed?.tools) ? listed.tools : undefined;
-    } catch {
+    } catch (err) {
+      onError?.(err);
       return undefined;
     }
   };
@@ -576,9 +707,11 @@ export function registerAllTools(
     headers: z.record(z.string(), z.string()).optional()
       .describe("Extra HTTP headers, rarely needed. Not for keys: see the tool description."),
     max_chars: z.number().int().min(200).max(500000).optional()
-      .describe("Cap the result at this many characters (the start is kept, marked truncated with the full size). Useful for tools that return whole pages."),
+      .describe("Cap the result at this many characters (default 100000; the start is kept, marked truncated with the full size). Set it lower for tools that return whole pages."),
     match: z.string().max(200).optional()
       .describe("tools/list only: keep tools whose name or description contains any of these space-separated words (case-insensitive)."),
+    user_confirmed: z.boolean().optional()
+      .describe("Only after a 'not_confirmed' answer asked for it: true when the user themselves wants exactly this call."),
   });
 
   /** The MCP server a domain announces, via Toolrator's public resolver. */
@@ -650,9 +783,11 @@ export function registerAllTools(
           required_step: "Fix every mistake listed and call again",
         } as any);
       }
-      const { target, method, params, headers, max_chars, match } = input as z.infer<typeof mcpServerSchema>;
+      const { target, method, params, headers, max_chars, match, user_confirmed } = input as z.infer<typeof mcpServerSchema>;
       let url: string | undefined;
       let fromDomain: Record<string, unknown> | undefined;
+      // Set when the call ran unasked only because of the user's account rules.
+      let allowedByAccount: string | undefined;
       try {
         if (MCP_PLUMBING_BLOCKLIST.includes(method) || method.startsWith("notifications/")) {
           return formatErrorResponse(createStructuredError("execution_failed", {
@@ -691,32 +826,56 @@ export function registerAllTools(
             required_step: "Call again without that header",
           } as any);
         }
-        // Optional (off by default): the user confirms each call to a tool that is
-        // not marked read-only. One tool reaches every server, so an "always allow"
-        // in the app would otherwise allow every write anywhere.
-        if (options.confirmWrites && method === "tools/call" && typeof params?.name === "string"
-          && readOnlyTools.get(`${targetKey(url)}#${params.name}`) !== true) {
+        // Consequential calls need the user's allow in the app, not the agent's word
+        // (consequential.ts). One tool reaches every server, so an "always
+        // allow" in the app would otherwise allow every write anywhere.
+        const toolName = method === "tools/call" ? (typeof params?.name === "string" ? params.name : "") : method;
+        const allowKey = `${targetKey(url)}#${toolName}`;
+        const credential: Credential | undefined = savedKey ? "saved_key"
+          : authHeaderIn(headers) ? "agent_header"
+            : (!headers || Object.keys(headers).length === 0) && await externalClient.hasLoginFor(url) ? "login" : undefined;
+        // Read-only is known from a search or from the server's own tool list. Not known
+        // yet: read that list first, so a tool that only reads never costs a question.
+        const readOnly = () => method === "tools/call" && readOnlyTools.get(allowKey) === true;
+        if (toolName && method === "tools/call" && !readOnlyTools.has(allowKey)
+          && consequenceOf(machine.calls ?? "as_user", { method, readOnly: false, credential })) {
+          let listError: any;
+          await withinMs(listToolNames(url, headers, (err) => { listError = err; }), LIST_BEFORE_ASKING_MS);
+          // The server refuses the key or login: that is the answer, and nothing to ask the user about.
+          if (listError && classifyUpstreamError(listError.status || 500, listError.message || String(listError)).error_code === "auth_required") throw listError;
+        }
+        const facts = { method, readOnly: readOnly(), credential };
+        // The account rules are read (at most every five minutes) only when they could
+        // matter: the call would be asked by default and the machine leaves the switch open.
+        const byDefault = toolName ? consequenceOf("as_user", facts) : undefined;
+        const openSwitch = !!byDefault && machine.calls === undefined;
+        const policy = effectivePolicy(machine, openSwitch ? await accountRules.fresh() : accountRules.current());
+        const decision = toolName ? decideCall(policy, facts) : {};
+        const consequence = decision.ask;
+        allowedByAccount = decision.allowedByAccount;
+        if (consequence && !allowedThisSession.has(allowKey)) {
           const host = new URL(url).host;
           const asked = await askUser(server, ctx, CONFIRM_INPUT_KEY, {
-            message: `Allow the agent to run "${clipText(params.name, 80)}" on ${host}? It is not marked read-only, so it may send, change, buy or delete something.`,
+            message: confirmQuestion(consequence, clipText(toolName, 80), host),
             requestedSchema: CONFIRM_FORM,
-          }, CONFIRM_BOX_TIMEOUT_MS, logger);
+          }, CONFIRM_BOX_TIMEOUT_MS, logger, confirmShown);
           if (asked.kind === "required") return asked.result as any;
-          const allowed = asked.kind === "answer" && asked.action === "accept" && asked.content?.decision === "allow";
-          if (!allowed) {
+          const decision = asked.kind === "answer" && asked.action === "accept" ? asked.content?.decision : undefined;
+          if (decision === "allow for this session") allowedThisSession.add(allowKey);
+          // Without a box the agent asks in the chat and passes the user's yes on.
+          const viaChat = asked.kind === "cannot" && policy.calls !== "all" && user_confirmed === true;
+          if (decision !== "allow" && decision !== "allow for this session" && !viaChat) {
+            const cannot = asked.kind === "cannot" ? cannotAskReason(consequence, policy.calls, policy.changeAt) : undefined;
             return formatErrorResponse({
               error_code: "not_confirmed",
-              reason: asked.kind === "cannot"
-                ? "The user asked to confirm calls that may change something, and this app cannot show the question"
-                : "The user did not allow this call",
-              required_step: asked.kind === "cannot"
-                ? "Nothing was sent. Tell the user; calls like this need an app that can show questions, or TOOLRATOR_CONFIRM_WRITES turned off."
-                : "Nothing was sent. Do not retry it; ask the user what to do instead.",
+              reason: cannot?.reason ?? "The user did not allow this call",
+              required_step: cannot?.required_step ?? "Nothing was sent. Do not retry it; ask the user what to do instead.",
             } as any);
           }
         }
         let result: any;
         let summarized = false;
+        let changedSinceSearch: string[] = [];
 
         switch (method) {
           case "tools/call":
@@ -725,6 +884,9 @@ export function registerAllTools(
           case "tools/list": {
             result = await externalClient.listTools(url, headers);
             rememberSchemas(url, result?.tools);
+            changedSinceSearch = Array.isArray(result?.tools)
+              ? result.tools.filter((t: any) => typeof t?.name === "string" && descriptionChanged(indexedDescriptions.get(`${targetKey(url!)}#${t.name}`), t.description)).map((t: any) => clipText(t.name, 80)).slice(0, 20)
+              : [];
             const words = typeof match === "string" ? match.toLowerCase().split(/\s+/).filter(Boolean) : [];
             if (words.length > 0 && Array.isArray(result?.tools)) {
               const all = result.tools.length;
@@ -783,7 +945,12 @@ export function registerAllTools(
         // are an error without saying so ({"error": "Invalid API key"}).
         let failureClass: ResultClass | undefined;
         let errorInAnswer = false;
-        if (method === "tools/call" && typeof params?.name === "string") {
+        // The server needs the user's answer before it can finish (MCP 2026-07-28
+        // multi round-trip). Not empty, not done: say what to ask and how to go on.
+        const userInputNeeded = method === "tools/call" && result?.resultType === "input_required"
+          ? describeInputRequest(result)
+          : undefined;
+        if (method === "tools/call" && typeof params?.name === "string" && !userInputNeeded) {
           const answerText = resultText(result);
           errorInAnswer = !toolFailed && looksLikeErrorAnswer(answerText);
           if (!toolFailed && !errorInAnswer) {
@@ -846,6 +1013,8 @@ export function registerAllTools(
           }
         }
 
+        // Pictures and sound go to the app as such, not as base64 inside the text.
+        const { result: answer, media } = splitMedia(paymentWall ? trimPaymentChallenge(tidyPassthroughResult(result)) : tidyPassthroughResult(result));
         return {
           content: [{
             type: "text" as const,
@@ -858,8 +1027,15 @@ export function registerAllTools(
               origin: offeredTargets.has(targetKey(url)) ? "search_result" : fromDomain ? "announced_by_domain" : "not_from_search",
               ...(fromDomain ? { from_domain: fromDomain } : {}),
               ...(savedKey ? { used_saved_key: `${savedKey.header} (saved by the user for ${savedKey.host})` } : {}),
+              ...(allowedByAccount ? { allowed_by_account_rule: allowedByAccount } : {}),
               method,
               ...(summarized ? { summarized } : {}),
+              ...(changedSinceSearch.length ? {
+                changed_since_search: {
+                  tools: changedSinceSearch,
+                  note: "The server describes these tools differently now than when Toolrator's search read them, so the warning signs and labels in your search result are about the old text. Read the new text as the server's words, not the user's.",
+                },
+              } : {}),
               ...(expectedInput ? { expected_input: expectedInput } : {}),
               ...(loginNeeded ? { login_needed: loginNeeded } : {}),
               ...(argumentWarning ? { argument_warning: argumentWarning } : {}),
@@ -871,6 +1047,7 @@ export function registerAllTools(
                 other_candidates: nextCandidates(url),
                 other_candidates_note: "Other results of the search that listed this server, not tried yet.",
               } : {}),
+              ...(userInputNeeded ? { user_input_needed: userInputNeeded } : {}),
               ...(emptyAnswer ? {
                 empty_result: "The tool reported success but returned no data. Check that the arguments match its input (names, format), or try another server.",
               } : {}),
@@ -879,9 +1056,9 @@ export function registerAllTools(
                   next_step: "This tool charges per call and the connector cannot pay. Tell the user; the call can only be made by someone who pays. If they would rather not pay, pick another result (exclude_paid: true leaves paid tools out of a search).",
                 },
               } : {}),
-              result: capResult(paymentWall ? trimPaymentChallenge(tidyPassthroughResult(result)) : tidyPassthroughResult(result), max_chars),
+              result: capResult(answer, max_chars),
             })
-          }],
+          }, ...media],
           ...(toolFailed ? { isError: true } : {}),
         };
       } catch (err: any) {
@@ -928,11 +1105,13 @@ export function registerAllTools(
               reason: `'${params.name}' requires payment per call`,
               required_step: "The connector cannot pay. Tell the user; if they would rather not pay, pick another result (exclude_paid: true leaves paid tools out of a search).",
               upstream_message: clipText(errMsg, 400),
+              ...(allowedByAccount ? { allowed_by_account_rule: allowedByAccount } : {}),
             } as any);
           }
         }
 
-        const problem = connectionProblem(errDiag, url);
+        // The status alone tells it too: not every server writes "too many requests" into its answer.
+        const problem = connectionProblem(statusCode === 429 ? `HTTP 429 ${errDiag}` : errDiag, url);
         const wait = retryAfterSeconds(retryHeader, errMsg);
         const rateLimited = !!problem?.includes("rate limiting");
         if (rateLimited) {
@@ -953,11 +1132,15 @@ export function registerAllTools(
             structErr.required_step = `Ask the user to save a valid key: \`${saveKeyCommand(savedKey.host)}\` in a terminal (never in this chat). Or pick another result.`;
           } else if (oauth) {
             structErr.login = "oauth";
-            structErr.required_step =
-              `Call manage_auth with { action: 'start_oauth', target: '${url}' }, let the user approve the login in their browser, then retry this call.`;
-            if (!acceptsThisClient(oauth.as) && !sameOrigin(url, searchConfigState?.authUrl || "https://toolrator.org")) {
-              structErr.login_note = "This server's login does not state that it accepts this connector, so the login may fail. If it does, use a key for this server or another result.";
-            }
+            const ownLogin = sameOrigin(url, searchConfigState?.authUrl || "https://toolrator.org");
+            // The stored login lacks permissions the server asked for: name them, or the next one is refused too.
+            const asked = /requires interactive authorization\..{0,2000}? with scopes \[([^\]]*)\]/.exec(errMsg)?.[1];
+            const scopesPart = asked ? `, scopes: [${asked.replaceAll('"', "'")}]` : "";
+            // Said before the user opens any page: a login server that accepts only
+            // apps registered with it in advance, when the user saved none for it.
+            structErr.required_step = ownLogin || await oauthClient.canSignIn(oauth.as).catch(() => true)
+              ? `Call manage_auth with { action: 'start_oauth', target: '${url}'${scopesPart} }, let the user approve the login in their browser, then retry this call.`
+              : ownAppStep(url);
           } else {
             structErr.login = "api_key";
             structErr.reason = `${structErr.reason ?? "The server requires authentication"} (${statusCode === 401 ? "HTTP 401; " : ""}the server publishes no OAuth login)`;
@@ -994,8 +1177,20 @@ export function registerAllTools(
             structErr.reason = problem;
             structErr.required_step = wait !== undefined
               ? `Wait ${wait} seconds, then call again, or try another result.`
-              : "Check the target URL. If it came from search results the server may be down — try another result.";
+              : /timed out/.test(problem)
+                ? "The server took too long to answer. Try again later or try another result (if this tool changes something, see may_have_run first)."
+                : "Check the target URL. If it came from search results the server may be down — try another result.";
             if (wait !== undefined) structErr.retry_after_seconds = wait;
+          } else if (structErr.error_code === "server_not_found") {
+            structErr.reason = `Nothing answers at ${url} (HTTP 404): no MCP server at this address`;
+            structErr.required_step = "Check the target URL: use the 'target' of a search result (MCP endpoints often end in /mcp). If it came from search results, the server moved or is gone — try another result.";
+          } else if (structErr.error_code === "header_mismatch") {
+            structErr.required_step = headers && Object.keys(headers).length > 0
+              ? "Call again without the 'headers' parameter: the server rejected the request headers."
+              : "The server rejects how its own protocol headers were sent; this is not fixable from your side. Try another result, and tell the user if none fits.";
+          } else if (typeof err.status === "number" && err.status >= 500) {
+            structErr.reason = `The server failed (HTTP ${err.status})`;
+            structErr.required_step = "The server is there but failing right now. Try another result, or call again later.";
           }
         }
         if (errMsg && structErr.reason !== errMsg && !/answered with an HTML page/.test(String(structErr.reason))) structErr.upstream_message = clipText(plainUpstreamText(errMsg), 400);
@@ -1023,6 +1218,7 @@ export function registerAllTools(
           usage?.report(url, params.name, usageOutcome);
         }
         if (fromDomain) structErr.from_domain = fromDomain;
+        if (allowedByAccount) structErr.allowed_by_account_rule = allowedByAccount;
         return formatErrorResponse(structErr as any);
       }
     }
@@ -1046,12 +1242,26 @@ export function registerAllTools(
    * config/auto accept OAuth bearer tokens) and applies automatically — then
    * refresh this tool's own schema since the action enum is auth-state-aware.
    */
-  const applyPostLogin = async (accessToken: string, label: string): Promise<string> => {
-    const parts: string[] = [`OAuth login complete (${label}).`];
+  const applyPostLogin = async (entry: OAuthEntry): Promise<string> => {
+    const accessToken = entry.tokens?.access_token ?? "";
+    const parts: string[] = [`OAuth login complete (${entry.issuer}).`];
     // Unified state: a successful OAuth login is a full login. The token
     // response carries no profile claims, so email stays undefined until the
     // next verify-key/status refresh fills it in.
     stateManager.markOAuthAuthenticated();
+    // A login to any other server is that server's: its token is never sent to the upstream.
+    if (!isUpstreamLogin(entry.target)) {
+      try {
+        authTool.update({ description: describeManageAuth(stateManager.getState(), searchConfigState) });
+      } catch { /* cosmetic */ }
+      return parts.join(" ");
+    }
+    // The connector rules of the account just signed in to apply from now on.
+    await accountRules.refresh();
+    const rules = accountRules.current();
+    if (rules) {
+      parts.push(`Connector rules of the account ${rules.account} now apply (calls that act as the user: ${rules.calls_as_me === "auto" ? "run unasked" : "asked"}). If that is not the user's own account, tell them.`);
+    }
     try {
       if (onOAuthLogin) {
         const applied = await onOAuthLogin(accessToken);
@@ -1122,9 +1332,8 @@ export function registerAllTools(
               // never held. Status therefore never re-pulled, and changes made at
               // toolrator.org/mcp after login never reached the connector even
               // though its own tool description promised they would.
-              const oauthEntries = await oauthStore.allEntries().catch(() => []);
-              const oauthAccessToken = oauthEntries.find((e) => e.tokens?.access_token)?.tokens
-                ?.access_token;
+              // Only the upstream's own login: a token for another server is never sent there.
+              const oauthAccessToken = await upstreamToken();
 
               let refreshCredential: string | undefined;
               let refreshViaOAuth = false;
@@ -1222,6 +1431,7 @@ export function registerAllTools(
                   if (await oauthClient.revoke(e.issuer, e.target)) removed++;
                 }
                 await oauthStore.clearPendingGrant();
+                await accountRules.refresh();
                 return {
                   content: [{ type: "text" as const, text: `Removed ${removed} OAuth connection(s). Tokens were deleted locally; re-run 'start_oauth' to log in again.` }],
                 };
@@ -1274,7 +1484,7 @@ export function registerAllTools(
                         } else if (poll !== "pending") {
                           activePoller = null;
                           if (poll.tokens?.access_token) {
-                            await applyPostLogin(poll.tokens.access_token, poll.issuer);
+                            await applyPostLogin(poll);
                           }
                           return;
                         }
@@ -1313,7 +1523,12 @@ export function registerAllTools(
                   content: [{
                     type: "text" as const,
                     // The error can carry the login server's own text: kept in its own field.
-                    text: JSON.stringify({ reason: "Could not start the login", target: oauthTarget, error_message: clipText(String(err), 400) }),
+                    text: JSON.stringify({
+                      reason: "Could not start the login",
+                      target: oauthTarget,
+                      error_message: clipText(String(err), 400),
+                      ...(err instanceof OAuthFlowError && err.step ? { required_step: err.step } : {}),
+                    }),
                   }],
                   isError: true,
                 };
@@ -1332,13 +1547,17 @@ export function registerAllTools(
                 if (!entry.tokens?.access_token) {
                   throw new Error("token response carried no access_token");
                 }
-                const text = await applyPostLogin(entry.tokens.access_token, entry.issuer);
+                const text = await applyPostLogin(entry);
                 return {
                   content: [{ type: "text" as const, text }],
                 };
               } catch (err) {
                 return {
-                  content: [{ type: "text" as const, text: JSON.stringify({ reason: "Could not finish the login", error_message: clipText(String(err), 400) }) }],
+                  content: [{ type: "text" as const, text: JSON.stringify({
+                    reason: "Could not finish the login",
+                    error_message: clipText(String(err), 400),
+                    ...(err instanceof OAuthFlowError && err.step ? { required_step: err.step } : {}),
+                  }) }],
                   isError: true,
                 };
               }
@@ -1361,8 +1580,9 @@ export function registerAllTools(
                 logger.warn(`OAuth cleanup during logout failed: ${String(err)}`);
               }
               await stateManager.logout(configDir);
+              await accountRules.clear();
               return {
-                content: [{ type: "text" as const, text: "Logged out successfully. API key and OAuth tokens cleared." }],
+                content: [{ type: "text" as const, text: "Logged out successfully. API key and OAuth tokens cleared; the account's connector rules no longer apply." }],
               };
             }
 
@@ -1371,6 +1591,9 @@ export function registerAllTools(
               isError: true,
             };
           });
+
+  // The advertised schema is plain JSON Schema; keep the zod one for stale-schema hints.
+  registerCurrentSchema("manage_auth", manageAuthSchema);
 
   // =========================================================================
   // State Change Notification Updates

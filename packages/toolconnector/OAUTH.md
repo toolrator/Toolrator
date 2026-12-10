@@ -117,10 +117,47 @@ grants `authorization_code`, `refresh_token`, and the device grant.
 
 ---
 
-## Client identity: CIMD (no DCR, no secrets)
+## Client identity
 
-toolconnector identifies itself with a **Client ID Metadata Document**
-(CIMD): its `client_id` *is* a URL —
+A login runs as one client id, chosen per login server in the order the MCP
+spec (2026-07-28, client registration) asks for:
+
+1. **The user's own app** for that login server, saved in a terminal with
+   `toolconnector oauth-app set <server-url> <client-id> [--secret]`. For login
+   servers that accept only apps registered with them in advance (GitHub,
+   company identity providers). Never set through an agent tool.
+2. **The client id metadata document** (below), when the login server says it
+   accepts those (`client_id_metadata_document_supported: true`). Always for
+   the Toolrator cloud.
+3. **A registration kept from an earlier login** at that login server.
+4. **Registering itself** (RFC 7591) at the `registration_endpoint`, once,
+   when a login is started: `application_type: "native"`, the paste-back
+   address as the only redirect, `authorization_code` + `refresh_token` (and
+   the device grant when the server offers it; asked again without it if
+   refused), `token_endpoint_auth_method: "none"` where allowed, otherwise
+   a secret, which is then sent in a Basic header (or the body, if that is all
+   the server takes). HTTPS only; plain HTTP only for a login server on this
+   machine.
+5. **None of these:** `start_oauth` fails before any page is opened and the
+   answer says to use a key, or to save the user's own app.
+
+Login metadata must name the issuer it was fetched for (RFC 8414 §3.3); metadata
+that names another issuer is not used, so a server cannot pass off another login
+server's endpoints. A pasted address from an older attempt (wrong `state`) or from
+another login server (`iss`) stops the login, and the answer tells the agent to
+start a new one.
+
+Registrations and the user's apps live in `oauth-clients.json` (0600),
+keyed by issuer and never used at another login server (SEP-2352). Tokens are
+stored together with the client they were issued to, so refreshes (the
+connector's and the SDK's) run as that client. A registration the
+login server no longer knows (`invalid_client`) is dropped, and the next
+login registers anew. The SDK adapter has no `saveClientInformation`: the
+SDK can never register a client by itself in the background.
+
+### The client id metadata document
+
+toolconnector's own **Client ID Metadata Document** (CIMD): its `client_id` *is* a URL —
 
 ```
 https://toolrator.org/.well-known/oauth-client/toolconnector.json
@@ -129,18 +166,16 @@ https://toolrator.org/.well-known/oauth-client/toolconnector.json
 — and the AS fetches that document to learn the client's name, redirect URIs
 and grant types. Consequences:
 
-- **No Dynamic Client Registration** and no client secret exists anywhere.
+- No client secret exists for it.
 - The AS fetches the document over real HTTPS; loopback/private client
   documents are never fetched (SSRF guard) — self-hosted ASs register their
   known clients directly in their cache.
 - Public clients authenticate nothing at the token endpoint
   (`token_endpoint_auth_method: "none"`); PKCE + `redirect_uri` exact-match
   carry the proof.
-- **Other servers' logins only work where their AS accepts CIMD.** An AS that
-  does not advertise `client_id_metadata_document_supported: true` may reject
-  this `client_id`; `start_oauth` then still runs, but its instructions carry
-  a note that the login may not work. Servers that only offer Dynamic Client
-  Registration are not supported yet.
+- It is used only where the login server says it accepts such documents;
+  elsewhere the connector registers itself or uses the user's own app
+  (above).
 - **Scopes:** for the Toolrator cloud, the Toolrator scopes below; for any
   other server, the scopes it publishes in its Protected Resource Metadata
   (`scopes_supported`), or none.
@@ -201,7 +236,10 @@ follows automatically.
 
 - PKCE S256 on every authorization-code flow; verifier stored 0600 before the
   browser hop, never leaves the config dir.
-- Constant-time `state` comparison; RFC 9207 `iss` validation.
+- Constant-time `state` comparison; RFC 9207 `iss` validation, before anything
+  else in the redirect address is used.
+- Login metadata that names another server is not used (RFC 9728 §3.3); a code
+  or refresh token goes only to the login server the login started at.
 - Refresh rotation + family revocation on reuse (server-side, RFC 6819).
 - Opaque tokens; only masked values (`abcd…wxyz`) are ever shown in tool
   output. Token files are 0600 and written atomically.

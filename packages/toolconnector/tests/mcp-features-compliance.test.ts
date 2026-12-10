@@ -425,7 +425,9 @@ describe("MCP Feature Compliance Test Suite", () => {
       externalClient,
       tempConfigDir,
       logger,
-      undefined,
+      // The mock AS stands in for the upstream (toolrator.org): only the upstream's
+      // own login re-pulls the config with its token.
+      { authUrl: mockAs.baseUrl },
       // onRefreshSearchConfig: API-key re-pull (unused in these tests).
       async () => false,
       // onOAuthLogin: the post-login config re-pull. Simulated success so the

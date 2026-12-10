@@ -146,6 +146,21 @@ describe("connector config", () => {
     enabled: true,
   };
 
+  test("a panel nobody configured yet serves its own search as the default engine", async () => {
+    await rm(path.join(configDir, "search-engines.json"), { force: true });
+    const res = await jsonReq("/api/connector/config/auto", { headers: { Authorization: "Bearer x" } });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { searchEngines: Array<{ id: string; endpoint: string; transport: string }> };
+    assert.equal(body.searchEngines.length, 1);
+    assert.equal(body.searchEngines[0].id, "toolconnector-default");
+    assert.equal(body.searchEngines[0].transport, "http");
+    // An empty list the operator saves on purpose is served as it is.
+    const put = await jsonReq("/api/connector/config", { method: "PUT", body: { searchEngines: [] } });
+    assert.equal(put.status, 200);
+    const after = (await (await jsonReq("/api/connector/config/auto", { headers: { Authorization: "Bearer x" } })).json()) as { searchEngines: unknown[] };
+    assert.deepEqual(after.searchEngines, []);
+  });
+
   test("config/auto requires a bearer", async () => {
     const res = await jsonReq("/api/connector/config/auto");
     assert.equal(res.status, 401);
@@ -251,6 +266,16 @@ describe("search proxy", () => {
     const res = await app.request("/api/search?q=echo&limit=5&injected=1");
     assert.equal(res.status, 503);
     assert.equal(((await res.json()) as { error: string }).error, "upstream_unreachable");
+  });
+
+  test("GET /api/search passes the connector's filters on to toolhub", async () => {
+    const res = await app.request("/api/search?q=echo&exclude_paid=1&no_login=1&exclude_unhealthy=1&cost=free&login=none&auth=oauth&view=summary&injected=1");
+    const body = (await res.json()) as { upstreamUrl: string };
+    const sent = new URL(body.upstreamUrl).searchParams;
+    for (const [k, v] of [["exclude_paid", "1"], ["no_login", "1"], ["exclude_unhealthy", "1"], ["cost", "free"], ["login", "none"], ["auth", "oauth"], ["view", "summary"]]) {
+      assert.equal(sent.get(k), v, `${k} was not forwarded`);
+    }
+    assert.equal(sent.get("injected"), null);
   });
 
   test("POST /api/search proxies the JSON body", async () => {

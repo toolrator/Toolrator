@@ -29,6 +29,8 @@ interface StoredRecord {
   at?: string;
   policy?: number;
   asked_sessions?: number;
+  /** The policy the sessions were counted under (absent: the first one). */
+  asked_policy?: number;
 }
 
 /** TOOLRATOR_TELEMETRY as an answer: on → yes, off → no, unset/unknown → no answer. */
@@ -98,13 +100,20 @@ export class DataSharing {
    */
   shouldAsk(): boolean {
     if (this.answer || this.askedThisSession) return false;
-    return (this.stored.asked_sessions ?? 0) < MAX_ASK_SESSIONS;
+    return this.askedSessions < MAX_ASK_SESSIONS;
+  }
+
+  /** Sessions asked so far; who answered an older policy is asked afresh about a new one. */
+  private get askedSessions(): number {
+    const s = this.stored;
+    if (s.answer && s.policy !== SHARING_POLICY_VERSION && (s.asked_policy ?? 1) !== SHARING_POLICY_VERSION) return 0;
+    return s.asked_sessions ?? 0;
   }
 
   markAsked(): void {
     if (this.askedThisSession) return;
     this.askedThisSession = true;
-    this.stored = { ...this.stored, asked_sessions: (this.stored.asked_sessions ?? 0) + 1 };
+    this.stored = { ...this.stored, asked_sessions: this.askedSessions + 1, asked_policy: SHARING_POLICY_VERSION };
     this.save();
   }
 

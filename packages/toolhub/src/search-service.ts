@@ -13,6 +13,7 @@
 //   5. classify intent (server-first heuristic, see classifyIntent)
 // ---------------------------------------------------------------------------
 
+import { toolSignals } from "./signals.js";
 import { validCheckedCall, withCheckedCall } from "./checked-call.js";
 import type { SearchEngineConfig } from "./config.js";
 import { computeEmbeddingFingerprint } from "./fingerprint.js";
@@ -1252,7 +1253,9 @@ function annotateToolHits(
           server ? toolLogin({ description: t.description, inputSchema: t.inputSchema ?? serverToolSchema(server, t.name), compactSchema: t.compactSchema || serverToolCompact(server, t.name), decided }, server) : { login: "unknown" as const },
           validCheckedCall(t.checked_call ?? serverTool(server, t.name)?.checked_call),
         );
-        return { ...labels.cost, ...labels.login };
+        // Warning signs (5.9), read with the server's identity: shown, never used to hide or rank.
+        const signals = toolSignals({ description: t.description, inputSchema: t.inputSchema ?? (server ? serverToolSchema(server, t.name) : undefined), compactSchema: t.compactSchema || serverToolCompact(server, t.name) }, server ?? { base_url: t.server_base_url, mcp_name: t.server_mcp_name, display_name: t.server_display_name, provider: t.server_provider });
+        return { ...labels.cost, ...labels.login, ...(signals.length ? { signals } : {}) };
       })(),
     };
     if (filtering) {

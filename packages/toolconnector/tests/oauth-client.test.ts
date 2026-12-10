@@ -215,7 +215,8 @@ describe("paste-back flow", () => {
       const redirect = `${PASTE_BACK_REDIRECT_URI}?code=${code}&state=tampered-state`;
       await assert.rejects(
         () => client.completePasteBack(redirect),
-        (err: unknown) => err instanceof OAuthFlowError && err.kind === "state_mismatch",
+        // The agent gets a next step: a new login, not a dead end.
+        (err: unknown) => err instanceof OAuthFlowError && err.kind === "state_mismatch" && /start_oauth/.test(err.step ?? ""),
       );
       assert.equal(await store.getPendingGrant(), null, "pending grant cleared after CSRF abort");
     } finally {
@@ -235,7 +236,7 @@ describe("paste-back flow", () => {
       const redirect = `${PASTE_BACK_REDIRECT_URI}?code=${code}&state=${pending!.state}&iss=${encodeURIComponent("https://evil.example")}`;
       await assert.rejects(
         () => client.completePasteBack(redirect),
-        (err: unknown) => err instanceof OAuthFlowError && err.kind === "issuer_mismatch",
+        (err: unknown) => err instanceof OAuthFlowError && err.kind === "issuer_mismatch" && /start_oauth/.test(err.step ?? ""),
       );
       assert.equal(await store.getPendingGrant(), null);
     } finally {
@@ -269,8 +270,13 @@ describe("paste-back flow", () => {
         codeChallenge: "z".repeat(43), // challenge bound to a DIFFERENT verifier
       });
       const redirect = `${PASTE_BACK_REDIRECT_URI}?code=${code}&state=${pending!.state}`;
+      // This login server promises to name itself in the address (RFC 9207): without it, nothing is sent.
       await assert.rejects(
         () => client.completePasteBack(redirect),
+        (err: unknown) => err instanceof OAuthFlowError && err.kind === "bad_redirect" && /still waiting/.test(err.step ?? ""),
+      );
+      await assert.rejects(
+        () => client.completePasteBack(`${redirect}&iss=${encodeURIComponent(pending!.issuer)}`),
         (err: unknown) => err instanceof OAuthFlowError && err.kind === "exchange_failed",
       );
     } finally {
@@ -317,6 +323,43 @@ describe("refresh", () => {
     assert.notEqual(second!.tokens!.access_token, refreshed!.tokens!.access_token);
     assert.notEqual(second!.tokens!.refresh_token, refreshed!.tokens!.refresh_token);
     assert.ok(as.refreshedCount() >= 2);
+  });
+
+  test("freshAccessToken: the stored one while it is good, a renewed one after, one renewal for everyone asking", async () => {
+    const stored = (await store.findEntry(as.baseUrl, TARGET_URL))!;
+    const wanted = (target: string) => target === TARGET_URL;
+    const before = as.refreshedCount();
+    assert.equal(await client.freshAccessToken(wanted), stored.tokens!.access_token);
+    assert.equal(as.refreshedCount(), before, "a good token is not renewed");
+    assert.equal(await client.freshAccessToken(() => false), undefined, "no login for another server");
+    const real = Date.now;
+    try {
+      Date.now = () => real() + 24 * 3_600_000;
+      const [a, b] = await Promise.all([client.freshAccessToken(wanted), client.freshAccessToken(wanted)]);
+      assert.notEqual(a, stored.tokens!.access_token);
+      assert.equal(a, b);
+      assert.equal(as.refreshedCount(), before + 1);
+    } finally { Date.now = real; }
+  });
+
+  test("a renewal refused because another connector was faster uses that one's token", async () => {
+    // Two connectors of one machine share the stored login; only this one's knowledge is old.
+    const stored = (await store.findEntry(as.baseUrl, TARGET_URL))!;
+    const other = new OAuthClient(store, logger);
+    const real = store.findEntry.bind(store);
+    let firstLook = true;
+    store.findEntry = async (...args: Parameters<typeof real>) => {
+      if (!firstLook) return real(...args);
+      firstLook = false;
+      await other.refresh(as.baseUrl, TARGET_URL); // meanwhile, the other one renews
+      return stored;
+    };
+    try {
+      const got = await client.refresh(as.baseUrl, TARGET_URL);
+      store.findEntry = real;
+      assert.ok(got, "no login left");
+      assert.equal(got!.tokens!.access_token, (await store.findEntry(as.baseUrl, TARGET_URL))!.tokens!.access_token);
+    } finally { store.findEntry = real; }
   });
 
   test("refresh returns null when no entry exists for the issuer", async () => {

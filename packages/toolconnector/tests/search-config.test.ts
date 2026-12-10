@@ -1,9 +1,9 @@
 import { test, describe } from "node:test";
 import assert from "node:assert";
-import { writeFileSync, unlinkSync, mkdirSync, rmdirSync } from "node:fs";
+import { writeFileSync, unlinkSync, mkdirSync, rmdirSync, mkdtempSync, rmSync, readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { loadSearchConfig, SearchEngineConfigSchema } from "../src/search-config.js";
+import { loadSearchConfig, removeRemoteEngines, saveRemoteEngines, SearchEngineConfigSchema } from "../src/search-config.js";
 import { DEFAULT_ENGINE_ID } from "../src/config.js";
 
 describe("Search Config Validation", () => {
@@ -97,6 +97,32 @@ describe("Effective Config Resolution", () => {
     } finally {
       unlinkSync(configPath);
       rmdirSync(tmpDir);
+    }
+  });
+
+  test("the user's own list is never written or removed; the server's is kept beside it", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "tc-own-"));
+    const own = join(tmpDir, "search-engines.json");
+    const engine = (id: string) => ({ id, label: id, transport: "http", endpoint: "http://127.0.0.1:9000", enabled: true });
+    try {
+      await saveRemoteEngines(tmpDir, [engine("from-server")]);
+      assert.deepEqual(loadSearchConfig({}, tmpDir).engines.map((e) => e.id), ["from-server"]);
+      assert.equal(loadSearchConfig({}, tmpDir).source, "cache");
+      assert.equal(loadSearchConfig({ CONNECTOR_SEARCH_CONFIG_MODE: "file" }, tmpDir).source, "default", "mode file: local files only");
+      const mine = JSON.stringify([engine("mine")]);
+      writeFileSync(own, mine);
+      assert.deepEqual(loadSearchConfig({}, tmpDir).engines.map((e) => e.id), ["mine"], "the user's own list comes first");
+      await saveRemoteEngines(tmpDir, [engine("from-server")]);
+      await removeRemoteEngines(tmpDir);
+      assert.equal(readFileSync(own, "utf8"), mine);
+      // The copy an older connector left in the user's file goes away with the first pull.
+      writeFileSync(own, JSON.stringify([engine("from-server")], null, 2));
+      await saveRemoteEngines(tmpDir, [engine("from-server")]);
+      assert.equal(existsSync(own), false);
+      writeFileSync(join(tmpDir, "search-engines.remote.json"), "{ broken");
+      assert.equal(loadSearchConfig({}, tmpDir).source, "default");
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 

@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
@@ -60,6 +61,23 @@ export async function readSearchEngines(): Promise<SearchEngine[]> {
     }
   }
   return out;
+}
+
+/**
+ * The engines the connector gets from `config/auto`. Until the operator saves
+ * a list, that is this panel's own search (toolhub behind /api/search), as the
+ * connector's implicit default engine: a fresh panel must search out of the
+ * box. A list the operator saved, even an empty one, is served as it is.
+ */
+export async function enginesForConnector(): Promise<SearchEngine[]> {
+  if (existsSync(pathEngines)) return readSearchEngines();
+  return [SearchEngineSchema.parse({
+    id: `${config.productName}-default`,
+    label: "This toolpanel's search",
+    transport: "http",
+    endpoint: config.publicUrl,
+    schemaUrl: `${config.publicUrl}/api/search/schema`,
+  })];
 }
 
 export async function writeSearchEngines(engines: SearchEngine[]): Promise<void> {

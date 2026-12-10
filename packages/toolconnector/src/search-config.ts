@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { readFileSync, existsSync } from "node:fs";
+import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DEFAULT_AUTH_URL, DEFAULT_ENGINE_ID } from "./config.js";
 
@@ -59,7 +60,27 @@ export type SearchEngineConfig = z.infer<typeof SearchEngineConfigSchema>;
 
 export interface EffectiveSearchConfig {
   engines: ReadonlyArray<SearchEngineConfig>;
-  source: "env" | "file" | "default" | "remote" | "remote:toolpanel";
+  source: "env" | "file" | "cache" | "default" | "remote" | "remote:toolpanel";
+}
+
+/** The user's own engine list. Only the user writes or removes it. */
+const LOCAL_ENGINES_FILE = "search-engines.json";
+/** What the upstream (or toolpanel) sent last: the offline fallback. Removed at logout. */
+const REMOTE_ENGINES_FILE = "search-engines.remote.json";
+
+/** Keep the engine list a server sent, for starts when it cannot be reached. */
+export async function saveRemoteEngines(configDir: string, engines: unknown[]): Promise<void> {
+  const text = JSON.stringify(engines, null, 2);
+  await mkdir(configDir, { recursive: true });
+  await writeFile(join(configDir, REMOTE_ENGINES_FILE), text, "utf-8");
+  // Connectors up to 0.5.1 kept this copy in the user's own file: the same list,
+  // written the same way, is that old copy.
+  const local = join(configDir, LOCAL_ENGINES_FILE);
+  if ((await readFile(local, "utf-8").catch(() => null)) === text) await unlink(local).catch(() => {});
+}
+
+export async function removeRemoteEngines(configDir: string): Promise<void> {
+  await unlink(join(configDir, REMOTE_ENGINES_FILE)).catch(() => { /* never saved */ });
 }
 
 // ---------------------------------------------------------------------------
@@ -75,7 +96,8 @@ export function loadSearchConfig(
   let rawEngines: unknown[] = [];
 
   const envConfigPath = env.CONNECTOR_SEARCH_CONFIG;
-  const fileConfigPath = join(configDir, "search-engines.json");
+  const fileConfigPath = join(configDir, LOCAL_ENGINES_FILE);
+  const cachePath = join(configDir, REMOTE_ENGINES_FILE);
 
   // 1. Try env variable config path
   if (envConfigPath && envConfigPath.trim() !== "") {
@@ -87,6 +109,8 @@ export function loadSearchConfig(
         if (Array.isArray(parsed)) {
           rawEngines = parsed;
           source = "env";
+        } else {
+          console.error(`[toolconnector:warn] Config in CONNECTOR_SEARCH_CONFIG "${trimmedPath}" is not a JSON list of engines; ignored (see search-engines.example.json).`);
         }
       } catch (err) {
         console.error(`[toolconnector:warn] Failed to read/parse config from env path "${trimmedPath}": ${String(err)}`);
@@ -104,13 +128,26 @@ export function loadSearchConfig(
       if (Array.isArray(parsed)) {
         rawEngines = parsed;
         source = "file";
+      } else {
+        console.error(`[toolconnector:warn] "${fileConfigPath}" is not a JSON list of engines; ignored (see search-engines.example.json).`);
       }
     } catch (err) {
       console.error(`[toolconnector:warn] Failed to read/parse config from default path "${fileConfigPath}": ${String(err)}`);
     }
   }
 
-  // 3. Fall back to implicit default engine
+  // 3. What the server sent last time, unless the user wants local files only
+  if (source === "default" && env.CONNECTOR_SEARCH_CONFIG_MODE?.trim().toLowerCase() !== "file" && existsSync(cachePath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(cachePath, "utf-8"));
+      if (Array.isArray(parsed)) {
+        rawEngines = parsed;
+        source = "cache";
+      }
+    } catch { /* a damaged copy is as good as none */ }
+  }
+
+  // 4. Fall back to implicit default engine
   if (source === "default" && rawEngines.length === 0) {
     // The implicit default engine's endpoint must align with whichever upstream
     // the connector actually decided to use at runtime. That decision is made

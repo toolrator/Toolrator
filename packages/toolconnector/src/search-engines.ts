@@ -25,6 +25,9 @@ export function createSearchEngine(
 }
 
 
+/** The longest wait before a busy search service is asked once more. */
+const MAX_BUSY_WAIT_MS = 5000;
+
 export class HttpSearchEngine implements SearchEngine {
   readonly id: string;
   readonly label: string;
@@ -72,25 +75,7 @@ export class HttpSearchEngine implements SearchEngine {
 
       this.logger.debug(`HTTP Search Engine [${this.id}] legacy GET requesting: ${url}`);
 
-      const controller = new AbortController();
-      const id = setTimeout(() => controller.abort(), timeoutMs);
-
-      try {
-        const response = await fetch(url, {
-          method: "GET",
-          headers,
-          signal: controller.signal,
-        });
-
-        if (!response.ok) {
-          const text = await response.text();
-          throw new Error(`HTTP search request failed with status ${response.status}: ${text}`);
-        }
-
-        return await response.json();
-      } finally {
-        clearTimeout(id);
-      }
+      return this.request(url, { method: "GET", headers }, timeoutMs);
     }
 
     // Generic POST pass-through for all other custom engines
@@ -101,25 +86,33 @@ export class HttpSearchEngine implements SearchEngine {
 
     this.logger.debug(`HTTP Search Engine [${this.id}] POST requesting: ${url} with args ${JSON.stringify(args)}`);
 
-    const controller = new AbortController();
-    const id = setTimeout(() => controller.abort(), timeoutMs);
+    return this.request(url, { method: "POST", headers, body: JSON.stringify(args) }, timeoutMs);
+  }
 
-    try {
-      const response = await fetch(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(args),
-        signal: controller.signal,
-      });
-
-      if (!response.ok) {
+  /**
+   * One search request. A busy search service (502, 503, 504) is asked once
+   * more, after the wait it names: it usually has the answer by then, and
+   * otherwise the agent would be told the search is down.
+   */
+  private async request(url: string, init: RequestInit, timeoutMs: number): Promise<unknown> {
+    for (let attempt = 0; ; attempt++) {
+      const controller = new AbortController();
+      const id = setTimeout(() => controller.abort(), timeoutMs);
+      let wait: number;
+      try {
+        const response = await fetch(url, { ...init, signal: controller.signal });
+        if (response.ok) return await response.json();
         const text = await response.text();
-        throw new Error(`HTTP search request failed with status ${response.status}: ${text}`);
+        if (attempt > 0 || ![502, 503, 504].includes(response.status)) {
+          throw new Error(`HTTP search request failed with status ${response.status}: ${text}`);
+        }
+        const stated = Number(response.headers.get("retry-after"));
+        wait = Number.isFinite(stated) && stated > 0 ? Math.min(stated * 1000, MAX_BUSY_WAIT_MS) : 1000;
+      } finally {
+        clearTimeout(id);
       }
-
-      return await response.json();
-    } finally {
-      clearTimeout(id);
+      this.logger.debug(`HTTP Search Engine [${this.id}] is busy; asking again in ${wait} ms`);
+      await new Promise((r) => setTimeout(r, wait));
     }
   }
 

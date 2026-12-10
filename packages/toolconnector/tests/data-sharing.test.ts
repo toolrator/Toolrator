@@ -63,6 +63,12 @@ describe("the stored answer", () => {
       const older = new DataSharing({ configDir: dir });
       assert.equal(older.enabled, false);
       assert.equal(older.shouldAsk(), true);
+      // Asked about the new policy as often as about the old one, however often that was.
+      writeFileSync(file, JSON.stringify({ ...stored, policy: SHARING_POLICY_VERSION - 1, asked_policy: SHARING_POLICY_VERSION - 1, asked_sessions: 3 }));
+      const tired = new DataSharing({ configDir: dir });
+      assert.equal(tired.shouldAsk(), true);
+      tired.markAsked();
+      assert.equal(JSON.parse(readFileSync(file, "utf8")).asked_sessions, 1);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

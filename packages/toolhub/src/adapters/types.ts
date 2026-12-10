@@ -294,6 +294,9 @@ export interface SearchHit extends SearchDocument {
   /** What kinds of tools the server has: counts per cost/login label and tags (see access.ts). */
   access?: import("../access.js").ServerAccess;
 
+  /** Warning signs per kind: how many of the server's tools carry each (signals.ts; never used to rank). */
+  signals?: Partial<Record<import("../signals.js").SignalKind, number>>;
+
   /** Tools removed from capabilities.tools by a cost/login filter. */
   /** Set when the server meets the cost/login filter only with tools unrelated to the query. */
   filter_match?: "other_tools";
@@ -324,6 +327,8 @@ export interface ToolHit {
   /** What a caller needs first: none | oauth | api_key | required | unknown (see access.ts). */
   login?: "none" | "oauth" | "api_key" | "required" | "unknown";
   login_source?: "tool_description" | "input_schema" | "server_description" | "server_probe" | "decision_model" | "checked_call";
+  /** Machine warning signs of this tool (signals.ts): shown, never used to hide or rank. */
+  signals?: import("../signals.js").ToolSignal[];
   /** The stored decision model pick; used for the labels above and not part of responses. */
   decided?: import("../labeling/types.js").ToolDecided;
   /** What a real call to the tool returned, and when (checked-call.ts). */

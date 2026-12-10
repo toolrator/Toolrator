@@ -117,6 +117,8 @@ const AUTH_TEXT = new RegExp([
   "incorrect[ _-]api[ _-]?key|set (?:the |your )?[a-z0-9_]*_api_key\\b",
   "token (?:has |is )?expired",
   "requires? authentication|please (?:log|sign)[ _-]?in",
+  // The connector's own OAuth provider, when a stored login no longer works.
+  "requires interactive authorization",
   "(?:needs?|requires?|provide|supply|include|specify) (?:(?:a|an|your|the|valid) ){0,3}(?:x-)?api[ _-]?key",
   "(?:missing|no)[ _-](?:(?:a|an|the|valid) )?(?:(?:x-)?api[ _-]?key|authorization header|bearer token|access token|credentials?)\\b(?! (?:needed|required))",
   "invalid[ _-](?:api[ _-]?key|(?:access|auth|bearer)[ _-]token|credentials)",

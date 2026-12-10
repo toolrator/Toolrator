@@ -6,6 +6,13 @@ import { buildSdkProvider } from "./oauth-client.js";
 import { HostKeyStore } from "./host-keys.js";
 import { z } from "zod";
 
+/**
+ * How long a call to another server may take. Below the ~60 s many agent apps
+ * allow a whole tool call: the connector must answer first, or the agent never
+ * sees why the call failed (nor that a write may have run).
+ */
+export const REMOTE_CALL_TIMEOUT_MS = 45_000;
+
 export interface CacheEntry<T> {
   data: T;
   expiresAt: number;
@@ -298,6 +305,8 @@ export async function connectMcpClient(
       },
     };
   } catch (streamErr) {
+    // Asked to slow down: another try right away is what the server refused.
+    if ((streamErr as { status?: unknown } | null)?.status === 429) throw streamErr;
     logger.debug(
       `Streamable HTTP connect failed for ${url} (${String(streamErr)}); trying SSE fallback`,
     );
@@ -329,10 +338,15 @@ export async function connectMcpClient(
         },
       };
     } catch (sseErr) {
-      throw new Error(
+      const err: Error & { status?: number } = new Error(
         `Failed to connect to MCP server at ${url}. ` +
           `Streamable HTTP error: ${String(streamErr)}; SSE error: ${String(sseErr)}`,
       );
+      // Keep the HTTP status the server answered with (404, 500, 402...): the
+      // error classification needs it, and the text alone does not carry it.
+      const status = (streamErr as { status?: unknown } | null)?.status;
+      if (typeof status === "number" && status >= 400 && status <= 599) err.status = status;
+      throw err;
     }
   }
 }
@@ -380,6 +394,13 @@ export class ExternalMcpClient {
   savedKeyFor(url: string): { host: string; header: string } | undefined {
     const k = this.hostKeys?.forUrl(url);
     return k ? { host: k.host, header: k.header } : undefined;
+  }
+
+  /** Whether a stored login would be attached to a call to this URL (no headers sent by the agent). */
+  async hasLoginFor(url: string): Promise<boolean> {
+    if (!this.oauthStore) return false;
+    const entry = await this.oauthStore.findEntry(undefined, url).catch(() => undefined);
+    return Boolean(entry?.tokens?.access_token);
   }
 
   /**
@@ -442,6 +463,7 @@ export class ExternalMcpClient {
         },
         {
           allowInputRequired: true,
+          timeout: REMOTE_CALL_TIMEOUT_MS,
         }
       );
     } finally {
@@ -470,9 +492,9 @@ export class ExternalMcpClient {
       const clientAny = conn.client as any;
       if (typeof clientAny._requestWithSchemaViaCodec === "function") {
         const codec = clientAny._negotiatedWireCodec();
-        return await clientAny._requestWithSchemaViaCodec(codec, { method, params }, z.any());
+        return await clientAny._requestWithSchemaViaCodec(codec, { method, params }, z.any(), { timeout: REMOTE_CALL_TIMEOUT_MS });
       }
-      return await conn.client.request({ method: method as any, params });
+      return await conn.client.request({ method: method as any, params }, { timeout: REMOTE_CALL_TIMEOUT_MS });
     } finally {
       await conn.close();
     }

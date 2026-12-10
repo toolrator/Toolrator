@@ -128,7 +128,7 @@ Connector boot / every credential change:
   ← { searchEngines: [...] } + Last-Modified (or 304 Not Modified)
 ```
 
-Because toolpanel is unauthenticated, `verify-key` accepts any non-empty bearer and `connector/config/auto` always returns the current `search-engines.json`. The connector can therefore run end-to-end locally without any real account.
+Because toolpanel is unauthenticated, `verify-key` accepts any non-empty bearer and `connector/config/auto` returns the current `search-engines.json`. Until an engine list is saved, it returns this panel's own search as the connector's default engine, so a fresh panel searches out of the box; a list saved on purpose (even an empty one) is returned as it is. `GET /api/search` passes the connector's filters (`exclude_paid`, `no_login`, `exclude_unhealthy`, `cost`, `login`, `auth`, `view`) on to toolhub. The connector can therefore run end-to-end locally without any real account.
 
 `GET /api/status` (and the landing card) report whether a toolconnector has actually been seen recently — `toolconnector authorized · last verify-key 12s ago` once a boot completes — so you can tell at a glance whether the connector on your machine is really pointed here.
 

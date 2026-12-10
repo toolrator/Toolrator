@@ -11,6 +11,11 @@
  *   POST /api/oauth/token                             — device_code /
  *                                                       authorization_code (PKCE S256) /
  *                                                       refresh_token (rotating)
+ *   POST /api/oauth/register                          — RFC 7591, only when turned on
+ *
+ * Clients: the connector's metadata-document id (accepted unless turned off),
+ * registered ones (with or without a secret, checked as Basic header or body),
+ * and "static" ones standing in for an app the user registered by hand.
  *
  * Test hooks (issueTestAuthCode / approveDeviceGrant / …) stand in for the
  * browser side of the flows. Everything is loopback HTTP — the connector's
@@ -27,6 +32,12 @@ import { TOOLCONNECTOR_CLIENT_ID } from "../src/oauth-store.js";
 // In-memory state
 // ---------------------------------------------------------------------------
 
+interface RegisteredClient {
+  secret?: string;
+  method: string;
+  grantTypes: string[];
+}
+
 interface AuthCodeEntry {
   clientId: string;
   redirectUri: string;
@@ -36,6 +47,7 @@ interface AuthCodeEntry {
 }
 
 interface DeviceGrant {
+  clientId: string;
   userCode: string;
   scope: string;
   status: "pending" | "approved" | "denied";
@@ -45,6 +57,7 @@ interface DeviceGrant {
 }
 
 interface TokenFamily {
+  clientId: string;
   userId: string;
   scope: string;
   refreshToken: string;
@@ -54,7 +67,11 @@ const authCodes = new Map<string, AuthCodeEntry>();
 const deviceGrants = new Map<string, DeviceGrant>();
 const accessTokens = new Map<string, TokenFamily>();
 const refreshTokens = new Map<string, string>(); // refresh_token → access_token
+const clients = new Map<string, RegisteredClient>();
 let issuedCount = 0;
+let registrationCount = 0;
+let lastRegistration: Record<string, unknown> | null = null;
+let lastTokenAuth: { header: string; bodyClientId: string; bodySecret: string } | null = null;
 let refreshedCount = 0;
 
 // Set by startMockOauthAs; c.req.url.origin is not reliably absolute on
@@ -68,12 +85,19 @@ const DEVICE_TTL_MS = 15 * 60 * 1000;
 // endpoint from AS metadata so tests can exercise the paste-back fallback.
 let defaultPollIntervalMs = 0;
 let deviceEndpointEnabled = true;
+// Knobs for 3.11 (client choice): metadata documents, registration, auth methods.
+let cimdSupported = true;
+let registrationEnabled = false;
+let tokenAuthMethods: string[] = ["none"];
+let refuseDeviceGrantRegistration = false;
+// GitHub answers "still waiting" with HTTP 200 and an error field.
+let devicePendingStatus = 400;
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-function issueTokenPair(scope: string): {
+function issueTokenPair(scope: string, clientId: string = TOOLCONNECTOR_CLIENT_ID): {
   access_token: string;
   refresh_token: string;
   token_type: "Bearer";
@@ -82,7 +106,7 @@ function issueTokenPair(scope: string): {
 } {
   const accessToken = `mockat_${randomBytes(24).toString("base64url")}`;
   const refreshToken = `mockrt_${randomBytes(24).toString("base64url")}`;
-  accessTokens.set(accessToken, { userId: "mock-user", scope, refreshToken });
+  accessTokens.set(accessToken, { clientId, userId: "mock-user", scope, refreshToken });
   refreshTokens.set(refreshToken, accessToken);
   issuedCount++;
   return {
@@ -100,6 +124,26 @@ function pkceS256(verifier: string): string {
 
 function tokenError(c: any, error: string, status = 400, extra: Record<string, unknown> = {}) {
   return c.json({ error, ...extra }, status);
+}
+
+/** Which client sent this request (RFC 6749 §2.3), or null when it did not prove itself. */
+function authenticate(c: any, body: Record<string, unknown>): string | null {
+  const header = String(c.req.header("Authorization") ?? "");
+  let id = String(body.client_id ?? "");
+  let secret = String(body.client_secret ?? "");
+  lastTokenAuth = { header, bodyClientId: id, bodySecret: secret };
+  let via = secret ? "client_secret_post" : "none";
+  if (/^basic\s+/i.test(header)) {
+    const [hid, ...rest] = Buffer.from(header.replace(/^basic\s+/i, ""), "base64").toString("utf8").split(":");
+    id = hid;
+    secret = rest.join(":");
+    via = "client_secret_basic";
+  }
+  if (id === TOOLCONNECTOR_CLIENT_ID) return cimdSupported ? id : null;
+  const client = clients.get(id);
+  if (!client) return null;
+  if (client.secret) return secret === client.secret && via === client.method ? id : null;
+  return id;
 }
 
 // ---------------------------------------------------------------------------
@@ -137,22 +181,52 @@ export function createMockOauthAsApp(): Hono {
       response_types_supported: ["code"],
       grant_types_supported: ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:device_code"],
       code_challenge_methods_supported: ["S256"],
-      token_endpoint_auth_methods_supported: ["none"],
+      token_endpoint_auth_methods_supported: tokenAuthMethods,
       authorization_response_iss_parameter_supported: true,
+      ...(cimdSupported ? { client_id_metadata_document_supported: true } : {}),
+      ...(registrationEnabled ? { registration_endpoint: `${issuer}/api/oauth/register` } : {}),
       ...(deviceEndpointEnabled ? { device_authorization_endpoint: `${issuer}/api/oauth/device/authorize` } : {}),
     });
+  });
+
+  // RFC 7591 dynamic client registration (off unless a test turns it on)
+  app.post("/api/oauth/register", async (c) => {
+    if (!registrationEnabled) return c.json({ error: "not_found" }, 404);
+    const meta = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    lastRegistration = meta;
+    const grantTypes = Array.isArray(meta.grant_types) ? (meta.grant_types as string[]) : ["authorization_code"];
+    if (refuseDeviceGrantRegistration && grantTypes.includes("urn:ietf:params:oauth:grant-type:device_code")) {
+      return c.json({ error: "invalid_client_metadata", error_description: "grant type not allowed" }, 400);
+    }
+    const method = String(meta.token_endpoint_auth_method ?? "client_secret_basic");
+    const clientId = `reg_${randomBytes(8).toString("hex")}`;
+    const secret = method === "none" ? undefined : `sec_${randomBytes(12).toString("hex")}`;
+    clients.set(clientId, { secret, method, grantTypes });
+    registrationCount++;
+    return c.json({
+      client_id: clientId,
+      ...(secret ? { client_secret: secret, client_secret_expires_at: 0 } : {}),
+      token_endpoint_auth_method: method,
+      grant_types: grantTypes,
+      redirect_uris: meta.redirect_uris,
+    }, 201);
   });
 
   // RFC 8628 §3.1 device authorization
   app.post("/api/oauth/device/authorize", async (c) => {
     const body = await c.req.parseBody().catch(() => ({}) as Record<string, string>);
-    const clientId = String((body as any).client_id ?? "");
-    if (clientId !== TOOLCONNECTOR_CLIENT_ID) {
+    const clientId = authenticate(c, body as Record<string, unknown>);
+    if (!clientId) {
       return tokenError(c, "invalid_client");
+    }
+    const registered = clients.get(clientId);
+    if (registered && !registered.grantTypes.includes("urn:ietf:params:oauth:grant-type:device_code")) {
+      return tokenError(c, "unauthorized_client");
     }
     const deviceCode = `devc_${randomBytes(16).toString("base64url")}`;
     const userCode = `MOCK-CODE`;
     deviceGrants.set(deviceCode, {
+      clientId,
       userCode,
       scope: String((body as any).scope ?? ""),
       status: "pending",
@@ -177,7 +251,8 @@ export function createMockOauthAsApp(): Hono {
 
     if (grantType === "urn:ietf:params:oauth:grant-type:device_code") {
       const deviceCode = String((body as any).device_code ?? "");
-      const clientId = String((body as any).client_id ?? "");
+      const clientId = authenticate(c, body as Record<string, unknown>);
+      if (!clientId) return tokenError(c, "invalid_client", 401);
       const grant = deviceGrants.get(deviceCode);
       if (!grant) return tokenError(c, "expired_token");
       if (Date.now() > grant.expiresAt) {
@@ -192,19 +267,20 @@ export function createMockOauthAsApp(): Hono {
         return tokenError(c, "slow_down", 429, { interval: Math.ceil(grant.intervalMs / 1000) + 5 });
       }
       grant.lastPollAt = now;
-      if (grant.status === "pending") return tokenError(c, "authorization_pending");
+      if (grant.status === "pending") return tokenError(c, "authorization_pending", devicePendingStatus);
       if (grant.status === "denied") {
         deviceGrants.delete(deviceCode);
         return tokenError(c, "access_denied");
       }
-      if (clientId !== TOOLCONNECTOR_CLIENT_ID) return tokenError(c, "invalid_grant");
+      if (clientId !== grant.clientId) return tokenError(c, "invalid_grant");
       deviceGrants.delete(deviceCode);
-      return c.json(issueTokenPair(grant.scope));
+      return c.json(issueTokenPair(grant.scope, clientId));
     }
 
     if (grantType === "authorization_code") {
       const code = String((body as any).code ?? "");
-      const clientId = String((body as any).client_id ?? "");
+      const clientId = authenticate(c, body as Record<string, unknown>);
+      if (!clientId) return tokenError(c, "invalid_client", 401);
       const redirectUri = String((body as any).redirect_uri ?? "");
       const verifier = String((body as any).code_verifier ?? "");
       const entry = authCodes.get(code);
@@ -219,23 +295,26 @@ export function createMockOauthAsApp(): Hono {
       }
       entry.used = true;
       authCodes.delete(code);
-      return c.json(issueTokenPair(entry.scope));
+      return c.json(issueTokenPair(entry.scope, clientId));
     }
 
     if (grantType === "refresh_token") {
       const refreshToken = String((body as any).refresh_token ?? "");
-      const clientId = String((body as any).client_id ?? "");
+      const clientId = authenticate(c, body as Record<string, unknown>);
+      if (!clientId) return tokenError(c, "invalid_client", 401);
       const prevAccess = refreshTokens.get(refreshToken);
-      if (!prevAccess || clientId !== TOOLCONNECTOR_CLIENT_ID) {
+      if (!prevAccess) {
         return tokenError(c, "invalid_grant");
       }
       // Reuse of an already-rotated refresh token → revoke (401).
       const family = accessTokens.get(prevAccess);
       if (!family) return tokenError(c, "invalid_grant", 401, { error_description: "revoked" });
+      // A refresh token belongs to the client it was issued to.
+      if (family.clientId !== clientId) return tokenError(c, "invalid_grant");
       accessTokens.delete(prevAccess);
       refreshTokens.delete(refreshToken);
       refreshedCount++;
-      return c.json(issueTokenPair(family.scope));
+      return c.json(issueTokenPair(family.scope, clientId));
     }
 
     return tokenError(c, "unsupported_grant_type");
@@ -252,7 +331,24 @@ export interface MockOauthAs {
   baseUrl: string;
   close: () => Promise<void>;
   /** Stand-in for the browser authorization step of the paste-back flow. */
-  issueTestAuthCode(opts: { redirectUri: string; codeChallenge: string; scope?: string }): string;
+  issueTestAuthCode(opts: { redirectUri: string; codeChallenge: string; scope?: string; clientId?: string }): string;
+  /** Accept the connector's metadata-document client id (default on). */
+  setCimdSupported(on: boolean): void;
+  /** Offer RFC 7591 registration (default off). */
+  setRegistrationEnabled(on: boolean): void;
+  /** token_endpoint_auth_methods_supported (default ["none"]). */
+  setTokenAuthMethods(methods: string[]): void;
+  /** Refuse registrations that ask for the device grant. */
+  setRefuseDeviceGrantRegistration(on: boolean): void;
+  /** HTTP status of "authorization_pending" answers (GitHub: 200). */
+  setDevicePendingStatus(status: number): void;
+  /** A client set up by hand at this login server (the user's own app). */
+  addStaticClient(clientId: string, secret?: string, method?: string): void;
+  /** The login server forgets a client (a registration that expired there). */
+  forgetClient(clientId: string): void;
+  registrationCount(): number;
+  lastRegistration(): Record<string, unknown> | null;
+  lastTokenAuth(): { header: string; bodyClientId: string; bodySecret: string } | null;
   /** Approve the pending device grant (user entered the code). */
   approveDeviceGrant(userCode: string): boolean;
   /** Simulate the user rejecting the device grant. */
@@ -285,7 +381,7 @@ export async function startMockOauthAs(port: number): Promise<MockOauthAs> {
         issueTestAuthCode: (opts) => {
           const code = `mockcode_${randomBytes(16).toString("base64url")}`;
           authCodes.set(code, {
-            clientId: TOOLCONNECTOR_CLIENT_ID,
+            clientId: opts.clientId ?? TOOLCONNECTOR_CLIENT_ID,
             redirectUri: opts.redirectUri,
             codeChallenge: opts.codeChallenge,
             scope: opts.scope ?? "",
@@ -328,9 +424,34 @@ export async function startMockOauthAs(port: number): Promise<MockOauthAs> {
         setDevicePollInterval: (ms) => {
           defaultPollIntervalMs = ms;
         },
+        setCimdSupported: (on) => { cimdSupported = on; },
+        setRegistrationEnabled: (on) => { registrationEnabled = on; },
+        setTokenAuthMethods: (methods) => { tokenAuthMethods = methods; },
+        setRefuseDeviceGrantRegistration: (on) => { refuseDeviceGrantRegistration = on; },
+        setDevicePendingStatus: (status) => { devicePendingStatus = status; },
+        addStaticClient: (clientId, secret, method) => {
+          clients.set(clientId, {
+            secret,
+            method: method ?? (secret ? "client_secret_basic" : "none"),
+            grantTypes: ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:device_code"],
+          });
+        },
+        forgetClient: (clientId) => { clients.delete(clientId); },
+        registrationCount: () => registrationCount,
+        lastRegistration: () => lastRegistration,
+        lastTokenAuth: () => lastTokenAuth,
         issuedTokenCount: () => issuedCount,
         refreshedCount: () => refreshedCount,
         reset: () => {
+          clients.clear();
+          cimdSupported = true;
+          registrationEnabled = false;
+          tokenAuthMethods = ["none"];
+          refuseDeviceGrantRegistration = false;
+          devicePendingStatus = 400;
+          registrationCount = 0;
+          lastRegistration = null;
+          lastTokenAuth = null;
           authCodes.clear();
           deviceGrants.clear();
           accessTokens.clear();

@@ -14,6 +14,7 @@
 // label says only whether money is involved.
 // ---------------------------------------------------------------------------
 
+import { summarizeSignals, toolSignals } from "./signals.js";
 import { sanitizeDecided } from "./labeling/types.js";
 import { validCheckedCall, withCheckedCall } from "./checked-call.js";
 
@@ -669,8 +670,11 @@ export function annotateHit<T extends LooseHit>(hit: T): T & { cost: ServerCost;
     const { decided, ...shown } = t;
     // What a real call returned beats what the texts say (checked-call.ts), while it is valid.
     const labels = withCheckedCall(toolCost(t.description, info.cost, info.mixed, decided), toolLogin(t, hit), validCheckedCall(t.checked_call));
-    return { ...shown, ...labels.cost, ...labels.login };
+    // Warning signs (5.9): shown, never used to hide or rank (5.13).
+    const signals = toolSignals(t, hit);
+    return { ...shown, ...labels.cost, ...labels.login, ...(signals.length ? { signals } : {}) };
   });
+  const signalCounts = summarizeSignals(tools);
   // A server-wide statement with no tool list still tells the agent something.
   const summary = tools.length > 0
     ? summarizeCost(tools, info.mixed, info.cost?.payment)
@@ -678,7 +682,7 @@ export function annotateHit<T extends LooseHit>(hit: T): T & { cost: ServerCost;
   const serverLogin = tools.length === 0 ? toolLogin({}, hit).login : undefined;
   const access = summarizeAccess(tools, { cost: summary.cost, login: serverLogin });
   const capabilities = hit.capabilities ? { ...hit.capabilities, ...(rawTools.length ? { tools } : {}) } : hit.capabilities;
-  return { ...hit, capabilities, cost: summary, access };
+  return { ...hit, capabilities, cost: summary, access, ...(Object.keys(signalCounts).length ? { signals: signalCounts } : {}) };
 }
 
 /**
