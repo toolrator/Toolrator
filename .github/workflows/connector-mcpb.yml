@@ -1,0 +1,105 @@
+name: Attach Claude Desktop file to the release
+
+# Builds toolrator.mcpb, the one-file Claude Desktop install of Toolconnector,
+# and attaches it to the toolconnector-v* release it was built from. Claude
+# Desktop runs it with its own Node.js, so people need no Node.js or npx.
+# The file is built from the tagged source with the package's own lockfile
+# (packages/toolconnector/scripts/build-mcpb.mjs).
+#
+# Runs when a release is published. For a release that already exists, run it
+# by hand ("Run workflow") with that release's tag. The connector comes from the
+# tag; the build script comes from the commit this workflow runs on, so a tag made
+# before the script existed can still be built.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. toolconnector-v0.5.6"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: connector-mcpb-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  mcpb:
+    name: Build and attach toolrator.mcpb
+    if: startsWith(github.event.release.tag_name || inputs.tag, 'toolconnector-v')
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Checkout the release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0
+
+      - name: Use the build script from this workflow's commit
+        run: |
+          mkdir -p packages/toolconnector/scripts
+          git show "${GITHUB_SHA}:packages/toolconnector/scripts/build-mcpb.mjs" > packages/toolconnector/scripts/build-mcpb.mjs
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify tag matches package.json version
+        working-directory: packages/toolconnector
+        run: |
+          TAG_VERSION="${TAG#toolconnector-v}"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+            echo "::error::Release tag '${TAG}' does not match packages/toolconnector/package.json version '${PKG_VERSION}'."
+            exit 1
+          fi
+
+      - name: Build the connector
+        working-directory: packages/toolconnector
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build toolrator.mcpb
+        working-directory: packages/toolconnector
+        run: node scripts/build-mcpb.mjs
+
+      - name: Check the file starts and lists its tools
+        working-directory: packages/toolconnector
+        run: |
+          mkdir -p build/check && cd build/check
+          unzip -q ../toolrator.mcpb
+          node -e '
+            const { spawn } = require("node:child_process");
+            const p = spawn(process.execPath, ["dist/index.js"], { env: { ...process.env, TOOLPANEL_DISCOVERY: "off", CONNECTOR_CONFIG_DIR: process.cwd() + "/cfg" } });
+            const meta = { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} };
+            let buf = "";
+            const fail = (m) => { console.error(m); p.kill(); process.exit(1); };
+            setTimeout(() => fail("No tools/list answer within 30 s"), 30000);
+            p.stdout.on("data", (d) => {
+              buf += d;
+              for (const line of buf.split("\n").slice(0, -1)) {
+                const m = JSON.parse(line);
+                if (m.id !== 1) continue;
+                const names = (m.result?.tools ?? []).map((t) => t.name).sort().join(",");
+                if (names !== "manage_auth,mcp_server,search_mcp_ecosystem") fail("Unexpected tools: " + names);
+                console.log("Tools: " + names);
+                p.kill(); process.exit(0);
+              }
+              buf = buf.slice(buf.lastIndexOf("\n") + 1);
+            });
+            p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: { _meta: meta } }) + "\n");
+          '
+
+      - name: Attach to the release
+        working-directory: packages/toolconnector
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" build/toolrator.mcpb --clobber --repo "$GITHUB_REPOSITORY"

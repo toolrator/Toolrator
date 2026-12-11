@@ -18,6 +18,12 @@ The connector exposes three tools: search, calling a server, and sign-in. Search
 
 ## 📦 Installation
 
+**Pick your app:** [toolrator.org/install](https://toolrator.org/install) shows the quickest way for each app.
+
+**Claude Desktop:** download [`toolrator.mcpb`](https://toolrator.org/install/toolrator.mcpb) and open it. Claude installs the connector with its own Node.js, so nothing else is needed. Every `toolconnector-v*` release on GitHub carries this file.
+
+**Any agent that can edit its own settings** (ChatGPT's Codex, Windsurf, Antigravity, Cline, Kilo Code, Codebuff): paste the install prompt from [toolrator.org/install](https://toolrator.org/install).
+
 **One click** (your app asks before it adds anything): [Cursor](https://cursor.com/install-mcp?name=toolrator&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIkB0b29scmF0b3IvdG9vbGNvbm5lY3RvckBsYXRlc3QiXX0%3D) · [VS Code](https://insiders.vscode.dev/redirect/mcp/install?name=toolrator&config=%7B%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40toolrator%2Ftoolconnector%40latest%22%5D%7D) · [VS Code Insiders](https://insiders.vscode.dev/redirect/mcp/install?name=toolrator&config=%7B%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40toolrator%2Ftoolconnector%40latest%22%5D%7D&quality=insiders) · [Kiro](https://kiro.dev/launch/mcp/add?name=toolrator&config=%7B%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40toolrator%2Ftoolconnector%40latest%22%5D%7D). LM Studio and Goose buttons are on [toolrator.org/docs/getting-started](https://toolrator.org/docs/getting-started) (GitHub does not allow links that open an app).
 
 **As a plugin**, from the plugin catalog in this repository:
@@ -26,7 +32,7 @@ The connector exposes three tools: search, calling a server, and sign-in. Search
 |---|---|
 | Claude Code | `/plugin marketplace add toolrator/Toolrator`, then `/plugin install toolrator@toolrator` |
 | GitHub Copilot CLI | `copilot plugin marketplace add toolrator/Toolrator`, then `copilot plugin install toolrator@toolrator` |
-| Codex | `codex plugin marketplace add toolrator/Toolrator`, then install Toolrator from `/plugins` |
+| Codex (CLI and the ChatGPT desktop app) | `codex plugin marketplace add toolrator/Toolrator`, then install Toolrator from `/plugins` |
 | Gemini CLI | `gemini extensions install https://github.com/toolrator/Toolrator` |
 | Codebuff, Freebuff | `/import` if Toolrator is already set up in Claude Code, Codex, Cursor or Antigravity; otherwise add the `mcpServers` block from [Quick Start](#-quick-start--configuration) to `~/.agents/mcp.json` |
 
@@ -228,12 +234,12 @@ Available environment variables:
 - `TOOLCONNECTOR_VERSION`: Connector version reported to MCP clients (default: derived from `package.json`).
 
 ### 💬 Claude Desktop Configuration
-Add the following configuration to your `claude_desktop_config.json`:
+The easiest way is the one-file install: download [`toolrator.mcpb`](https://toolrator.org/install/toolrator.mcpb) and open it. To configure it by hand instead (needs Node.js 20 or newer), add this to your `claude_desktop_config.json`:
 
 ```json
 {
   "mcpServers": {
-    "toolconnector": {
+    "toolrator": {
       "command": "npx",
       "args": [
         "-y",
@@ -438,6 +444,9 @@ A: See [Config directory](#config-directory) — OS-specific paths under `%APPDA
 
 **Q: Does it work with any MCP client?**
 A: Yes — any client that supports stdio MCP servers (Claude Desktop, Cursor, VS Code with GitHub Copilot, custom agents).
+
+**Q: Why isn't Toolrator in the Claude or ChatGPT directory?**
+A: Both directories only list software that connects to servers its publisher owns, or to servers the directory already approved. The connector's job is the opposite: your agent finds and calls servers that other people run. So Toolrator is installed from [toolrator.org/install](https://toolrator.org/install), npm and this repository instead.
 
 **Q: How do I add a custom search backend?**
 A: Add an entry to `search-engines.json` (see [Pluggable Search Engines](#-pluggable-search-engines)) or configure it via toolpanel's admin UI.

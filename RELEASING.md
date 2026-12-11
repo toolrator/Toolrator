@@ -89,8 +89,12 @@ the version from that package's `package.json`.
    `@toolrator/toolconnector@<version>` pin in the root `gemini-extension.json`,
    `plugins/toolrator/.claude-plugin/plugin.json`, `plugins/toolrator/plugin.json`,
    `plugins/toolrator/.mcp.json`, `plugins/toolrator/mcp.json` and `plugins/toolrator/README.md`.
-   Claude's plugin directory accepts only an exact version, never `@latest`. Publish to npm before
+   The exact pin keeps a plugin install on the version it was released with. Publish to npm before
    pushing the new pin, or installs of the plugin fail until the version exists.
+9. **toolconnector only:** check that the "Attach Claude Desktop file to the release" run
+   (`.github/workflows/connector-mcpb.yml`) finished green and the release now lists
+   `toolrator.mcpb`. toolrator.org/install/toolrator.mcpb sends people to the newest one within
+   an hour. If the run failed, fix it and start it again by hand with the release tag.
 
 ## Rules that keep releases safe
 

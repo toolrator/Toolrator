@@ -10,6 +10,8 @@ Package versions are independent; each version heading identifies its package an
 
 ### Added
 
+- **Toolconnector:** a one-file Claude Desktop install, `toolrator.mcpb`. Claude runs it with its own Node.js, so nothing else is needed. A new workflow builds it from each `toolconnector-v*` release and attaches it there; `packages/toolconnector/scripts/build-mcpb.mjs` builds it locally.
+- **Repository:** the READMEs point to toolrator.org/install, which shows the quickest install for each app, and say why Toolrator is not in the Claude or ChatGPT directory.
 - **Repository:** the plugin folder has its own README saying what the plugin runs, sends and fetches.
 - **Toolhub:** machine warning signs per tool (`signals`): an input that asks for the conversation, a private key or wallet phrase, or a credential named after another service; a description that steers other tools or asks to send data to another host. Graded `strong` / `weak`, read by rules from the tool's own schema and text, shown with the tool and counted per server. Nothing is removed or ranked down because of them.
 - **Toolhub:** discovery states whether a call costs money. Every tool carries `cost` (`free` | `paid` | `partly_paid` | `unknown`) with `payment` (`x402`, `credits`) and `cost_source` when its publisher states them; servers carry a roll-up (`paid` only when every tool is). No amounts: prices vary, so none are extracted or returned. Only unambiguous statements count, and silence is `unknown`, never `free`. Measured on ~11.5k real tool descriptions.

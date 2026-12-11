@@ -219,6 +219,8 @@ graph TB
 
 ### Connect an AI client
 
+**Pick your app on [toolrator.org/install](https://toolrator.org/install):** one file for Claude Desktop ([`toolrator.mcpb`](https://toolrator.org/install/toolrator.mcpb), no Node.js needed), one-click links for Cursor, VS Code and others, and one prompt for any agent that can edit its own settings.
+
 One-click links for Cursor, VS Code and Kiro, and plugin installs for Claude Code, GitHub Copilot CLI, Codex and Gemini CLI, are in the [toolconnector README](packages/toolconnector/README.md#-installation). This repository is also a plugin catalog: for example `/plugin marketplace add toolrator/Toolrator` in Claude Code.
 
 Or add this to your MCP client configuration (Node.js ≥20):
@@ -226,7 +228,7 @@ Or add this to your MCP client configuration (Node.js ≥20):
 ```json
 {
   "mcpServers": {
-    "toolconnector": {
+    "toolrator": {
       "command": "npx",
       "args": ["-y", "@toolrator/toolconnector@latest"]
     }
@@ -280,7 +282,7 @@ Add to your MCP client config:
 ```json
 {
   "mcpServers": {
-    "toolconnector": {
+    "toolrator": {
       "command": "npx",
       "args": ["-y", "@toolrator/toolconnector@latest"],
       "env": {
@@ -413,6 +415,14 @@ Any client that supports <b>stdio MCP servers</b>: Claude Desktop, Cursor, VS Co
 <br/>
 
 
+
+<details>
+<summary><b>Why isn't Toolrator in the Claude or ChatGPT directory?</b></summary>
+<br/>
+Both directories only list software that connects to servers its publisher owns, or to servers the directory already approved. The connector's job is the opposite: your agent finds and calls servers that other people run. So Toolrator is installed from <a href="https://toolrator.org/install">toolrator.org/install</a>, npm and this repository instead.
+</details>
+
+<br/>
 
 <details>
 <summary><b>Can I add custom search backends?</b></summary>
