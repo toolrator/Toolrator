@@ -4,7 +4,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "@toolrator/toolconnector@latest"
+        "@toolrator/toolconnector@0.5.6"
       ]
     }
   }

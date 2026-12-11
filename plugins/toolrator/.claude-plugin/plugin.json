@@ -1,5 +1,6 @@
 {
   "name": "toolrator",
+  "version": "0.5.6",
   "displayName": "Toolrator",
   "description": "Your agent finds the right MCP server and calls it directly, without setting it up first.",
   "author": {

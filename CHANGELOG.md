@@ -10,6 +10,7 @@ Package versions are independent; each version heading identifies its package an
 
 ### Added
 
+- **Repository:** the plugin folder has its own README saying what the plugin runs, sends and fetches.
 - **Toolhub:** machine warning signs per tool (`signals`): an input that asks for the conversation, a private key or wallet phrase, or a credential named after another service; a description that steers other tools or asks to send data to another host. Graded `strong` / `weak`, read by rules from the tool's own schema and text, shown with the tool and counted per server. Nothing is removed or ranked down because of them.
 - **Toolhub:** discovery states whether a call costs money. Every tool carries `cost` (`free` | `paid` | `partly_paid` | `unknown`) with `payment` (`x402`, `credits`) and `cost_source` when its publisher states them; servers carry a roll-up (`paid` only when every tool is). No amounts: prices vary, so none are extracted or returned. Only unambiguous statements count, and silence is `unknown`, never `free`. Measured on ~11.5k real tool descriptions.
 - **Toolhub:** `exclude_paid`, `no_login` and `exclude_unhealthy` search filters; identical tool sets listed under several ids are returned once with `also_listed_as`; a failed health check lowers the rank (login status does not).
@@ -35,6 +36,7 @@ Package versions are independent; each version heading identifies its package an
 
 ### Changed
 
+- **Repository:** the plugin starts an exact connector version (`@toolrator/toolconnector@0.5.6`) instead of `@latest`, as Claude's plugin directory requires, and every line-ending rule in `.gitattributes` is LF.
 - **Toolhub:** searches stay fast while the index is updated. Indexing compares each document with its stored copy and writes only what differs; a push split over several `POST /admin/sync` requests (`more: true`, the last one `more: false`) writes its vectors once, at the end. The last request answers after at most `TOOLHUB_SYNC_ANSWER_MS` (150 s) and goes on writing.
 - **Toolhub:** indexing keeps a document's stored vector when the text it was made from is unchanged (`semantic_hash`), so a change of facts such as health or login costs no embedding.
 - **Toolhub:** decision labels are keyed on the tool's content, not its server's name: copies of a server under other names share one answer. Answers stored under the old key are kept.

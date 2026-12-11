@@ -85,8 +85,12 @@ the version from that package's `package.json`.
    toolrator.org`, then `mcp-publisher publish`). The registry checks that the
    npm package carries `"mcpName": "org.toolrator/toolconnector"`, so publish
    to npm first. Check: `https://registry.modelcontextprotocol.io/v0/servers?search=org.toolrator`.
-   Also set `version` in the root `gemini-extension.json` to the new version (Gemini CLI shows it).
-   The plugin files in `plugins/toolrator` run `@latest` and need no change.
+   Also raise the plugin to the new version, in the same commit as the bump: `version` and the
+   `@toolrator/toolconnector@<version>` pin in the root `gemini-extension.json`,
+   `plugins/toolrator/.claude-plugin/plugin.json`, `plugins/toolrator/plugin.json`,
+   `plugins/toolrator/.mcp.json`, `plugins/toolrator/mcp.json` and `plugins/toolrator/README.md`.
+   Claude's plugin directory accepts only an exact version, never `@latest`. Publish to npm before
+   pushing the new pin, or installs of the plugin fail until the version exists.
 
 ## Rules that keep releases safe
 

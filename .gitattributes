@@ -1,5 +1,6 @@
-# Normalize line endings across all text files
-* text=auto
+# Normalize line endings across all text files. Always LF: the Claude plugin directory
+# refuses a line-ending rule that lets installed files differ from what it validated.
+* text=auto eol=lf
 
 # Binary files — never touch
 *.png binary
@@ -22,5 +23,5 @@ package-lock.json text eol=lf
 # Shell scripts are always LF
 *.sh text eol=lf
 
-# PowerShell scripts — CRLF on Windows, LF elsewhere
-*.ps1 text eol=crlf
+# PowerShell scripts are LF too (PowerShell reads LF fine)
+*.ps1 text eol=lf
