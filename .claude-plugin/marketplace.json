@@ -1,0 +1,17 @@
+{
+  "name": "toolrator",
+  "description": "Toolrator for AI agents: find MCP servers and call them directly.",
+  "owner": {
+    "name": "Toolrator",
+    "url": "https://toolrator.org"
+  },
+  "plugins": [
+    {
+      "name": "toolrator",
+      "source": "./plugins/toolrator",
+      "description": "Your agent finds the right MCP server and calls it directly, without setting it up first.",
+      "category": "developer-tools",
+      "homepage": "https://toolrator.org"
+    }
+  ]
+}

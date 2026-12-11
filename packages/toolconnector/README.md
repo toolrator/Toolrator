@@ -18,7 +18,19 @@ The connector exposes three tools: search, calling a server, and sign-in. Search
 
 ## 📦 Installation
 
-This package is published publicly on the NPM registry. You can run it instantly using `npx`:
+**One click** (your app asks before it adds anything): [Cursor](https://cursor.com/install-mcp?name=toolrator&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIkB0b29scmF0b3IvdG9vbGNvbm5lY3RvckBsYXRlc3QiXX0%3D) · [VS Code](https://insiders.vscode.dev/redirect/mcp/install?name=toolrator&config=%7B%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40toolrator%2Ftoolconnector%40latest%22%5D%7D) · [VS Code Insiders](https://insiders.vscode.dev/redirect/mcp/install?name=toolrator&config=%7B%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40toolrator%2Ftoolconnector%40latest%22%5D%7D&quality=insiders) · [Kiro](https://kiro.dev/launch/mcp/add?name=toolrator&config=%7B%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40toolrator%2Ftoolconnector%40latest%22%5D%7D). LM Studio and Goose buttons are on [toolrator.org/docs/getting-started](https://toolrator.org/docs/getting-started) (GitHub does not allow links that open an app).
+
+**As a plugin**, from the plugin catalog in this repository:
+
+| App | Install |
+|---|---|
+| Claude Code | `/plugin marketplace add toolrator/Toolrator`, then `/plugin install toolrator@toolrator` |
+| GitHub Copilot CLI | `copilot plugin marketplace add toolrator/Toolrator`, then `copilot plugin install toolrator@toolrator` |
+| Codex | `codex plugin marketplace add toolrator/Toolrator`, then install Toolrator from `/plugins` |
+| Gemini CLI | `gemini extensions install https://github.com/toolrator/Toolrator` |
+| Codebuff, Freebuff | `/import` if Toolrator is already set up in Claude Code, Codex, Cursor or Antigravity; otherwise add the `mcpServers` block from [Quick Start](#-quick-start--configuration) to `~/.agents/mcp.json` |
+
+**By hand:** this package is published publicly on the NPM registry. You can run it instantly using `npx`:
 
 ```bash
 npx -y @toolrator/toolconnector@latest

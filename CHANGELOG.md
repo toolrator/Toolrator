@@ -35,6 +35,7 @@ Package versions are independent; each version heading identifies its package an
 
 ### Changed
 
+- **Toolhub:** searches stay fast while the index is updated. Indexing compares each document with its stored copy and writes only what differs; a push split over several `POST /admin/sync` requests (`more: true`, the last one `more: false`) writes its vectors once, at the end. The last request answers after at most `TOOLHUB_SYNC_ANSWER_MS` (150 s) and goes on writing.
 - **Toolhub:** indexing keeps a document's stored vector when the text it was made from is unchanged (`semantic_hash`), so a change of facts such as health or login costs no embedding.
 - **Toolhub:** decision labels are keyed on the tool's content, not its server's name: copies of a server under other names share one answer. Answers stored under the old key are kept.
 - **Toolhub:** the decision model's "busy" answers (HTTP 503, 529) are waited out and retried like a rate limit (HTTP 429).
@@ -43,6 +44,16 @@ Package versions are independent; each version heading identifies its package an
 - Baseline-update workflows check out `main` and rebase before pushing their generated changes.
 - Toolhub bounds search/cache work and concurrent index mutations, improves service-name matching, and isolates custom catalogs' tool indexes and embedding metadata.
 - Contributor setup commands, branch links, and user-facing npm commands now use the current public layout and `@latest` where appropriate.
+
+## [`@toolrator/toolconnector` 0.5.6](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.5.6) - 2026-12-11
+
+Apps show a readable name for each connector tool and can tell which ones only read. Install it from your app's plugin list or with one click.
+
+### Added
+
+- **Toolconnector:** listed in the official MCP Registry as `org.toolrator/toolconnector` (`server.json` in the package folder).
+- **Toolconnector:** every tool has a `title` and MCP tool annotations (`readOnlyHint`, `destructiveHint`, `openWorldHint`), so apps can show a readable name and ask before risky calls. `mcp_server` is marked as possibly destructive, because it can call any tool of any server.
+- **Repository:** plugin catalogs for Claude Code and GitHub Copilot CLI (`.claude-plugin/marketplace.json`), Codex (`.agents/plugins/marketplace.json`) and Gemini CLI (`gemini-extension.json`), with the plugin in `plugins/toolrator`. The toolconnector README lists one-click install links and the plugin commands.
 
 ## [`@toolrator/toolconnector` 0.5.5](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.5.5) - 2026-12-10
 

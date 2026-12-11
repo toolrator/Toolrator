@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "toolrator": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@toolrator/toolconnector@latest"
+      ]
+    }
+  }
+}

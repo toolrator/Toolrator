@@ -269,6 +269,8 @@ export function createApp(
   const admin = new Hono();
   admin.use("*", adminAuth(config));
   let mutationActive = false;
+  /** Set by a request that answered before its work was done; never rejects. */
+  let unfinished: Promise<void> | null = null;
   admin.use("*", async (c, next) => {
     if (c.req.method === "GET") return next();
     // A timed-out caller does not stop ONNX/Meili work. Reject another writer
@@ -278,7 +280,14 @@ export function createApp(
       return c.json({ error: "index_busy" }, 503);
     }
     mutationActive = true;
-    try { await next(); } finally { mutationActive = false; }
+    try {
+      await next();
+    } finally {
+      const rest = unfinished;
+      unfinished = null;
+      if (rest) void rest.then(() => { mutationActive = false; });
+      else mutationActive = false;
+    }
   });
 
   /**
@@ -342,7 +351,17 @@ export function createApp(
   /**
    * POST /admin/sync
    * Incremental sync: upsert changed servers and delete removed ones.
-   * Body: { upsert: [documents...], delete: [mcp_name...] }
+   * Body: { upsert: [documents...], delete: [mcp_name...], more?: boolean }
+   *
+   * A push split over several requests sends `more: true` in all but the
+   * last one: servers whose vectors change are then held back (counted in
+   * the answer's `pending`) and written together by the first request
+   * without it, which may carry no documents (`more: false`).
+   *
+   * With `more: false`, work that takes longer than TOOLHUB_SYNC_ANSWER_MS
+   * goes on after a 202 answer with `unfinished: true`; writes sent meanwhile
+   * get 503 index_busy. The caller need not ask again: a document that did
+   * not land keeps its old updated_at, so the next diff finds it.
    */
   admin.post("/sync", async (c) => {
     let body: unknown;
@@ -358,32 +377,38 @@ export function createApp(
       ? record.delete.filter((n: unknown): n is string => typeof n === "string" && n.trim() !== "")
       : [];
 
-    if (upsert.length === 0 && deleteNames.length === 0) {
+    const more = record.more === true;
+    if (upsert.length === 0 && deleteNames.length === 0 && record.more !== false) {
       return c.json({ error: "nothing to sync (provide upsert and/or delete)" }, 400);
     }
 
-    let result: Awaited<ReturnType<typeof service.indexer.indexBatch>>;
-    try {
-      result = await service.indexer.indexBatch(upsert, true);
-    } catch (err) {
-      service.clearCache(); // partial writes are possible
-      throw err;
-    }
-    const deleted: string[] = [];
-    for (const name of deleteNames) {
+    const work = (async () => {
       try {
-        await service.indexer.remove(name.trim());
-        deleted.push(name.trim());
-      } catch (err) {
-        console.warn(`[admin/sync] Failed to delete "${name}":`, err);
+        const result = await service.indexer.indexBatch(upsert, true, { more });
+        const deleted: string[] = [];
+        for (const name of deleteNames) {
+          try {
+            await service.indexer.remove(name.trim());
+            deleted.push(name.trim());
+          } catch (err) {
+            console.warn(`[admin/sync] Failed to delete "${name}":`, err);
+          }
+        }
+        return { success: true, ...result, deleted };
+      } finally {
+        service.clearCache(); // also after a failure: partial writes are possible
       }
-    }
-    service.clearCache();
-    return c.json({
-      success: true,
-      ...result,
-      deleted,
-    });
+    })();
+    if (record.more !== false) return c.json(await work);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), config.syncAnswerMs); });
+    const answer = await Promise.race([work, late]).finally(() => clearTimeout(timer));
+    if (answer) return c.json(answer);
+    unfinished = work.then(
+      (result) => console.log(`[admin/sync] Finished after the answer: ${result.indexed} indexed, ${result.deleted.length} deleted`),
+      (err) => console.error("[admin/sync] Failed after the answer; the next sync sends these documents again:", err),
+    );
+    return c.json({ success: true, unfinished: true, indexed: 0, skipped: 0 }, 202);
   });
 
   /**

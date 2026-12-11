@@ -513,6 +513,9 @@ export function registerAllTools(
   let searchTool = server.registerTool(
     "search_mcp_ecosystem",
     {
+      title: "Search MCP servers",
+      // Asks the configured search engine only; changes nothing.
+      annotations: { title: "Search MCP servers", readOnlyHint: true, openWorldHint: false },
       description: describeSearchMcpEcosystem(stateManager.getState(), registry),
       inputSchema: advertised(buildSearchSchema(engineIds)),
     },
@@ -770,6 +773,9 @@ export function registerAllTools(
   const mcpServerTool = server.registerTool(
     "mcp_server",
     {
+      title: "Call an MCP server",
+      // Can call any tool of any server, write tools included: honest worst case.
+      annotations: { title: "Call an MCP server", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
       description: describeMcpServer(stateManager.getState()),
       inputSchema: advertised(mcpServerSchema),
     },
@@ -1287,6 +1293,9 @@ export function registerAllTools(
   const authTool = server.registerTool(
     "manage_auth",
     {
+      title: "Sign in to a server",
+      // Login, status, logout and the data-sharing answer. Logout removes a saved sign-in, which a new login restores.
+      annotations: { title: "Sign in to a server", readOnlyHint: false, destructiveHint: false, openWorldHint: true },
       description: describeManageAuth(stateManager.getState(), searchConfigState),
       // Strict like the other tools: unknown or misplaced fields are named, not dropped.
       inputSchema: advertised(manageAuthSchema),

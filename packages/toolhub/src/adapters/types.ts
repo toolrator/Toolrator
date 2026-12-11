@@ -536,6 +536,14 @@ export interface SearchAdapter {
   /** The same for the tool documents of these servers, keyed by tool document id. */
   readToolEmbeddings?(serverNames: string[]): Promise<Map<string, StoredEmbedding>>;
 
+  /**
+   * Change only these fields of stored documents (`ref`: a server's mcp_name,
+   * a tool's document id). Every other field and the vector stay as they are,
+   * which spares the backend the rework of its vector index (write-plan.ts).
+   * Optional: without it documents are always written whole.
+   */
+  patchDocuments?(kind: "servers" | "tools", patches: DocumentPatch[]): Promise<void>;
+
   // -------------------------------------------------------------------------
   // Tool index (D7 parent-child model) — optional capabilities
   // -------------------------------------------------------------------------
@@ -603,6 +611,14 @@ export interface StoredEmbedding {
   semantic_hash?: string;
   semantic_text?: string;
   vector: number[] | null;
+  /** The whole stored document except its vector; absent when the adapter does not read it. */
+  fields?: Record<string, unknown>;
+}
+
+/** New values for some fields of one stored document (see SearchAdapter.patchDocuments). */
+export interface DocumentPatch {
+  ref: string;
+  fields: Record<string, unknown>;
 }
 
 export interface EmbeddingMeta {

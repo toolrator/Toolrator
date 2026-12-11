@@ -1,0 +1,20 @@
+{
+  "name": "toolrator",
+  "interface": {
+    "displayName": "Toolrator"
+  },
+  "plugins": [
+    {
+      "name": "toolrator",
+      "source": {
+        "source": "local",
+        "path": "./plugins/toolrator"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

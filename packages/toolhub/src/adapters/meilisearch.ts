@@ -23,6 +23,7 @@ import type {
   IndexListEntry,
   LabelStore,
   BackfillLease,
+  DocumentPatch,
   LabelToolDoc,
   SearchAdapter,
   SearchDocument,
@@ -471,25 +472,37 @@ export class MeiliSearchAdapter implements SearchAdapter, LabelStore {
     const CHUNK_SIZE = 500;
     for (let i = 0; i < normalized.length; i += CHUNK_SIZE) {
       const chunk = normalized.slice(i, i + CHUNK_SIZE);
-      await this.upsertChunkWithRetry(index, chunk, "index servers");
+      await this.submitWithRetry(() => index.addDocuments(withVectorOptOut(chunk)), "index servers");
+    }
+  }
+
+  async patchDocuments(kind: "servers" | "tools", patches: DocumentPatch[]): Promise<void> {
+    const index: Index<any> = this.adminClient.index(kind === "servers" ? this.indexName : this.toolIndexName);
+    const documents = patches.map(({ ref, fields }) => ({ ...fields, id: kind === "servers" ? encodeDocumentId(ref) : ref }));
+    const CHUNK_SIZE = 500;
+    for (let i = 0; i < documents.length; i += CHUNK_SIZE) {
+      const chunk = documents.slice(i, i + CHUNK_SIZE);
+      // updateDocuments merges fields into the stored document (addDocuments
+      // would replace it). No _vectors, and no opt-out either: that would
+      // delete the stored vector.
+      await this.submitWithRetry(() => index.updateDocuments(chunk), `patch ${kind}`);
     }
   }
 
   /**
-   * Submit one upsert chunk and wait for its task, retrying transient
+   * Submit one chunk of writes and wait for its task, retrying transient
    * failures (prod: 408 Request Timeout storms when dumps and indexing
-   * overlap). Upserts are idempotent, so re-submitting a chunk whose wait
-   * failed can neither duplicate nor lose documents.
+   * overlap). These writes are idempotent, so re-submitting a chunk whose
+   * wait failed can neither duplicate nor lose documents.
    */
-  private async upsertChunkWithRetry<T extends Record<string, any>>(
-    index: Index<T>,
-    chunk: T[],
+  private async submitWithRetry(
+    submit: () => Promise<{ taskUid: number }>,
     action: string,
     attempts = 3,
   ): Promise<void> {
     for (let attempt = 1; ; attempt++) {
       try {
-        const task = await index.addDocuments(withVectorOptOut(chunk));
+        const task = await submit();
         await this.waitForSuccess(task.taskUid, action);
         return;
       } catch (err) {
@@ -602,7 +615,7 @@ export class MeiliSearchAdapter implements SearchAdapter, LabelStore {
     const CHUNK_SIZE = 500;
     for (let i = 0; i < documents.length; i += CHUNK_SIZE) {
       const chunk = documents.slice(i, i + CHUNK_SIZE);
-      await this.upsertChunkWithRetry(index, chunk, "index tools");
+      await this.submitWithRetry(() => index.addDocuments(withVectorOptOut(chunk)), "index tools");
     }
   }
 
@@ -977,13 +990,12 @@ export class MeiliSearchAdapter implements SearchAdapter, LabelStore {
   async readServerEmbeddings(mcpNames: string[]): Promise<Map<string, StoredEmbedding>> {
     const out = new Map<string, StoredEmbedding>();
     const uid = encodeURIComponent(this.indexName);
-    const fields = "id,mcp_name,semantic_hash,semantic_text,_vectors";
     // One small GET per document (the server index has no filter on its key);
     // eight at a time keeps a 50-document sync batch well under a second.
     for (let i = 0; i < mcpNames.length; i += 8) {
       await Promise.all(mcpNames.slice(i, i + 8).map(async (name) => {
         const id = encodeURIComponent(encodeDocumentId(name));
-        const res = await fetch(`${this.host}/indexes/${uid}/documents/${id}?retrieveVectors=true&fields=${fields}`, {
+        const res = await fetch(`${this.host}/indexes/${uid}/documents/${id}?retrieveVectors=true`, {
           headers: this.adminKey ? { Authorization: `Bearer ${this.adminKey}` } : {},
           signal: AbortSignal.timeout(15_000),
         });
@@ -1009,7 +1021,6 @@ export class MeiliSearchAdapter implements SearchAdapter, LabelStore {
           headers: { "Content-Type": "application/json", ...(this.adminKey ? { Authorization: `Bearer ${this.adminKey}` } : {}) },
           body: JSON.stringify({
             filter: `server_mcp_name IN [${values.join(", ")}]`,
-            fields: ["id", "semantic_hash", "semantic_text", "_vectors"],
             retrieveVectors: true,
             limit: VECTOR_PAGE_SIZE,
             offset,
@@ -1239,7 +1250,8 @@ const VECTOR_PAGE_SIZE = 500;
 
 /** A stored document as returned with retrieveVectors=true ({ embeddings: [[...]] } or a bare array). */
 function storedEmbeddingOf(doc: Record<string, unknown>): StoredEmbedding {
-  const raw = (doc._vectors as { default?: unknown } | undefined)?.default;
+  const { _vectors, ...fields } = doc;
+  const raw = (_vectors as { default?: unknown } | undefined)?.default;
   const emb = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as { embeddings?: unknown }).embeddings : raw;
   let vector: number[] | null = null;
   if (Array.isArray(emb) && Array.isArray(emb[0])) vector = emb[0] as number[];
@@ -1248,5 +1260,6 @@ function storedEmbeddingOf(doc: Record<string, unknown>): StoredEmbedding {
     semantic_hash: typeof doc.semantic_hash === "string" ? doc.semantic_hash : undefined,
     semantic_text: typeof doc.semantic_text === "string" ? doc.semantic_text : undefined,
     vector: vector && vector.length > 0 ? vector : null,
+    fields,
   };
 }

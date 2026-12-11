@@ -124,6 +124,13 @@ export interface SearchEngineConfig {
    */
   semanticBudgetMs: number;
 
+  /**
+   * How long the last request of a push (POST /admin/sync, `more: false`)
+   * lets its caller wait (ms). Work that takes longer goes on after the
+   * answer (HTTP 202, `unfinished: true`).
+   */
+  syncAnswerMs: number;
+
   /** RRF k constant. */
   rrfK: number;
   /** Multiplicative ranking bonus for verified publishers (0 = disabled). */
@@ -201,6 +208,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     // Leaves room for the lexical fallback inside a caller's own timeout
     // (the hosted site gives search 5–8 s).
     semanticBudgetMs: readInt(env, "TOOLHUB_SEMANTIC_BUDGET_MS", 2000),
+    // Below the 180 s the hosted site waits.
+    syncAnswerMs: readInt(env, "TOOLHUB_SYNC_ANSWER_MS", 150_000),
     rrfK: readInt(env, "TOOLHUB_RRF_K", 30),
     // Kept small on purpose: RRF scores are nearly flat across ranks, so a
     // large multiplier would let a weakly-matching verified hit climb ~20

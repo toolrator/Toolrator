@@ -22,6 +22,7 @@
   <p>
     <a href="https://www.npmjs.com/package/@toolrator/toolconnector"><img src="https://img.shields.io/npm/v/@toolrator/toolconnector?style=flat-square&logo=npm&label=toolconnector" alt="npm toolconnector" /></a>
     <a href="https://www.npmjs.com/package/@toolrator/toolpanel"><img src="https://img.shields.io/npm/v/@toolrator/toolpanel?style=flat-square&logo=npm&label=toolpanel" alt="npm toolpanel" /></a>
+    <a href="https://glama.ai/mcp/servers/toolrator/Toolrator"><img src="https://glama.ai/mcp/servers/toolrator/Toolrator/badges/score.svg" alt="Toolrator MCP server on Glama" height="20" /></a>
   </p>
 
   <!-- CI Badges -->
@@ -218,7 +219,9 @@ graph TB
 
 ### Connect an AI client
 
-Add this to your MCP client configuration (Node.js ≥20):
+One-click links for Cursor, VS Code and Kiro, and plugin installs for Claude Code, GitHub Copilot CLI, Codex and Gemini CLI, are in the [toolconnector README](packages/toolconnector/README.md#-installation). This repository is also a plugin catalog: for example `/plugin marketplace add toolrator/Toolrator` in Claude Code.
+
+Or add this to your MCP client configuration (Node.js ≥20):
 
 ```json
 {

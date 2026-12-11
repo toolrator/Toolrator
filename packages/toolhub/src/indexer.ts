@@ -19,6 +19,7 @@ import { sanitizeCheckedCall } from "./checked-call.js";
 import { createHash } from "node:crypto";
 import { LRUCache } from "lru-cache";
 import type { SearchAdapter, SearchDocument, StoredEmbedding, ToolDocument, UrlVariable } from "./adapters/types.js";
+import { planWrite, type WritePlan } from "./write-plan.js";
 import type { EmbeddingProvider } from "./embedder.js";
 import {
   buildToolDocuments,
@@ -184,6 +185,37 @@ export interface IndexBatchResult {
    * from did not change (servers + tools). Only the rest was embedded.
    */
   vectorsReused?: number;
+  /**
+   * Servers of this push that are prepared but not written yet, because more
+   * requests follow (IndexBatchOptions.more). The push's last request writes them.
+   */
+  pending?: number;
+}
+
+export interface IndexBatchOptions {
+  /**
+   * More requests of the same push follow. Servers that need the vector index
+   * reworked (a new or changed text, a removed tool) are then held in memory
+   * and written together by the first request without `more`: that rework
+   * costs the backend about the same for one server as for hundreds
+   * (write-plan.ts). All others are written right away. Held servers are not
+   * lost for good when this process ends first: their updated_at in the index
+   * is still the old one, so the next diff sends them again.
+   */
+  more?: boolean;
+}
+
+/** Documents held for the end of a push before they are written early (bounds memory). */
+const MAX_HELD_DOCUMENTS = 2_000;
+
+/** One server's share of a write: its own document, its tools, and the tools it no longer has. */
+interface PreparedServer {
+  doc: SearchDocument;
+  plan: WritePlan;
+  tools: Array<{ doc: ToolDocument; plan: WritePlan }>;
+  staleTools: string[];
+  /** Writing it makes the backend rework its vector index. */
+  needsVectors: boolean;
 }
 
 export interface IndexerOptions {
@@ -214,6 +246,8 @@ export class Indexer {
     maxSize: 32 * 1024 * 1024,
     sizeCalculation: (vector) => vector.length * 8,
   });
+  /** Servers of a running push that wait for its last request, by mcp_name (IndexBatchOptions.more). */
+  private readonly held = new Map<string, PreparedServer>();
 
   constructor(
     adapter: SearchAdapter,
@@ -262,20 +296,58 @@ export class Indexer {
    * Invalid documents are skipped with a warning. Semantic texts are built,
    * embedded in one batched call, and — when the tool index is enabled —
    * each upserted server's tool documents are rebuilt from its capabilities.
+   * Only what differs from the stored copies is written (write-plan.ts).
    */
-  async indexBatch(rawDocuments: unknown[], rebuildTools = true): Promise<IndexBatchResult> {
+  async indexBatch(rawDocuments: unknown[], rebuildTools = true, options: IndexBatchOptions = {}): Promise<IndexBatchResult> {
     const { valid, skipped } = this.validateAll(rawDocuments);
-    if (valid.length === 0) {
+    if (valid.length === 0 && (options.more || this.held.size === 0)) {
       this.logger.warn("[indexer] No valid documents in batch, skipping");
       return { indexed: 0, indexedWithoutVector: 0, skipped, toolsIndexed: 0 };
     }
 
+    const { servers, indexedWithoutVector, vectorsReused } = await this.prepare(valid, rebuildTools);
+
+    // A newer version of a held server replaces it.
+    for (const server of servers) this.held.delete(server.doc.mcp_name);
+    const hold = options.more === true && !!this.adapter.patchDocuments;
+    let now = servers;
+    if (hold) {
+      now = servers.filter((server) => !server.needsVectors);
+      for (const server of servers) if (server.needsVectors) this.held.set(server.doc.mcp_name, server);
+    }
+    if (!hold || this.heldDocuments() > MAX_HELD_DOCUMENTS) {
+      now = [...now, ...this.held.values()];
+      this.held.clear();
+    }
+    await this.write(now);
+
+    const tools = now.flatMap((server) => server.tools);
+    const unchanged = tools.filter((tool) => tool.plan.kind === "unchanged").length;
+    this.logger.info(
+      `[indexer] Indexed ${now.length} documents (${skipped} skipped, ${indexedWithoutVector} without vector, ` +
+        `${tools.length} tools of which ${unchanged} unchanged, ${vectorsReused} vectors kept, ${this.held.size} servers held back)`
+    );
+    return { indexed: now.length, indexedWithoutVector, skipped, toolsIndexed: tools.length, vectorsReused, pending: this.held.size };
+  }
+
+  private heldDocuments(): number {
+    let count = 0;
+    for (const server of this.held.values()) count += 1 + server.tools.length;
+    return count;
+  }
+
+  /** Label, embed and compare: everything a write needs, without writing. */
+  private async prepare(
+    valid: SearchDocument[],
+    rebuildTools: boolean,
+  ): Promise<{ servers: PreparedServer[]; indexedWithoutVector: number; vectorsReused: number }> {
+    if (valid.length === 0) return { servers: [], indexedWithoutVector: 0, vectorsReused: 0 };
     await this.labelDocuments(valid, false);
 
     // Facts (health, login, labels, popularity) change far more often than
     // the text a vector is made from: keep the stored vector of every
     // document whose embedding input is unchanged and embed only the rest.
-    const reusedServers = await this.reuseStoredVectors(
+    const { reused: reusedServers, stored } = await this.reuseStoredVectors(
       valid.map((doc) => ({ key: doc.mcp_name, doc })),
       (names) => this.adapter.readServerEmbeddings?.(names),
       valid.map((doc) => doc.mcp_name),
@@ -303,21 +375,69 @@ export class Indexer {
       }
     }
 
-    await this.adapter.index(valid.map((doc) => this.withBoundedCapabilities(doc)));
-
-    let toolsIndexed = 0;
-    let toolVectorsReused = 0;
+    const servers = valid.map((doc): PreparedServer => {
+      const bounded = this.withBoundedCapabilities(doc);
+      const planned = this.planDocument(bounded, stored.get(doc.mcp_name), reusedServers.has(doc));
+      return { doc: bounded, ...planned, tools: [], staleTools: [] };
+    });
+    let vectorsReused = reusedServers.size;
     if (rebuildTools && this.adapter.toolIndexEnabled) {
       // Tool documents are built from the FULL capabilities, so trimming the
       // server copy above never costs a server any of its searchable tools.
-      ({ toolsIndexed, vectorsReused: toolVectorsReused } = await this.rebuildToolsForServers(valid));
+      vectorsReused += await this.prepareTools(valid, servers);
     }
+    return { servers, indexedWithoutVector, vectorsReused };
+  }
 
-    const vectorsReused = reusedServers.size + toolVectorsReused;
-    this.logger.info(
-      `[indexer] Indexed ${valid.length} documents (${skipped} skipped, ${indexedWithoutVector} without vector, ${toolsIndexed} tools, ${vectorsReused} vectors kept)`
-    );
-    return { indexed: valid.length, indexedWithoutVector, skipped, toolsIndexed, vectorsReused };
+  /** What to write for one document, and whether that touches the vector index. */
+  private planDocument(
+    doc: SearchDocument | ToolDocument,
+    stored: StoredEmbedding | undefined,
+    vectorReused: boolean,
+  ): { plan: WritePlan; needsVectors: boolean } {
+    if (!this.adapter.patchDocuments) return { plan: { kind: "replace" }, needsVectors: true };
+    const vectorCurrent = vectorReused || (!doc._vectors && !!stored && !stored.vector);
+    const plan = planWrite(doc, stored?.fields, vectorCurrent);
+    return { plan, needsVectors: plan.kind === "replace" && (!!doc._vectors || !!stored?.vector) };
+  }
+
+  /**
+   * Write prepared servers: the tools first, the server document last. Its
+   * updated_at is what the next diff compares, so a write that fails half-way
+   * leaves the old one and the server is sent again.
+   */
+  private async write(servers: PreparedServer[]): Promise<void> {
+    await this.writeDocuments("tools", servers.flatMap((server) => server.tools));
+    // Upsert first, then delete only the tools that are gone. Tool ids are
+    // deterministic (server + tool name), so the upsert overwrites the
+    // current tools in place. Deleting first left a server with no tools in
+    // the index whenever the upsert failed (and between the two tasks).
+    const stale = servers.flatMap((server) => server.staleTools);
+    if (stale.length > 0) await this.adapter.deleteTools(stale);
+    await this.writeDocuments("servers", servers);
+  }
+
+  private async writeDocuments(kind: "servers" | "tools", items: Array<{ doc: SearchDocument | ToolDocument; plan: WritePlan }>): Promise<void> {
+    const whole = items.filter((item) => item.plan.kind === "replace").map((item) => item.doc);
+    const patched: typeof whole = [];
+    const patches: Array<{ ref: string; fields: Record<string, unknown> }> = [];
+    for (const { doc, plan } of items) {
+      if (plan.kind !== "patch") continue;
+      patches.push({ ref: kind === "servers" ? (doc as SearchDocument).mcp_name : (doc as ToolDocument).id, fields: plan.fields });
+      patched.push(doc);
+    }
+    if (patches.length > 0) {
+      try {
+        await this.adapter.patchDocuments!(kind, patches);
+      } catch (err) {
+        // For example a document that disappeared meanwhile: whole writes do not depend on a stored copy.
+        this.logger.warn(`[indexer] Could not change ${patches.length} ${kind} in place, writing them whole: ${(err as Error)?.message ?? err}`);
+        whole.push(...patched);
+      }
+    }
+    if (whole.length === 0) return;
+    if (kind === "servers") await this.adapter.index(whole as SearchDocument[]);
+    else await this.adapter.indexTools(whole as ToolDocument[]);
   }
 
   /**
@@ -344,30 +464,31 @@ export class Indexer {
 
   /**
    * Sets semantic_hash on every item and returns the items whose stored
-   * vector can be kept. Never throws: when the stored state cannot be read,
-   * everything is embedded as before.
+   * vector can be kept, along with the stored copies. Never throws: when the
+   * stored state cannot be read, everything is embedded as before.
    */
   private async reuseStoredVectors<T extends SearchDocument | ToolDocument>(
     items: Array<{ key: string; doc: T }>,
     read: (refs: string[]) => Promise<Map<string, StoredEmbedding>> | undefined,
     refs: string[],
-  ): Promise<Map<T, number[]>> {
+  ): Promise<{ reused: Map<T, number[]>; stored: Map<string, StoredEmbedding> }> {
+    const none = new Map<string, StoredEmbedding>();
     const reused = new Map<T, number[]>();
     for (const { doc } of items) doc.semantic_hash = this.semanticHash(doc.semantic_text ?? "");
-    if (items.length === 0 || this.embedder.provider === "null") return reused;
+    if (items.length === 0 || this.embedder.provider === "null") return { reused, stored: none };
     let stored: Map<string, StoredEmbedding> | undefined;
     try {
       stored = await read(refs);
     } catch (err) {
       this.logger.warn(`[indexer] Could not read stored vectors, embedding again: ${(err as Error)?.message ?? err}`);
-      return reused;
+      return { reused, stored: none };
     }
-    if (!stored) return reused;
+    if (!stored) return { reused, stored: none };
     for (const { key, doc } of items) {
       const vector = this.reusableVector(stored.get(key), doc.semantic_text ?? "", doc.semantic_hash!);
       if (vector) reused.set(doc, vector);
     }
-    return reused;
+    return { reused, stored };
   }
 
   /**
@@ -381,23 +502,9 @@ export class Indexer {
     }
 
     doc.semantic_text = this.buildSemanticText(doc);
-    await this.labelDocuments([doc], false);
-    const kept = await this.reuseStoredVectors(
-      [{ key: doc.mcp_name, doc }],
-      (names) => this.adapter.readServerEmbeddings?.(names),
-      [doc.mcp_name],
-    );
-    const vector = kept.get(doc) ?? (await this.embedTexts([doc.semantic_text], "document"))[0];
-    if (vector) {
-      doc._vectors = { default: vector };
-      doc.has_vector = true;
-    }
-    doc.content_hash = computeContentHash(doc);
-
-    await this.adapter.index([this.withBoundedCapabilities(doc)]);
-    if (this.adapter.toolIndexEnabled) {
-      await this.rebuildToolsForServers([doc]);
-    }
+    const { servers } = await this.prepare([doc], true);
+    this.held.delete(doc.mcp_name);
+    await this.write(servers);
     return doc;
   }
 
@@ -409,6 +516,7 @@ export class Indexer {
     if (!MCP_NAME_REGEXP.test(normalized)) {
       throw new Error(`Invalid mcp_name: "${mcpName}"`);
     }
+    this.held.delete(normalized);
     if (this.adapter.toolIndexEnabled) {
       await this.adapter.removeToolsByServer(normalized);
     }
@@ -419,8 +527,8 @@ export class Indexer {
   /**
    * Full reindex: prepare every document, then replace both indexes.
    *
-   * Unlike the incremental path (indexBatch → rebuildToolsForServers, which
-   * must remove+rebuild per server because the tool index is shared), a full
+   * Unlike the incremental path (indexBatch, which compares with the stored
+   * documents because the tool index is shared), a full
    * reindex builds a fresh tool index, so all tool documents are
    * built from the fresh batch in ONE batched embed + ONE bulk add. This is
    * what makes reindexing a real catalog (hundreds of servers, thousands of
@@ -484,6 +592,7 @@ export class Indexer {
       }
     }
 
+    this.held.clear();
     await this.adapter.replaceAll(valid.map((doc) => this.withBoundedCapabilities(doc)), docs);
 
     this.logger.info(
@@ -554,13 +663,15 @@ export class Indexer {
   }
 
   /**
-   * Rebuilds tool documents for the given server documents from their
-   * capabilities (all tool texts embedded in one batched call): upserts the
-   * current tools, then deletes the tools the servers no longer have.
+   * Builds the tool documents of the given server documents from their
+   * capabilities (all tool texts embedded in one batched call) and adds to
+   * each prepared server (same order) what to write and which of its stored
+   * tools are gone. Returns the number of vectors kept.
    */
-  private async rebuildToolsForServers(servers: SearchDocument[]): Promise<{ toolsIndexed: number; vectorsReused: number }> {
-    const perServer = servers.map((server) => ({
+  private async prepareTools(servers: SearchDocument[], prepared: PreparedServer[]): Promise<number> {
+    const perServer = servers.map((server, i) => ({
       server,
+      prepared: prepared[i],
       docs: buildToolDocumentsForServer(server, this.toolBuildOptions),
     }));
     const allDocs = perServer.flatMap((entry) => entry.docs);
@@ -570,7 +681,7 @@ export class Indexer {
     const embedTargets = pickEmbeddedDocs(allDocs, this.toolBuildOptions.maxToolsEmbedded);
     for (const doc of allDocs) doc.semantic_hash = this.semanticHash(doc.semantic_text ?? "");
     // An unchanged tool text keeps its stored vector (see indexBatch).
-    const reused = await this.reuseStoredVectors(
+    const { reused, stored } = await this.reuseStoredVectors(
       embedTargets.map((doc) => ({ key: doc.id, doc })),
       (names) => this.adapter.readToolEmbeddings?.(names),
       perServer.filter((entry) => entry.docs.length > 0).map((entry) => entry.server.mcp_name),
@@ -588,19 +699,24 @@ export class Indexer {
       }
     }
 
-    // Upsert first, then delete only the tools that are gone. Tool ids are
-    // deterministic (server + tool name), so the upsert overwrites the
-    // current tools in place. Deleting first left a server with no tools in
-    // the index whenever the upsert failed (and between the two tasks).
     // Batched for the whole set: per-server round-trips could not fit the
     // caller's request budget at registry scale (prod, 2026-10-16).
-    const names = perServer.map((entry) => entry.server.mcp_name);
-    const before = await this.adapter.listToolIdsByServers(names);
-    await this.adapter.indexTools(allDocs);
+    const before = await this.adapter.listToolIdsByServers(perServer.map((entry) => entry.server.mcp_name));
     const current = new Set(allDocs.map((doc) => doc.id));
-    const stale = before.filter((id) => !current.has(id));
-    if (stale.length > 0) await this.adapter.deleteTools(stale);
-    return { toolsIndexed: allDocs.length, vectorsReused: reused.size };
+    const anyStale = before.some((id) => !current.has(id));
+    for (const { prepared: server, docs } of perServer) {
+      for (const doc of docs) {
+        const { plan, needsVectors } = this.planDocument(doc, stored.get(doc.id), reused.has(doc));
+        // A tool that says what it said before keeps the older stamps it was stored with.
+        server.tools.push({ doc, plan: plan.kind === "patch" && plan.stampsOnly ? { kind: "unchanged" } : plan });
+        if (needsVectors) server.needsVectors = true;
+      }
+      if (!anyStale) continue;
+      // Rare: find out which server each gone tool belonged to.
+      server.staleTools = (await this.adapter.listToolIdsByServers([server.doc.mcp_name])).filter((id) => !current.has(id));
+      if (server.staleTools.length > 0) server.needsVectors = true;
+    }
+    return reused.size;
   }
 
   private async embedTexts(texts: string[], kind: "document" | "query"): Promise<Array<number[] | null>> {

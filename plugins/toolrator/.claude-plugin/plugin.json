@@ -1,0 +1,24 @@
+{
+  "name": "toolrator",
+  "displayName": "Toolrator",
+  "description": "Your agent finds the right MCP server and calls it directly, without setting it up first.",
+  "author": {
+    "name": "Toolrator",
+    "url": "https://toolrator.org"
+  },
+  "homepage": "https://toolrator.org",
+  "repository": "https://github.com/toolrator/Toolrator",
+  "license": "Apache-2.0",
+  "keywords": [
+    "mcp",
+    "mcp-servers",
+    "search",
+    "discovery",
+    "agents"
+  ],
+  "icon": "./assets/logo.png",
+  "documentationUrl": "https://toolrator.org/docs",
+  "supportUrl": "https://github.com/toolrator/Toolrator/issues",
+  "privacyPolicyUrl": "https://toolrator.org/privacy",
+  "termsOfServiceUrl": "https://toolrator.org/terms"
+}

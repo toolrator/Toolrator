@@ -1,0 +1,45 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "toolrator",
+  "description": "Your agent finds the right MCP server and calls it directly, without setting it up first.",
+  "author": {
+    "name": "Toolrator",
+    "url": "https://toolrator.org"
+  },
+  "homepage": "https://toolrator.org",
+  "repository": "https://github.com/toolrator/Toolrator",
+  "license": "Apache-2.0",
+  "keywords": [
+    "mcp",
+    "mcp-servers",
+    "search",
+    "discovery",
+    "agents"
+  ],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Toolrator",
+        "shortDescription": "Your agent finds the right MCP server and calls it directly, without setting it up first.",
+        "longDescription": "Toolrator helps an AI agent find the MCP server it needs and call it directly, without adding it to a configuration first. The connector runs on your own machine and gives your agent three tools: search, call a server, and sign in. Calls go straight from your machine to the server. Toolrator is not a gateway and never sees them. Search and most calls work without an account. Open source (Apache-2.0).",
+        "developerName": "Toolrator",
+        "category": "Developer Tools",
+        "capabilities": [
+          "Read",
+          "Write"
+        ],
+        "websiteURL": "https://toolrator.org",
+        "privacyPolicyURL": "https://toolrator.org/privacy",
+        "termsOfServiceURL": "https://toolrator.org/terms",
+        "defaultPrompt": [
+          "Find an MCP server for exchange rates and tell me today's EUR to USD rate.",
+          "Find an MCP server for weather and tell me the forecast for Berlin.",
+          "Does allbirds.com have an MCP server? What can it do?"
+        ],
+        "brandColor": "#0D0C09",
+        "composerIcon": "./assets/logo.png",
+        "logo": "./assets/logo.png"
+      }
+    }
+  }
+}

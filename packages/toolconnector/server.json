@@ -1,0 +1,29 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "org.toolrator/toolconnector",
+  "title": "Toolrator Toolconnector",
+  "description": "Find MCP servers in the Toolrator catalog and call them from your agent, no install per server.",
+  "version": "0.5.6",
+  "websiteUrl": "https://toolrator.org",
+  "repository": {
+    "url": "https://github.com/toolrator/Toolrator",
+    "source": "github",
+    "subfolder": "packages/toolconnector"
+  },
+  "icons": [
+    {
+      "src": "https://toolrator.org/icon.svg",
+      "mimeType": "image/svg+xml"
+    }
+  ],
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@toolrator/toolconnector",
+      "version": "0.5.6",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

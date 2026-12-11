@@ -60,7 +60,7 @@ npm test
 | `/admin/index` | `POST` | Index one or more documents (upserts the server and rebuilds its tool docs from `capabilities.tools`) |
 | `/admin/index/:name` | `DELETE` | Remove a document (cascade-deletes its tool docs) |
 | `/admin/reindex` | `POST` | Full reindex from payload; records the active embedding fingerprint afterwards |
-| `/admin/sync` | `POST` | Incremental sync: `{ upsert: [...], delete: [...] }` — applies the diff and reports `toolsIndexed`/`deleted` per server |
+| `/admin/sync` | `POST` | Incremental sync: `{ upsert: [...], delete: [...] }` — applies the diff and reports `toolsIndexed`/`deleted` per server. A push split over several requests sends `more: true` in all but the last (`more: false`): vectors are then written once, at the end, because writing them is what slows searches down. If that last request takes longer than `TOOLHUB_SYNC_ANSWER_MS` (default 150000), it answers 202 with `unfinished: true` and goes on writing |
 | `/admin/tools` | `GET` | Export all tool documents (used by the hourly cron for the v2 dump's `tools.json`) |
 | `/admin/dump` | `GET` | Export all indexed documents (used by the hourly cron to build the search-index dump) |
 
@@ -228,6 +228,7 @@ All settings are via environment variables:
 | `TOOLHUB_MAX_TOOL_HITS_RETURNED` | `10` | Max `toolHits` in the response |
 | `TOOLHUB_MAX_RESULTS_PER_HOST` | `2` | Results from one hostname ranked ahead of other hosts' results; the rest move behind them (`0` = off) |
 | `TOOLHUB_SEMANTIC_BUDGET_MS` | `2000` | Max wait for semantic (hybrid) search; past it the query is answered lexically (`diagnostics.fallbackReason: "semantic_timeout"`) and the semantic result is cached for the next identical query |
+| `TOOLHUB_SYNC_ANSWER_MS` | `150000` | Max wait for the last request of a push (`POST /admin/sync` with `more: false`); the write goes on after the answer |
 | `TOOLHUB_INTENT_ENABLED` | `true` | Enable the intent classifier |
 | `TOOLHUB_INTENT_FALLBACK` | `server` | Intent when the classifier is uncertain |
 | `TOOLHUB_INTENT_TOOL_MIN_SCORE` | `0.35` | Min top-tool score for tool intent |

@@ -78,6 +78,15 @@ the version from that package's `package.json`.
    ```bash
    npm view @toolrator/<name> version
    ```
+8. **toolconnector only:** update the official MCP Registry entry
+   (`org.toolrator/toolconnector`). Set both `version` fields in
+   `packages/toolconnector/server.json` to the new version, then publish it
+   with the toolrator.org DNS key (`mcp-publisher login dns --domain
+   toolrator.org`, then `mcp-publisher publish`). The registry checks that the
+   npm package carries `"mcpName": "org.toolrator/toolconnector"`, so publish
+   to npm first. Check: `https://registry.modelcontextprotocol.io/v0/servers?search=org.toolrator`.
+   Also set `version` in the root `gemini-extension.json` to the new version (Gemini CLI shows it).
+   The plugin files in `plugins/toolrator` run `@latest` and need no change.
 
 ## Rules that keep releases safe
 
