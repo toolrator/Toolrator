@@ -35,6 +35,10 @@ const SERVER_INFO_META_KEY = "io.modelcontextprotocol/serverInfo";
 export interface ServerIdentity {
   name: string;
   version: string;
+  title?: string;
+  description?: string;
+  websiteUrl?: string;
+  icons?: Array<{ src: string; mimeType?: string; sizes?: string[]; theme?: "light" | "dark" }>;
 }
 
 /** The piece of a transport this shim wraps (method syntax: bivariant params). */

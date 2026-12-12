@@ -1,0 +1,19 @@
+{
+  "name": "toolrator",
+  "displayName": "Toolrator",
+  "version": "0.5.7",
+  "description": "Your agent finds the right MCP server and calls it directly, without setting it up first.",
+  "author": {
+    "name": "Toolrator",
+    "email": "contact@toolrator.org"
+  },
+  "license": "Apache-2.0",
+  "keywords": [
+    "mcp",
+    "mcp-servers",
+    "search",
+    "discovery",
+    "agents"
+  ],
+  "logo": "assets/logo.png"
+}

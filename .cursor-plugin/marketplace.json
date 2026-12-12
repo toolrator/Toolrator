@@ -1,0 +1,18 @@
+{
+  "name": "toolrator",
+  "owner": {
+    "name": "Toolrator",
+    "email": "contact@toolrator.org"
+  },
+  "metadata": {
+    "description": "Toolrator MCP connector plugin for Cursor.",
+    "version": "0.5.7"
+  },
+  "plugins": [
+    {
+      "name": "toolrator",
+      "source": "./plugins/toolrator",
+      "description": "Your agent finds the right MCP server and calls it directly, without setting it up first."
+    }
+  ]
+}

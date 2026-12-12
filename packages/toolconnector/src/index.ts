@@ -55,10 +55,25 @@ import { machineSettings } from "./call-rules.js";
  */
 const BOOT_REMOTE_DEADLINE_MS = 4000;
 
+/** Server identity reported during MCP discovery and initialization. */
+export const CONNECTOR_SERVER_INFO = {
+  name: "toolconnector",
+  title: "Toolrator",
+  description: "Find the right MCP server and call it directly, without setting it up first.",
+  version: TOOLCONNECTOR_VERSION,
+  websiteUrl: "https://toolrator.org",
+  icons: [
+    {
+      src: "https://toolrator.org/icon.svg",
+      mimeType: "image/svg+xml",
+    },
+  ],
+};
+
 /** Serve current stateless stdio requests while retaining legacy client support. */
 export function createConnectorServer(): McpServer {
   return new McpServer(
-    { name: "toolconnector", version: TOOLCONNECTOR_VERSION },
+    CONNECTOR_SERVER_INFO,
     {
       supportedProtocolVersions: [...SUPPORTED_PROTOCOL_VERSIONS],
       capabilities: { tools: { listChanged: true } },
@@ -326,10 +341,7 @@ async function main(): Promise<void> {
   // 2025-11-25; this shim performs real version negotiation on that reply
   // (echo the client's requested revision when supported, modern result shape
   // for 2026-07-28) so modern clients can open via `initialize` too.
-  installInitializeNegotiation(transport, {
-    name: "toolconnector",
-    version: TOOLCONNECTOR_VERSION,
-  });
+  installInitializeNegotiation(transport, CONNECTOR_SERVER_INFO);
 
   // -----------------------------------------------------------------------
   // In-band schema-staleness compensation for harnesses that ignore

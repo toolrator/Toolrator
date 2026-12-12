@@ -37,9 +37,25 @@ test("connector stdio server retains legacy 2025 initialization", async (t) => {
     jsonrpc: "2.0", id: 2, method: "initialize",
     params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "legacy-regression", version: "1.0.0" } },
   });
-  const message = await response as { result?: { protocolVersion: string }; error?: unknown };
+  const message = await response as {
+    result?: {
+      protocolVersion: string;
+      serverInfo?: {
+        name: string;
+        title?: string;
+        description?: string;
+        websiteUrl?: string;
+        icons?: Array<{ src: string; mimeType?: string }>;
+      };
+    };
+    error?: unknown;
+  };
   assert.equal(message.error, undefined);
   assert.equal(message.result?.protocolVersion, "2025-11-25");
+  assert.equal(message.result?.serverInfo?.title, "Toolrator");
+  assert.equal(message.result?.serverInfo?.websiteUrl, "https://toolrator.org");
+  assert.ok(message.result?.serverInfo?.description);
+  assert.equal(message.result?.serverInfo?.icons?.[0]?.src, "https://toolrator.org/icon.svg");
 });
 
 test("connector stdio server negotiates modern versions through legacy initialize", async (t) => {
