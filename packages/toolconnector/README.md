@@ -20,7 +20,7 @@ The connector exposes three tools: search, calling a server, and sign-in. Search
 
 **Pick your app:** [toolrator.org/install](https://toolrator.org/install) shows the quickest way for each app.
 
-**Claude Desktop:** download [`toolrator.mcpb`](https://toolrator.org/install/toolrator.mcpb) and open it. Claude installs the connector with its own Node.js, so nothing else is needed. Every `toolconnector-v*` release on GitHub carries this file.
+**Claude Desktop:** download [`toolrator.mcpb`](https://toolrator.org/install/toolrator.mcpb), open Claude Desktop Settings → Desktop app → Extensions → Manage, and drag the file onto that page. Claude runs the connector with its own Node.js, so nothing else is needed. Every `toolconnector-v*` release on GitHub carries this file.
 
 **Any agent that can edit its own settings** (ChatGPT's Codex, Windsurf, Antigravity, Cline, Kilo Code, Codebuff): paste the install prompt from [toolrator.org/install](https://toolrator.org/install).
 
@@ -234,7 +234,7 @@ Available environment variables:
 - `TOOLCONNECTOR_VERSION`: Connector version reported to MCP clients (default: derived from `package.json`).
 
 ### 💬 Claude Desktop Configuration
-The easiest way is the one-file install: download [`toolrator.mcpb`](https://toolrator.org/install/toolrator.mcpb) and open it. To configure it by hand instead (needs Node.js 20 or newer), add this to your `claude_desktop_config.json`:
+The easiest way is the one-file install: download [`toolrator.mcpb`](https://toolrator.org/install/toolrator.mcpb), open Claude Desktop Settings → Desktop app → Extensions → Manage, and drag the file onto that page. To configure it by hand instead (needs Node.js 20 or newer), add this to your `claude_desktop_config.json`:
 
 ```json
 {
