@@ -7,8 +7,8 @@ Search and most calls work without an account.
 
 ## What it runs
 
-The plugin starts the connector with `npx -y @toolrator/toolconnector@0.5.6`. npx downloads that exact
-version from the public npm registry and runs it on your machine (Node.js 20 or newer). Source code:
+The plugin starts the connector with `npx -y @toolrator/toolconnector@latest`. npx downloads the newest
+release from the public npm registry and runs it on your machine (Node.js 20 or newer). Source code:
 [packages/toolconnector](https://github.com/toolrator/Toolrator/tree/main/packages/toolconnector),
 Apache-2.0.
 

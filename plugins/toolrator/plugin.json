@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "toolrator",
-  "version": "0.5.6",
+  "version": "0.5.7",
   "description": "Your agent finds the right MCP server and calls it directly, without setting it up first.",
   "author": {
     "name": "Toolrator",

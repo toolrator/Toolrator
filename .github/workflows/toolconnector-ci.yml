@@ -57,3 +57,35 @@ jobs:
       - name: Run Tests
         working-directory: packages/toolconnector
         run: npm test
+
+      - name: Smoke-test startup via .bin symlink (npx / global install)
+        working-directory: packages/toolconnector
+        run: |
+          TMP_BIN="$(mktemp -d)/toolconnector"
+          ln -s "$(pwd)/dist/index.js" "$TMP_BIN"
+          node -e '
+            const { spawn } = require("node:child_process");
+            const p = spawn(process.execPath, [process.argv[1]], {
+              env: { ...process.env, TOOLPANEL_DISCOVERY: "off", CONNECTOR_CONFIG_DIR: process.cwd() + "/.ci-smoke-cfg" },
+            });
+            const meta = { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} };
+            let buf = "";
+            const fail = (m) => { console.error(m); p.kill(); process.exit(1); };
+            setTimeout(() => fail("No tools/list answer within 15 s"), 15000);
+            p.on("exit", (code) => fail("Exited early with code " + code));
+            p.stdout.on("data", (d) => {
+              buf += d;
+              for (const line of buf.split("\n").slice(0, -1)) {
+                const m = JSON.parse(line);
+                if (m.id !== 1) continue;
+                const names = (m.result?.tools ?? []).map((t) => t.name).sort().join(",");
+                if (names !== "manage_auth,mcp_server,search_mcp_ecosystem") fail("Unexpected tools: " + names);
+                console.log("Symlink smoke-test OK: " + names);
+                p.removeAllListeners("exit");
+                p.kill();
+                process.exit(0);
+              }
+              buf = buf.slice(buf.lastIndexOf("\n") + 1);
+            });
+            p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: { _meta: meta } }) + "\n");
+          ' "$TMP_BIN"

@@ -3,7 +3,7 @@
   "name": "org.toolrator/toolconnector",
   "title": "Toolrator Toolconnector",
   "description": "Find MCP servers in the Toolrator catalog and call them from your agent, no install per server.",
-  "version": "0.5.6",
+  "version": "0.5.7",
   "websiteUrl": "https://toolrator.org",
   "repository": {
     "url": "https://github.com/toolrator/Toolrator",
@@ -20,7 +20,7 @@
     {
       "registryType": "npm",
       "identifier": "@toolrator/toolconnector",
-      "version": "0.5.6",
+      "version": "0.5.7",
       "transport": {
         "type": "stdio"
       }

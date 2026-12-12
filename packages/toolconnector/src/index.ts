@@ -38,8 +38,10 @@ import {
   fetchAndCacheSchema,
   startSchemaRefreshLoop,
 } from "./schema-cache.js";
+import { realpathSync } from "node:fs";
 import { stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { machineSettings } from "./call-rules.js";
 
@@ -447,10 +449,24 @@ async function main(): Promise<void> {
 
 // Start only when this module is the entry point (the published bin / dev
 // script). When imported for tests, nothing runs and no transport is bound.
-import { pathToFileURL } from "node:url";
-const isDirectRun =
-  !!process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href;
+// Resolve symlinks because `npx` and `npm install -g` on macOS/Linux pass the
+// `.bin/toolconnector` symlink in process.argv[1], while import.meta.url uses
+// the real file path.
+export function isDirectEntry(
+  moduleUrl: string,
+  argv1: string | undefined,
+  resolveRealPath: (path: string) => string = realpathSync,
+): boolean {
+  if (!argv1) return false;
+  if (moduleUrl === pathToFileURL(argv1).href) return true;
+  try {
+    return moduleUrl === pathToFileURL(resolveRealPath(argv1)).href;
+  } catch {
+    return false;
+  }
+}
+
+const isDirectRun = isDirectEntry(import.meta.url, process.argv[1]);
 
 if (isDirectRun && process.argv[2] === "key") {
   // `toolconnector key set <host>`: the user saves a key in a terminal (key-cli.ts).

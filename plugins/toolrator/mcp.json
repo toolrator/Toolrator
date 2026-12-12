@@ -6,7 +6,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "@toolrator/toolconnector@0.5.6"
+        "@toolrator/toolconnector@latest"
       ]
     }
   }

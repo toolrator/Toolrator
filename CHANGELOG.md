@@ -10,9 +10,6 @@ Package versions are independent; each version heading identifies its package an
 
 ### Added
 
-- **Toolconnector:** a one-file Claude Desktop install, `toolrator.mcpb`. Claude runs it with its own Node.js, so nothing else is needed. A new workflow builds it from each `toolconnector-v*` release and attaches it there; `packages/toolconnector/scripts/build-mcpb.mjs` builds it locally.
-- **Repository:** the READMEs point to toolrator.org/install, which shows the quickest install for each app, and say why Toolrator is not in the Claude or ChatGPT directory.
-- **Repository:** the plugin folder has its own README saying what the plugin runs, sends and fetches.
 - **Toolhub:** machine warning signs per tool (`signals`): an input that asks for the conversation, a private key or wallet phrase, or a credential named after another service; a description that steers other tools or asks to send data to another host. Graded `strong` / `weak`, read by rules from the tool's own schema and text, shown with the tool and counted per server. Nothing is removed or ranked down because of them.
 - **Toolhub:** discovery states whether a call costs money. Every tool carries `cost` (`free` | `paid` | `partly_paid` | `unknown`) with `payment` (`x402`, `credits`) and `cost_source` when its publisher states them; servers carry a roll-up (`paid` only when every tool is). No amounts: prices vary, so none are extracted or returned. Only unambiguous statements count, and silence is `unknown`, never `free`. Measured on ~11.5k real tool descriptions.
 - **Toolhub:** `exclude_paid`, `no_login` and `exclude_unhealthy` search filters; identical tool sets listed under several ids are returned once with `also_listed_as`; a failed health check lowers the rank (login status does not).
@@ -38,7 +35,6 @@ Package versions are independent; each version heading identifies its package an
 
 ### Changed
 
-- **Repository:** the plugin starts an exact connector version (`@toolrator/toolconnector@0.5.6`) instead of `@latest`, as Claude's plugin directory requires, and every line-ending rule in `.gitattributes` is LF.
 - **Toolhub:** searches stay fast while the index is updated. Indexing compares each document with its stored copy and writes only what differs; a push split over several `POST /admin/sync` requests (`more: true`, the last one `more: false`) writes its vectors once, at the end. The last request answers after at most `TOOLHUB_SYNC_ANSWER_MS` (150 s) and goes on writing.
 - **Toolhub:** indexing keeps a document's stored vector when the text it was made from is unchanged (`semantic_hash`), so a change of facts such as health or login costs no embedding.
 - **Toolhub:** decision labels are keyed on the tool's content, not its server's name: copies of a server under other names share one answer. Answers stored under the old key are kept.
@@ -48,6 +44,19 @@ Package versions are independent; each version heading identifies its package an
 - Baseline-update workflows check out `main` and rebase before pushing their generated changes.
 - Toolhub bounds search/cache work and concurrent index mutations, improves service-name matching, and isolates custom catalogs' tool indexes and embedding metadata.
 - Contributor setup commands, branch links, and user-facing npm commands now use the current public layout and `@latest` where appropriate.
+
+## [`@toolrator/toolconnector` 0.5.7](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.5.7) - 2026-12-12
+
+Fixes startup via `npx` and global installs on macOS and Linux, and ships the one-file Claude Desktop install.
+
+### Fixed
+
+- **Toolconnector:** resolve symlinks when checking direct CLI invocation (`isDirectEntry` in `src/index.ts`), so `npx -y @toolrator/toolconnector@latest` and global `npm install -g` start properly on macOS and Linux instead of exiting immediately. Added a Linux `.bin` symlink smoke test to CI.
+
+### Added
+
+- **Toolconnector:** one-file Claude Desktop install (`toolrator.mcpb`), built and attached automatically to every `toolconnector-v*` release.
+- **Repository:** the READMEs point to toolrator.org/install, and the plugin manifests use `@latest` so installed plugins stay up to date automatically.
 
 ## [`@toolrator/toolconnector` 0.5.6](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.5.6) - 2026-12-11
 

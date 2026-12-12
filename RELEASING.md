@@ -85,12 +85,10 @@ the version from that package's `package.json`.
    toolrator.org`, then `mcp-publisher publish`). The registry checks that the
    npm package carries `"mcpName": "org.toolrator/toolconnector"`, so publish
    to npm first. Check: `https://registry.modelcontextprotocol.io/v0/servers?search=org.toolrator`.
-   Also raise the plugin to the new version, in the same commit as the bump: `version` and the
-   `@toolrator/toolconnector@<version>` pin in the root `gemini-extension.json`,
-   `plugins/toolrator/.claude-plugin/plugin.json`, `plugins/toolrator/plugin.json`,
-   `plugins/toolrator/.mcp.json`, `plugins/toolrator/mcp.json` and `plugins/toolrator/README.md`.
-   The exact pin keeps a plugin install on the version it was released with. Publish to npm before
-   pushing the new pin, or installs of the plugin fail until the version exists.
+   Also raise the plugin `version` field in the root `gemini-extension.json`,
+   `plugins/toolrator/.claude-plugin/plugin.json` and `plugins/toolrator/plugin.json` so
+   registries see a newer plugin release (the plugin MCP definitions use `@latest`, so installed
+   plugins already pick up new connector releases on restart).
 9. **toolconnector only:** check that the "Attach Claude Desktop file to the release" run
    (`.github/workflows/connector-mcpb.yml`) finished green and the release now lists
    `toolrator.mcpb`. toolrator.org/install/toolrator.mcpb sends people to the newest one within
