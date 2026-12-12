@@ -147,9 +147,12 @@ const SHARING_FORM = {
   properties: {
     share: {
       type: "string",
-      title: "Share anonymous call results with toolrator.org?",
-      description: "yes or no. Your search runs either way.",
-      enum: ["yes", "no"],
+      title: "Share anonymous tool-call results?",
+      description: "Pick Yes or No — your search runs either way.",
+      oneOf: [
+        { const: "yes", title: "Yes, help rank working servers" },
+        { const: "no", title: "No, keep sharing off" },
+      ],
     },
   },
   required: ["share"],

@@ -164,7 +164,7 @@ describe("the app can show a box", () => {
       try {
         const first = await c.search();
         assert.equal(c.shown.length, 1);
-        assert.match(c.shown[0], /Never arguments, results, tokens or who you are/);
+        assert.match(c.shown[0], /Never your inputs, results, logins, or identity/);
         assert.ok(JSON.stringify(first).includes("met.example"), "the search result came back");
         assert.equal(first.question_for_user, undefined);
         assert.equal(c.sharing.answer, "yes");

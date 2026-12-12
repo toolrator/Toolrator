@@ -43,12 +43,10 @@ export function answerFromEnv(raw: string | undefined): SharingAnswer | undefine
 
 /** What is shared, in the words the user sees. One text for the box and the chat. */
 export const SHARING_QUESTION =
-  "Help AI agents find MCP servers that actually work? " +
-  "If you say yes, toolconnector tells toolrator.org, for servers it found through search: which tool was called, " +
-  "whether it worked (or how it failed), its place in the result list, and the search words " +
-  "(without e-mails, links, numbers or anything that looks like a key; names can remain). " +
-  "Plus an anonymous count of searches and calls. Never arguments, results, tokens or who you are. " +
-  "Search works the same either way, and you can change your answer any time. Details: https://toolrator.org/privacy";
+  "Help Toolrator rank MCP servers that actually work?\n\n" +
+  "If you say yes, Toolrator shares only: which tool was called, whether it worked, its rank, and your cleaned search words. " +
+  "Never your inputs, results, logins, or identity.\n\n" +
+  "Search works the same either way, and you can change this anytime (https://toolrator.org/privacy).";
 
 export class DataSharing {
   private stored: StoredRecord = {};

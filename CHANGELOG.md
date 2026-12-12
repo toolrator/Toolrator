@@ -45,6 +45,16 @@ Package versions are independent; each version heading identifies its package an
 - Toolhub bounds search/cache work and concurrent index mutations, improves service-name matching, and isolates custom catalogs' tool indexes and embedding metadata.
 - Contributor setup commands, branch links, and user-facing npm commands now use the current public layout and `@latest` where appropriate.
 
+## [`@toolrator/toolconnector` 0.5.8](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.5.8) - 2026-12-12
+
+Cleaner data-sharing prompt with readable Yes/No options, plus Toolrator display name, description, website link and logo reported to MCP clients.
+
+### Changed
+
+- **Toolconnector:** shortened and clarified the one-time data-sharing question and gave the dropdown readable Yes/No labels.
+- **Toolconnector:** reports display title (`Toolrator`), description, `websiteUrl` and `icons` (`https://toolrator.org/icon.svg`) during MCP discovery and initialization.
+- **Repository:** added Cursor marketplace plugin manifests (`.cursor-plugin/`).
+
 ## [`@toolrator/toolconnector` 0.5.7](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.5.7) - 2026-12-12
 
 Fixes startup via `npx` and global installs on macOS and Linux, and ships the one-file Claude Desktop install.
