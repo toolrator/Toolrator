@@ -45,6 +45,17 @@ Package versions are independent; each version heading identifies its package an
 - Toolhub bounds search/cache work and concurrent index mutations, improves service-name matching, and isolates custom catalogs' tool indexes and embedding metadata.
 - Contributor setup commands, branch links, and user-facing npm commands now use the current public layout and `@latest` where appropriate.
 
+## [`@toolrator/toolconnector` 0.5.9](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.5.9) - 2026-12-13
+
+Scheme-less server URLs now work alongside bare domains, and the one-time data-sharing prompt is clearer. Also refreshes the repository README/banner and upgrades Toolhub for automatic hardware scaling and self-healing Meilisearch v1.60 maintenance.
+
+### Changed
+
+- **Toolconnector:** accepts scheme-less server URLs with paths or ports (for example `toolrator.org/mcp` or `localhost:8080/mcp`) in `mcp_server` and `manage_auth`, while keeping bare-domain lookup (`example.com`) intact.
+- **Toolconnector:** simplified the one-time opt-in data-sharing question to explain clearly what is and is not sent.
+- **Toolhub:** upgraded Meilisearch client to `0.64.0` (targeting Meilisearch `v1.60+`), removed duplicate `capabilities` and `compact_schema` bloat from lexical indexing (still displayed and embedded), added cgroup-aware hardware auto-tuning (`src/hardware.ts`), and added automatic self-healing index maintenance (`src/maintenance.ts`, live compaction, task pruning, stale staging cleanup, `POST /admin/maintenance`).
+- **Repository:** redesigned the root README and replaced the hero banner with adaptive light/dark animated SVGs.
+
 ## [`@toolrator/toolconnector` 0.5.8](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.5.8) - 2026-12-12
 
 Cleaner data-sharing prompt with readable Yes/No options, plus Toolrator display name, description, website link and logo reported to MCP clients.

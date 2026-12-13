@@ -13,7 +13,9 @@ A fast, typo-tolerant search engine for discovering MCP servers. Part of the too
 - **Faceted filtering** by tags and provider
 - **Pluggable adapter architecture** — swap search backends without changing business logic
 - **Admin API** for document ingestion with strict validation and normalization
-- **Result caching** — search results are cached (LRU, 60s TTL); admin writes evict the cache. Query embeddings are cached separately (LRU, 1h TTL).
+- **Hardware-aware auto-tuning** — detects effective CPU & RAM limits (including Linux/Docker cgroup v1 & v2 quotas) at boot and scales result/card/embedding/annotation caches, in-flight search concurrency, and local ONNX threads proportionally so the same build runs cleanly on 1 GB containers and scales up on 64+ GB servers.
+- **Self-healing index maintenance** — automatically cleans orphaned staging indexes, prunes old finished Meilisearch tasks, and triggers native zero-downtime compaction (`POST /indexes/{uid}/compact`, Meilisearch v1.23+) during quiet windows whenever fragmentation exceeds thresholds.
+- **Result caching** — search results are cached (LRU, 60s TTL, auto-sized to host RAM); admin writes evict the cache. Query embeddings are cached separately (LRU, 1h TTL).
 - **Two search backends:**
   - **MeiliSearch** (recommended for production) — sub-50ms queries, typo tolerance, faceted search, and the only backend that supports semantic/hybrid search. Transient backend failures (408/429/5xx, network resets) are retried with backoff (3 attempts) before a search fails.
   - **In-memory** (for development/testing) — no external service required. Performs substring/lexical matching; typo tolerance and semantic search are not available in this mode.
@@ -63,6 +65,7 @@ npm test
 | `/admin/sync` | `POST` | Incremental sync: `{ upsert: [...], delete: [...] }` — applies the diff and reports `toolsIndexed`/`deleted` per server. A push split over several requests sends `more: true` in all but the last (`more: false`): vectors are then written once, at the end, because writing them is what slows searches down. If that last request takes longer than `TOOLHUB_SYNC_ANSWER_MS` (default 150000), it answers 202 with `unfinished: true` and goes on writing |
 | `/admin/tools` | `GET` | Export all tool documents (used by the hourly cron for the v2 dump's `tools.json`) |
 | `/admin/dump` | `GET` | Export all indexed documents (used by the hourly cron to build the search-index dump) |
+| `/admin/maintenance` | `POST` | Run index maintenance on demand (clean stale staging indexes, prune finished tasks, compact fragmented indexes; `{ "compact": true }` forces compaction) |
 
 ### Search Query Parameters
 
@@ -236,8 +239,20 @@ All settings are via environment variables:
 | `TOOLHUB_INTENT_MULTI_TOOL_COUNT` | `3` | Strong tool hits from one server that flip intent to `server` |
 | `TOOLHUB_INTENT_MULTI_TOOL_TOP_N` | `10` | Tool hits examined for the multi-tool rule |
 | `TOOLHUB_INTENT_MULTI_TOOL_MIN_SCORE` | `0.3` | Min score for the multi-tool rule |
-| `TOOLHUB_ONNX_THREADS` | auto | Pin ONNX threads for the local provider |
+| `TOOLHUB_ONNX_THREADS` | auto (cgroup-aware) | Pin ONNX threads for the local provider (defaults to detected effective CPU cores, capped 1–8) |
 | `TOOLHUB_ONNX_MEM_ARENA` | `off` | `on` re-enables ONNX Runtime's CPU memory arena: it grows to the largest batch ever embedded and never shrinks (several GB after bulk indexing), so leave it off on shared hosts |
+| `TOOLHUB_MEMORY_BUDGET_MB` | auto (cgroup-aware) | Override the detected RAM budget (MiB) used to auto-size caches |
+| `TOOLHUB_RESULT_CACHE_MB` | auto (3% RAM, 8–512 MiB) | Max bytes for the search result LRU cache |
+| `TOOLHUB_CARD_CACHE_MB` | auto (2% RAM, 4–256 MiB) | Max bytes for the server-card LRU cache |
+| `TOOLHUB_MAX_IN_FLIGHT_SEARCHES` | auto (16 × CPUs, 16–256) | Max concurrent in-flight searches before HTTP 503 |
+| `TOOLHUB_MAX_EMBEDDING_JOBS` | auto (2 × CPUs + 1, 3–32) | Max concurrent query embedding jobs before lexical fallback |
+| `TOOLHUB_BINARY_QUANTIZED` | `off` | `on` enables Meilisearch binary vector quantization (opt-in, irreversible per embedder) |
+| `TOOLHUB_MAINTENANCE_ENABLED` | `true` (Meilisearch) | Enable automatic background compaction, task pruning, and stale staging index cleanup |
+| `TOOLHUB_MAINTENANCE_INTERVAL_MINUTES` | `360` | Minutes between automatic maintenance runs |
+| `TOOLHUB_COMPACT_MIN_WASTE_RATIO` | `0.30` | Minimum wasted storage ratio (`(indexSize - usedIndexSize) / indexSize`) before auto-compacting |
+| `TOOLHUB_COMPACT_MIN_WASTE_MB` | `256` | Minimum reclaimable storage (MiB) before auto-compacting |
+| `TOOLHUB_TASK_RETENTION_HOURS` | `24` | Delete finished Meilisearch tasks older than this many hours |
+| `TOOLHUB_STAGING_MAX_AGE_HOURS` | `24` | Delete orphaned `*_stage_*` indexes older than this many hours |
 
 ### Embedding models — a practical guide
 

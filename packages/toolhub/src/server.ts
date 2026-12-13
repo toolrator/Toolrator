@@ -14,6 +14,9 @@ import { serve } from "@hono/node-server";
 import { timingSafeEqual, createHash } from "node:crypto";
 
 import { loadConfig, type SearchEngineConfig } from "./config.js";
+import { formatHardwareSummary } from "./hardware.js";
+import { IndexMaintenance } from "./maintenance.js";
+import { searchesRunning } from "./search-first.js";
 import { SearchService, SearchBusyError } from "./search-service.js";
 import { explainServer } from "./explain.js";
 import { MemorySearchAdapter } from "./adapters/memory.js";
@@ -39,6 +42,7 @@ async function createAdapter(config: SearchEngineConfig): Promise<SearchAdapter 
       dimensions: embeddingDimensions(),
       toolIndexEnabled: config.toolIndexEnabled,
       toolIndexName: config.toolIndexName,
+      binaryQuantized: config.binaryQuantized,
     });
     await adapter.initialize();
     return adapter;
@@ -82,6 +86,8 @@ function adminAuth(config: SearchEngineConfig) {
 export function createApp(
   service: SearchService,
   config: SearchEngineConfig,
+  maintenance?: IndexMaintenance | null,
+  onMutationStateChange?: (active: boolean) => void,
 ): Hono {
   const app = new Hono();
   app.use("/search", bodyLimit({ maxSize: 64 * 1024 }));
@@ -139,7 +145,14 @@ export function createApp(
   app.get("/health", async (c) => {
     const health = await service.health();
     const status = health.status === "ok" ? 200 : 503;
-    return c.json({ ...health, ...build }, status);
+    return c.json(
+      {
+        ...health,
+        ...(maintenance ? { maintenance: maintenance.getStatus(config.maintenanceEnabled) } : {}),
+        ...build,
+      },
+      status,
+    );
   });
 
   /**
@@ -280,13 +293,14 @@ export function createApp(
       return c.json({ error: "index_busy" }, 503);
     }
     mutationActive = true;
+    onMutationStateChange?.(true);
     try {
       await next();
     } finally {
       const rest = unfinished;
       unfinished = null;
-      if (rest) void rest.then(() => { mutationActive = false; });
-      else mutationActive = false;
+      if (rest) void rest.then(() => { mutationActive = false; onMutationStateChange?.(false); });
+      else { mutationActive = false; onMutationStateChange?.(false); }
     }
   });
 
@@ -522,6 +536,27 @@ export function createApp(
     }
   });
 
+  /**
+   * POST /admin/maintenance
+   * Run index maintenance on demand (clean stale staging indexes, prune old
+   * finished tasks, and compact fragmented indexes — pass `{ compact: true }`
+   * to force compaction regardless of waste thresholds).
+   */
+  admin.post("/maintenance", async (c) => {
+    if (!maintenance) {
+      return c.json({ error: "maintenance_not_configured" }, 400);
+    }
+    let forceCompact = false;
+    try {
+      const body = (await c.req.json()) as { compact?: unknown };
+      forceCompact = body?.compact === true;
+    } catch {
+      // Empty body is fine — run with configured waste thresholds.
+    }
+    const report = await maintenance.runOnce({ forceCompact, ignoreBusy: true });
+    return c.json({ success: report.errors.length === 0, ...report });
+  });
+
   app.route("/admin", admin);
 
   // ── Error handling ───────────────────────────────────────────────
@@ -538,6 +573,7 @@ export function createApp(
 async function main(): Promise<void> {
   const config = loadConfig();
   console.log(`[search] Initializing Toolhub (backend: ${config.searchBackend})...`);
+  console.log(formatHardwareSummary(config.hardware));
 
   // Admin-token guard. Binding to a network interface with no token — or the
   // well-known dev token — would expose full reindex/delete to anyone who can
@@ -571,7 +607,27 @@ async function main(): Promise<void> {
     console.log(`[search] Tool labels: the decision model "${labeler.config.model}" reads tool texts while indexing (TOOLHUB_DECISION_*).`);
   }
   const service = new SearchService(adapter, config, serviceLogger, undefined, labeler);
-  const app = createApp(service, config);
+  let adminWriteActive = false;
+  const maintenance = new IndexMaintenance(
+    adapter,
+    {
+      intervalMinutes: config.maintenanceIntervalMinutes,
+      compactMinWasteRatio: config.compactMinWasteRatio,
+      compactMinWasteBytes: config.compactMinWasteMb * 1024 * 1024,
+      taskRetentionHours: config.taskRetentionHours,
+      staleStagingMaxAgeHours: config.staleStagingMaxAgeHours,
+      isBusy: () => adminWriteActive || searchesRunning() > 0,
+    },
+    serviceLogger,
+  );
+  const app = createApp(service, config, maintenance, (active) => { adminWriteActive = active; });
+  if (config.maintenanceEnabled) {
+    maintenance.start();
+    console.log(
+      `[search] Self-healing maintenance active (every ${config.maintenanceIntervalMinutes}m, ` +
+        `compact when waste >= ${Math.round(config.compactMinWasteRatio * 100)}% and >= ${config.compactMinWasteMb} MiB)`,
+    );
+  }
   // Once a day, label what indexing left open, within a budget (label-schedule.ts).
   const dailyLabels = dailyLabelPlanFromEnv();
   if (dailyLabels && labeler) {

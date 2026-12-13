@@ -17,6 +17,7 @@ import { toolSignals } from "./signals.js";
 import { validCheckedCall, withCheckedCall } from "./checked-call.js";
 import type { SearchEngineConfig } from "./config.js";
 import { computeEmbeddingFingerprint } from "./fingerprint.js";
+import { hardwareHealthSnapshot } from "./hardware.js";
 import type {
   EmbeddingMeta,
   SearchAdapter,
@@ -65,7 +66,9 @@ export class SearchService {
   readonly indexer: Indexer;
   private readonly embedder: EmbeddingProvider;
   private activeEmbeddingJobs = 0;
-  private readonly maxEmbeddingJobs = 5;
+  private readonly maxEmbeddingJobs: number;
+  private readonly maxInFlightSearches: number;
+  private readonly annotationCacheMax: number;
   private readonly pendingResults = new Map<string, Promise<SearchResult>>();
   /** Lexical fallbacks for searches past their semantic budget, one per query. */
   private readonly pendingLexical = new Map<string, Promise<SearchResult>>();
@@ -75,13 +78,7 @@ export class SearchService {
   private activeFingerprint: string | null = null;
   private fingerprintCheckedAt = 0;
 
-  private readonly resultCache = new LRUCache<string, SearchResult>({
-    max: 1000,
-    maxSize: 64 * 1024 * 1024,
-    maxEntrySize: 4 * 1024 * 1024,
-    sizeCalculation: (value) => JSON.stringify(value).length * 2,
-    ttl: 60 * 1000, // 60 seconds
-  });
+  private readonly resultCache: LRUCache<string, SearchResult>;
 
   /**
    * Real server cards for servers found only through a tool. The same
@@ -90,19 +87,9 @@ export class SearchService {
    * changes call clearCache(), so the TTL only bounds staleness from writes
    * that skip it.
    */
-  private readonly cardCache = new LRUCache<string, SearchDocument>({
-    max: 2000,
-    // A server with 100+ tools is a 100 KB+ card: bound the bytes, not just the count.
-    maxSize: 32 * 1024 * 1024,
-    maxEntrySize: 2 * 1024 * 1024,
-    sizeCalculation: (doc) => JSON.stringify(doc).length * 2,
-    ttl: 5 * 60 * 1000,
-  });
+  private readonly cardCache: LRUCache<string, SearchDocument>;
 
-  private readonly embeddingCache = new LRUCache<string, number[]>({
-    max: 2000,
-    ttl: 60 * 60 * 1000, // 1 hour
-  });
+  private readonly embeddingCache: LRUCache<string, number[]>;
 
   constructor(
     private readonly adapter: SearchAdapter,
@@ -112,11 +99,35 @@ export class SearchService {
     /** Decides tool cost/login while indexing (server.ts builds it from the environment; none = off). */
     labeler?: ToolLabeler | null,
   ) {
+    const hw = config.hardware;
+    this.maxInFlightSearches = hw.maxInFlightSearches;
+    this.maxEmbeddingJobs = hw.maxEmbeddingJobs;
+    this.annotationCacheMax = hw.annotationCacheEntries;
+    this.resultCache = new LRUCache<string, SearchResult>({
+      max: hw.resultCacheEntries,
+      maxSize: hw.resultCacheBytes,
+      maxEntrySize: Math.min(4 * 1024 * 1024, Math.max(512 * 1024, Math.floor(hw.resultCacheBytes / 4))),
+      sizeCalculation: (value) => JSON.stringify(value).length * 2,
+      ttl: 60 * 1000, // 60 seconds
+    });
+    this.cardCache = new LRUCache<string, SearchDocument>({
+      max: hw.cardCacheEntries,
+      maxSize: hw.cardCacheBytes,
+      maxEntrySize: Math.min(2 * 1024 * 1024, Math.max(256 * 1024, Math.floor(hw.cardCacheBytes / 4))),
+      sizeCalculation: (doc) => JSON.stringify(doc).length * 2,
+      ttl: 5 * 60 * 1000,
+    });
+    this.embeddingCache = new LRUCache<string, number[]>({
+      max: hw.embeddingCacheEntries,
+      ttl: 60 * 60 * 1000, // 1 hour
+    });
     this.embedder = embedder ?? createEmbedder(logger);
     this.indexer = new Indexer(adapter, this.embedder, logger, {
       labeler,
       maxDescriptionChars: config.maxDescriptionChars,
       maxSemanticChars: config.maxSemanticChars,
+      vectorCacheBytes: hw.vectorCacheBytes,
+      vectorCacheEntries: hw.vectorCacheEntries,
       toolBuildOptions: {
         maxToolsEmbedded: config.maxToolsEmbedded,
         maxToolDescChars: config.maxToolDescChars,
@@ -145,6 +156,7 @@ export class SearchService {
       activeFingerprint: string | null;
       needsReindex: boolean;
     };
+    hardware: ReturnType<typeof hardwareHealthSnapshot>;
   }> {
     const backendOk = await this.adapter.health();
     let documentCount = 0;
@@ -182,6 +194,7 @@ export class SearchService {
         activeFingerprint,
         needsReindex: activeFingerprint !== null && activeFingerprint !== currentFingerprint,
       },
+      hardware: hardwareHealthSnapshot(this.config.hardware),
     };
   }
 
@@ -305,7 +318,7 @@ export class SearchService {
 
     const inFlight = this.pendingResults.get(cacheKey);
     if (inFlight) return this.withSemanticBudget(inFlight, query, sanitizedOptions, limit, offset, cacheKey);
-    if (this.pendingResults.size + this.runningLexical >= MAX_IN_FLIGHT_SEARCHES) throw new SearchBusyError();
+    if (this.pendingResults.size + this.runningLexical >= this.maxInFlightSearches) throw new SearchBusyError();
     const pending = this.searchUncached(query, sanitizedOptions, limit, offset, cacheKey, this.cacheGeneration);
     this.pendingResults.set(cacheKey, pending);
     // Cleared when the search settles, not when the caller returns: a search
@@ -356,7 +369,7 @@ export class SearchService {
     // waiting for the semantic search instead.
     let lexicalPending = this.pendingLexical.get(cacheKey);
     if (!lexicalPending) {
-      if (this.pendingResults.size + this.runningLexical >= MAX_IN_FLIGHT_SEARCHES) {
+      if (this.pendingResults.size + this.runningLexical >= this.maxInFlightSearches) {
         this.logger.warn(`[search] Semantic search exceeded ${budget}ms at capacity — waiting for it: "${query}"`);
         return pending;
       }
@@ -1015,7 +1028,7 @@ export class SearchService {
       return { ...cached, ...rankingFields(hit) };
     }
     const fresh = annotateHit(hit);
-    if (this.annotationCache.size >= ANNOTATION_CACHE_MAX) {
+    if (this.annotationCache.size >= this.annotationCacheMax) {
       this.annotationCache.delete(this.annotationCache.keys().next().value as string);
     }
     this.annotationCache.set(key, fresh);
@@ -1328,7 +1341,6 @@ function isActionCue(token: string): boolean {
   return false;
 }
 
-const ANNOTATION_CACHE_MAX = 5000;
 const MASS_FAMILY_LISTINGS = 10;
 const MASS_FAMILY_TTL_MS = 15 * 60 * 1000;
 
@@ -1387,8 +1399,6 @@ const NAME_LOOKUP_LIMIT = 10;
 const NAMED_FIRST_MAX = 2;
 /** Places a hit standing for a mass-produced listing family moves down. */
 const MASS_LISTING_DEMOTION = 5;
-/** Searches (semantic plus lexical fallbacks) running at once; past it callers get 503. */
-const MAX_IN_FLIGHT_SEARCHES = 32;
 
 const ACTION_CUES = [
   "send", "create", "generate", "get", "fetch", "list", "search", "update",

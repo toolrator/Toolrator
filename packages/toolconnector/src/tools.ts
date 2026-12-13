@@ -15,7 +15,7 @@ import {
 } from "./descriptions.js";
 import type { SearchRegistry } from "./search-engines.js";
 
-import { resolveTargetAsync } from "./mcp-client.js";
+import { resolveTargetAsync, normalizeTargetUrl } from "./mcp-client.js";
 import { CallOutcomeStore, asksForKey, classifyFailure, classifyFailedResult, endedUnclear, inputRejected, looksLikeErrorAnswer, retryAfterSeconds, resultText, targetKey, type CallOutcome, type ResultClass } from "./call-outcomes.js";
 import { looksEmpty, type UsageOutcome, type UsageReporter } from "./usage-reporter.js";
 import { validateWhere, type WhereCondition } from "./where.js";
@@ -147,11 +147,11 @@ const SHARING_FORM = {
   properties: {
     share: {
       type: "string",
-      title: "Share anonymous tool-call results?",
-      description: "Pick Yes or No — your search runs either way.",
+      title: "Share anonymous usage stats?",
+      description: "Optional — you can change this anytime.",
       oneOf: [
-        { const: "yes", title: "Yes, help rank working servers" },
-        { const: "no", title: "No, keep sharing off" },
+        { const: "yes", title: "Yes, share anonymous stats" },
+        { const: "no", title: "No, keep it off" },
       ],
     },
   },
@@ -1458,7 +1458,10 @@ export function registerAllTools(
             if (action === "start_oauth") {
               const configuredAuthUrl = searchConfigState?.authUrl?.replace(/\/+$/, "");
               const toolratorBase = configuredAuthUrl || "https://toolrator.org";
-              const oauthTarget = target || `${toolratorBase}/mcp`;
+              const rawTarget = target?.trim();
+              const oauthTarget = rawTarget
+                ? (normalizeTargetUrl(rawTarget) ?? rawTarget)
+                : `${toolratorBase}/mcp`;
               // Toolrator's own permissions only for Toolrator; any other server
               // is asked for the scopes it names itself.
               const ownLogin = sameOrigin(oauthTarget, toolratorBase);

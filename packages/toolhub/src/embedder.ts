@@ -52,6 +52,7 @@
 // ---------------------------------------------------------------------------
 
 import { resolve } from "node:path";
+import { computeHardwarePlan, detectHardware } from "./hardware.js";
 import { yieldToSearches } from "./search-first.js";
 
 export interface EmbeddingProvider {
@@ -543,16 +544,17 @@ export class Embedder implements EmbeddingProvider {
           enableCpuMemArena: (process.env.TOOLHUB_ONNX_MEM_ARENA || "").trim().toLowerCase() === "on",
         };
 
-        // Allow pinning ONNX worker threads (useful for resource-constrained
-        // environments where auto-detected thread counts cause oversubscription).
-        // The node backend reads session options; the wasm setting only
-        // applies when transformers falls back to wasm.
-        const onnxThreads = Number(process.env.TOOLHUB_ONNX_THREADS);
-        if (Number.isFinite(onnxThreads) && onnxThreads > 0) {
-          sessionOptions.intraOpNumThreads = Math.trunc(onnxThreads);
-          sessionOptions.interOpNumThreads = 1;
-          if (env.backends.onnx.wasm) env.backends.onnx.wasm.numThreads = onnxThreads;
-        }
+        // Pin ONNX worker threads to TOOLHUB_ONNX_THREADS if set, otherwise to
+        // the cgroup-aware hardware plan so local ONNX never oversubscribes
+        // container CPU quotas on shared hosts.
+        const explicitThreads = Number(process.env.TOOLHUB_ONNX_THREADS);
+        const onnxThreads =
+          Number.isFinite(explicitThreads) && explicitThreads > 0
+            ? Math.trunc(explicitThreads)
+            : computeHardwarePlan(detectHardware()).onnxThreads;
+        sessionOptions.intraOpNumThreads = onnxThreads;
+        sessionOptions.interOpNumThreads = 1;
+        if (env.backends.onnx.wasm) env.backends.onnx.wasm.numThreads = onnxThreads;
 
         // Preserve the previous quantized model choice across the library upgrade.
         return pipeline("feature-extraction", modelName, { dtype: "q8", device: "cpu", session_options: sessionOptions });

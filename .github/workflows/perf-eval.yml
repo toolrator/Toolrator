@@ -74,7 +74,7 @@ jobs:
         --memory ${{ matrix.config == '1c2g' && '2g' || '4g' }}
     services:
       meilisearch:
-        image: getmeili/meilisearch:v1.11
+        image: getmeili/meilisearch:v1.60.1
         env:
           MEILI_NO_ANALYTICS: "true"
           MEILI_HTTP_ADDR: "0.0.0.0:7702"
@@ -167,7 +167,7 @@ jobs:
       options: --cpus 1 --memory 2g
     services:
       meilisearch:
-        image: getmeili/meilisearch:v1.11
+        image: getmeili/meilisearch:v1.60.1
         env:
           MEILI_NO_ANALYTICS: "true"
           MEILI_HTTP_ADDR: "0.0.0.0:7702"
@@ -247,7 +247,7 @@ jobs:
       options: --cpus 2 --memory 4g
     services:
       meilisearch:
-        image: getmeili/meilisearch:v1.11
+        image: getmeili/meilisearch:v1.60.1
         env:
           MEILI_NO_ANALYTICS: "true"
           MEILI_HTTP_ADDR: "0.0.0.0:7702"

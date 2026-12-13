@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { computeHardwarePlan, detectHardware, type HardwarePlan } from "./hardware.js";
 
 // Auto-load .env from package root if present and not already loaded via --env-file
 function ensureEnvLoaded() {
@@ -178,6 +179,30 @@ export interface SearchEngineConfig {
   maxToolSemanticChars: number;
   maxDescriptionChars: number;
   maxSemanticChars: number;
+
+  /** Detected host/container hardware and auto-tuned cache/concurrency budgets. */
+  hardware: HardwarePlan;
+
+  /** Opt-in Meilisearch vector binary quantization (default false; irreversible per embedder). */
+  binaryQuantized: boolean;
+
+  /** Enable automatic background index maintenance (compaction, task pruning, staging cleanup). */
+  maintenanceEnabled: boolean;
+
+  /** Interval between automatic maintenance runs in minutes (default 360 = 6h). */
+  maintenanceIntervalMinutes: number;
+
+  /** Minimum wasted storage ratio (0..1) before auto-compacting an index (default 0.30). */
+  compactMinWasteRatio: number;
+
+  /** Minimum reclaimable storage in MiB before auto-compacting an index (default 256). */
+  compactMinWasteMb: number;
+
+  /** Retention window for finished backend tasks in hours (default 24). */
+  taskRetentionHours: number;
+
+  /** Max age in hours before orphaned `*_stage_*` indexes are cleaned up (default 24). */
+  staleStagingMaxAgeHours: number;
 }
 
 export function loadConfig(env: Record<string, string | undefined> = process.env): SearchEngineConfig {
@@ -185,6 +210,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   if (searchBackend !== "meilisearch" && searchBackend !== "memory") {
     throw new Error(`Invalid SEARCH_BACKEND: "${searchBackend}". Must be "meilisearch" or "memory".`);
   }
+  const hardware = computeHardwarePlan(detectHardware(env), env);
 
   return {
     host: readString(env, "HOST", "127.0.0.1"),
@@ -233,6 +259,14 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     maxToolSemanticChars: readInt(env, "TOOLHUB_MAX_TOOL_SEMANTIC_CHARS", 8000),
     maxDescriptionChars: readInt(env, "TOOLHUB_MAX_DESCRIPTION_CHARS", 4096),
     maxSemanticChars: readInt(env, "TOOLHUB_MAX_SEMANTIC_CHARS", 16000),
+    hardware,
+    binaryQuantized: (env.TOOLHUB_BINARY_QUANTIZED ?? "").trim().toLowerCase() === "on" || (env.TOOLHUB_BINARY_QUANTIZED ?? "").trim().toLowerCase() === "true",
+    maintenanceEnabled: readBool(env, "TOOLHUB_MAINTENANCE_ENABLED", searchBackend === "meilisearch"),
+    maintenanceIntervalMinutes: readInt(env, "TOOLHUB_MAINTENANCE_INTERVAL_MINUTES", 360),
+    compactMinWasteRatio: Math.min(0.95, Math.max(0.05, readFloat(env, "TOOLHUB_COMPACT_MIN_WASTE_RATIO", 0.30))),
+    compactMinWasteMb: readInt(env, "TOOLHUB_COMPACT_MIN_WASTE_MB", 256),
+    taskRetentionHours: readInt(env, "TOOLHUB_TASK_RETENTION_HOURS", 24),
+    staleStagingMaxAgeHours: readInt(env, "TOOLHUB_STAGING_MAX_AGE_HOURS", 24),
   };
 }
 

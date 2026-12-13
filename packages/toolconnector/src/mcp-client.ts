@@ -72,19 +72,45 @@ export function isHttpUrl(value: string): boolean {
   }
 }
 
-export function resolveTarget(target: string): ResolvedTarget {
-  const trimmed = target.trim();
+const LOCAL_HOST_WITH_PORT_OR_PATH = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?(?:[/?#].*)?$/i;
+const PUBLIC_HOST_WITH_PORT_OR_PATH = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?::\d{1,5})?(?:[/?#].*)$/i;
 
-  if (isHttpUrl(trimmed)) {
+/**
+ * Normalize a scheme-less host+path/port target such as "toolrator.org/mcp"
+ * or "localhost:8080/mcp" into an http(s) URL. Rejects explicit non-http
+ * schemes (ftp:, file:, javascript:) and bare words without a host.
+ */
+export function normalizeTargetUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  if (isHttpUrl(trimmed)) return trimmed;
+  // Explicit scheme other than http(s) — never prepend https:// to ftp://, javascript:, etc.
+  if (/^[a-z][a-z0-9+.-]*:(?!\d+(?:[/?#]|$))/i.test(trimmed)) return null;
+  if (LOCAL_HOST_WITH_PORT_OR_PATH.test(trimmed)) {
+    const candidate = `http://${trimmed}`;
+    return isHttpUrl(candidate) ? candidate : null;
+  }
+  if (PUBLIC_HOST_WITH_PORT_OR_PATH.test(trimmed)) {
+    const candidate = `https://${trimmed}`;
+    return isHttpUrl(candidate) ? candidate : null;
+  }
+  return null;
+}
+
+export function resolveTarget(target: string): ResolvedTarget {
+  const normalized = normalizeTargetUrl(target);
+
+  if (normalized) {
     return {
       kind: "direct_http",
-      url: trimmed,
+      url: normalized,
       trustLevel: "external_connection",
+      ...(normalized !== target.trim() ? { originalTarget: target.trim() } : {}),
     };
   }
 
   throw new Error(
-    `Invalid target: "${target}". Provide an external http(s) URL (e.g. "http://localhost:8080/mcp").`
+    `Invalid target: "${target}". Provide an external http(s) URL (e.g. "https://toolrator.org/mcp" or "toolrator.org/mcp").`
   );
 }
 

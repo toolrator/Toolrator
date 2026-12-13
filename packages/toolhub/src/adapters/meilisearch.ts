@@ -15,12 +15,13 @@
 // config to select it.
 // ---------------------------------------------------------------------------
 
-import { MeiliSearch, type SearchResponse, type Index } from "meilisearch";
+import { Meilisearch, type SearchResponse, type Index } from "meilisearch";
 import { randomUUID } from "node:crypto";
 import { encodeServerId } from "../tool-indexer.js";
 import type {
   EmbeddingMeta,
   IndexListEntry,
+  IndexStorageStats,
   LabelStore,
   BackfillLease,
   DocumentPatch,
@@ -61,6 +62,9 @@ export interface MeiliSearchAdapterConfig {
 
   /** Name of the metadata index (default "toolhub_meta"). */
   metaIndexName?: string;
+
+  /** Opt-in binary quantization for Meilisearch vector indexes (default false). */
+  binaryQuantized?: boolean;
 }
 
 /** Attributes that users can filter on. */
@@ -69,24 +73,39 @@ const FILTERABLE_ATTRIBUTES = ["tags", "provider", "health_status", "auth_status
 /** Attributes that appear in facet distributions. */
 const FACET_ATTRIBUTES = ["tags", "provider", "health_status"];
 
-/** Attributes used for text search ranking. Order matters — higher = more weight. */
-const SEARCHABLE_ATTRIBUTES = [
+/**
+ * Attributes used for text search ranking on `mcp_servers`. Order matters —
+ * higher = more weight. When the dedicated `mcp_tools` index is enabled,
+ * `capabilities` is intentionally kept out of lexical indexing (it stays in
+ * `displayedAttributes`) because `mcp_tools` already indexes every tool with
+ * its own vector — indexing nested capabilities inside `mcp_servers` duplicated
+ * hundreds of thousands of tools in LMDB and bloated the index by gigabytes.
+ */
+const SEARCHABLE_ATTRIBUTES_BASE = [
   "mcp_name",
   "display_name",
   "description",
   "tags",
   "provider",
+];
+
+const SEARCHABLE_ATTRIBUTES_WITH_CAPABILITIES = [
+  ...SEARCHABLE_ATTRIBUTES_BASE,
   "capabilities",
 ];
 
 /** Attributes that can be used for sorting. */
 const SORTABLE_ATTRIBUTES = ["mcp_name", "updated_at"];
 
-/** Tool index searchable attributes. */
+/**
+ * Tool index searchable attributes. `compact_schema` is kept in
+ * `displayedAttributes` and folded into the tool's semantic vector, but left
+ * out of lexical indexing so schema boilerplate (`string`, `object`, `optional`,
+ * `limit`, etc.) does not bloat the inverted index or dilute word matches.
+ */
 const TOOL_SEARCHABLE_ATTRIBUTES = [
   "tool_name",
   "tool_description",
-  "compact_schema",
   "server_display_name",
   "tags",
   "provider",
@@ -153,10 +172,16 @@ function withVectorOptOut<T extends Record<string, any>>(docs: T[]): T[] {
   });
 }
 
-function serverSettings(dimensions: number): Record<string, unknown> {
+export function serverSettings(
+  dimensions: number,
+  options: { toolIndexEnabled?: boolean; binaryQuantized?: boolean } = {},
+): Record<string, unknown> {
+  const toolIndexEnabled = options.toolIndexEnabled ?? true;
   return {
     filterableAttributes: FILTERABLE_ATTRIBUTES,
-    searchableAttributes: SEARCHABLE_ATTRIBUTES,
+    searchableAttributes: toolIndexEnabled
+      ? SEARCHABLE_ATTRIBUTES_BASE
+      : SEARCHABLE_ATTRIBUTES_WITH_CAPABILITIES,
     sortableAttributes: SORTABLE_ATTRIBUTES,
     displayedAttributes: [
       "id", "mcp_name", "display_name", "description", "tags", "provider",
@@ -165,11 +190,24 @@ function serverSettings(dimensions: number): Record<string, unknown> {
       "auth_status", "auth_source", "auth_methods", "oauth_clients", "url_variables",
     ],
     typoTolerance: { enabled: true, minWordSizeForTypos: { oneTypo: 4, twoTypos: 8 } },
-    ...(dimensions > 0 ? { embedders: { default: { source: "userProvided", dimensions } } } : {}),
+    ...(dimensions > 0
+      ? {
+          embedders: {
+            default: {
+              source: "userProvided",
+              dimensions,
+              ...(options.binaryQuantized ? { binaryQuantized: true } : {}),
+            },
+          },
+        }
+      : {}),
   };
 }
 
-function toolSettings(dimensions: number): Record<string, unknown> {
+export function toolSettings(
+  dimensions: number,
+  options: { binaryQuantized?: boolean } = {},
+): Record<string, unknown> {
   return {
     searchableAttributes: TOOL_SEARCHABLE_ATTRIBUTES,
     filterableAttributes: TOOL_FILTERABLE_ATTRIBUTES,
@@ -181,7 +219,17 @@ function toolSettings(dimensions: number): Record<string, unknown> {
       "server_popularity", "updated_at", "decided", "checked_call",
     ],
     typoTolerance: { enabled: true, minWordSizeForTypos: { oneTypo: 4, twoTypos: 8 } },
-    ...(dimensions > 0 ? { embedders: { default: { source: "userProvided", dimensions } } } : {}),
+    ...(dimensions > 0
+      ? {
+          embedders: {
+            default: {
+              source: "userProvided",
+              dimensions,
+              ...(options.binaryQuantized ? { binaryQuantized: true } : {}),
+            },
+          },
+        }
+      : {}),
   };
 }
 
@@ -200,14 +248,15 @@ const SERVER_RESULT_ATTRIBUTES = [
 export class MeiliSearchAdapter implements SearchAdapter, LabelStore {
   readonly toolIndexEnabled: boolean;
   readonly vectorSearchEnabled: boolean;
-  private searchClient: MeiliSearch;
-  private adminClient: MeiliSearch;
+  private searchClient: Meilisearch;
+  private adminClient: Meilisearch;
   private indexName: string;
   private toolIndexName: string;
   private metaIndexName: string;
   private host: string;
   private adminKey: string;
   private dimensions: number;
+  private binaryQuantized: boolean;
 
   constructor(config: MeiliSearchAdapterConfig) {
     this.indexName = config.indexName;
@@ -221,15 +270,16 @@ export class MeiliSearchAdapter implements SearchAdapter, LabelStore {
     this.dimensions = config.dimensions ?? 384;
     this.vectorSearchEnabled = this.dimensions > 0;
     this.toolIndexEnabled = config.toolIndexEnabled ?? true;
+    this.binaryQuantized = config.binaryQuantized ?? false;
 
     // Use separate clients for search vs admin to respect key scoping.
     // In production, the search key should be read-only.
-    this.searchClient = new MeiliSearch({
+    this.searchClient = new Meilisearch({
       host: config.url,
       apiKey: config.searchKey || config.adminKey || undefined,
     });
 
-    this.adminClient = new MeiliSearch({
+    this.adminClient = new Meilisearch({
       host: config.url,
       apiKey: config.adminKey || undefined,
     });
@@ -240,21 +290,34 @@ export class MeiliSearchAdapter implements SearchAdapter, LabelStore {
    * Call this once at startup.
    */
   async initialize(): Promise<void> {
-    // Enable experimental features (vector store) first
-    if (this.vectorSearchEnabled) try {
-      const response = await fetch(`${this.host}/experimental-features`, {
-        method: "PATCH",
-        headers: {
-          "Content-Type": "application/json",
-          ...(this.adminKey ? { Authorization: `Bearer ${this.adminKey}` } : {}),
-        },
-        body: JSON.stringify({ vectorStore: true }),
-      });
-      if (!response.ok) {
-        console.warn(`[meili] Warning: Could not enable vectorStore feature. Status: ${response.status}`);
+    // Enable experimental vectorStore ONLY on Meilisearch < 1.13 (it graduated
+    // to stable in v1.13 and the experimental flag was removed).
+    if (this.vectorSearchEnabled) {
+      let needsLegacyFlag = false;
+      try {
+        const version = await this.adminClient.getVersion();
+        needsLegacyFlag = isLegacyVectorStoreVersion(version.pkgVersion);
+        console.log(`[meili] Connected to Meilisearch v${version.pkgVersion}`);
+      } catch {
+        needsLegacyFlag = true;
       }
-    } catch (err) {
-      console.warn(`[meili] Warning: Failed to contact experimental-features endpoint:`, err);
+      if (needsLegacyFlag) {
+        try {
+          const response = await fetch(`${this.host}/experimental-features`, {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              ...(this.adminKey ? { Authorization: `Bearer ${this.adminKey}` } : {}),
+            },
+            body: JSON.stringify({ vectorStore: true }),
+          });
+          if (!response.ok) {
+            console.warn(`[meili] Warning: Could not enable vectorStore feature. Status: ${response.status}`);
+          }
+        } catch (err) {
+          console.warn(`[meili] Warning: Failed to contact experimental-features endpoint:`, err);
+        }
+      }
     }
 
     await this.ensureIndex(this.indexName);
@@ -268,7 +331,14 @@ export class MeiliSearchAdapter implements SearchAdapter, LabelStore {
     if (dimensionChange) {
       console.warn("[meili] Vector dimensions changed; keeping live settings until a staged reindex replaces the indexes");
     } else {
-      await this.waitForSuccess((await index.updateSettings(serverSettings(this.dimensions))).taskUid, "server settings");
+      await this.applySettingsIfChanged(
+        index,
+        serverSettings(this.dimensions, {
+          toolIndexEnabled: this.toolIndexEnabled,
+          binaryQuantized: this.binaryQuantized,
+        }),
+        "server settings",
+      );
     }
 
     if (this.toolIndexEnabled) {
@@ -286,10 +356,33 @@ export class MeiliSearchAdapter implements SearchAdapter, LabelStore {
 
     if (!deferSettings) {
       const index = this.adminClient.index(this.toolIndexName);
-      await this.waitForSuccess((await index.updateSettings(toolSettings(this.dimensions))).taskUid, "tool settings");
+      await this.applySettingsIfChanged(
+        index,
+        toolSettings(this.dimensions, { binaryQuantized: this.binaryQuantized }),
+        "tool settings",
+      );
     }
 
     console.log(`[meili] Tool index "${this.toolIndexName}" initialized with search and vector settings`);
+  }
+
+  private async applySettingsIfChanged(
+    index: Index<any>,
+    desired: Record<string, unknown>,
+    label: string,
+  ): Promise<void> {
+    try {
+      if (typeof index.getSettings === "function") {
+        const current = (await index.getSettings()) as Record<string, unknown>;
+        if (managedSettingsMatch(current, desired)) {
+          console.log(`[meili] Settings for "${index.uid}" already up to date`);
+          return;
+        }
+      }
+    } catch {
+      // Fall through and apply settings unconditionally if read fails.
+    }
+    await this.waitForSuccess((await index.updateSettings(desired)).taskUid, label);
   }
 
   /** Ensure the tiny metadata index exists (fingerprint storage). */
@@ -575,20 +668,39 @@ export class MeiliSearchAdapter implements SearchAdapter, LabelStore {
         await this.waitForSuccess((await this.adminClient.createIndex(name, { primaryKey: "id" })).taskUid, `create ${name}`);
       }
       const stagedServer = this.adminClient.index<SearchDocument>(stagedServerName);
-      await this.waitForSuccess((await stagedServer.updateSettings(serverSettings(this.dimensions))).taskUid, "stage server settings");
+      await this.waitForSuccess(
+        (
+          await stagedServer.updateSettings(
+            serverSettings(this.dimensions, {
+              toolIndexEnabled: this.toolIndexEnabled,
+              binaryQuantized: this.binaryQuantized,
+            }),
+          )
+        ).taskUid,
+        "stage server settings",
+      );
       for (let i = 0; i < servers.length; i += 500) {
         const documents = servers.slice(i, i + 500).map((doc) => ({ ...doc, id: encodeDocumentId(doc.mcp_name) }));
         await this.waitForSuccess((await stagedServer.addDocuments(withVectorOptOut(documents))).taskUid, "stage servers");
       }
 
-      const swaps = [{ indexes: [this.indexName, stagedServerName] }];
+      const swaps: Array<{ indexes: [string, string]; rename: boolean }> = [
+        { indexes: [this.indexName, stagedServerName], rename: false },
+      ];
       if (this.toolIndexEnabled) {
         const stagedTools = this.adminClient.index<ToolDocument>(stagedToolName);
-        await this.waitForSuccess((await stagedTools.updateSettings(toolSettings(this.dimensions))).taskUid, "stage tool settings");
+        await this.waitForSuccess(
+          (
+            await stagedTools.updateSettings(
+              toolSettings(this.dimensions, { binaryQuantized: this.binaryQuantized }),
+            )
+          ).taskUid,
+          "stage tool settings",
+        );
         for (let i = 0; i < tools.length; i += 500) {
           await this.waitForSuccess((await stagedTools.addDocuments(withVectorOptOut(tools.slice(i, i + 500)))).taskUid, "stage tools");
         }
-        swaps.push({ indexes: [this.toolIndexName, stagedToolName] });
+        swaps.push({ indexes: [this.toolIndexName, stagedToolName], rename: false });
       }
       await this.waitForSuccess((await this.adminClient.swapIndexes(swaps)).taskUid, "swap search indexes");
       swapped = true;
@@ -894,6 +1006,88 @@ export class MeiliSearchAdapter implements SearchAdapter, LabelStore {
     await this.waitForSuccess(task.taskUid, "write embedding fingerprint");
   }
 
+  // -------------------------------------------------------------------------
+  // Storage observability & self-healing maintenance (Meilisearch v1.23+)
+  // -------------------------------------------------------------------------
+
+  async getStorageStats(): Promise<IndexStorageStats[]> {
+    const uids = this.toolIndexEnabled ? [this.indexName, this.toolIndexName] : [this.indexName];
+    const out: IndexStorageStats[] = [];
+    for (const uid of uids) {
+      try {
+        const stats = (await this.adminClient.index(uid).getStats()) as unknown as Record<string, unknown>;
+        out.push({
+          uid,
+          numberOfDocuments: typeof stats.numberOfDocuments === "number" ? stats.numberOfDocuments : 0,
+          isIndexing: stats.isIndexing === true,
+          ...(typeof stats.indexSize === "number" ? { indexSize: stats.indexSize } : {}),
+          ...(typeof stats.usedIndexSize === "number" ? { usedIndexSize: stats.usedIndexSize } : {}),
+          ...(typeof stats.rawDocumentDbSize === "number" ? { rawDocumentDbSize: stats.rawDocumentDbSize } : {}),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/not found|404/i.test(msg)) throw err;
+      }
+    }
+    return out;
+  }
+
+  async hasActiveTasks(): Promise<boolean> {
+    const res = await this.adminClient.tasks.getTasks({
+      statuses: ["enqueued", "processing"],
+      limit: 1,
+    });
+    return (res.total ?? res.results.length) > 0;
+  }
+
+  async compactIndex(uid: string): Promise<"compacted" | "unsupported"> {
+    try {
+      const task = await this.adminClient.index(uid).compact();
+      await this.waitForSuccess(task.taskUid, `compact ${uid}`, 1_800_000);
+      return "compacted";
+    } catch (err: unknown) {
+      const e = err as { httpStatus?: number; response?: { status?: number }; message?: string };
+      const status = e?.httpStatus ?? e?.response?.status;
+      const msg = e?.message ?? "";
+      if (status === 404 || status === 405 || /404|405|not found|method not allowed/i.test(msg)) {
+        return "unsupported";
+      }
+      throw err;
+    }
+  }
+
+  async pruneFinishedTasks(before: Date): Promise<boolean> {
+    try {
+      const task = await this.adminClient.tasks.deleteTasks({
+        statuses: ["succeeded", "failed", "canceled"],
+        beforeFinishedAt: before.toISOString(),
+      });
+      await this.waitForSuccess(task.taskUid, "prune finished tasks");
+      return true;
+    } catch (err: unknown) {
+      const e = err as { httpStatus?: number; response?: { status?: number }; message?: string };
+      const status = e?.httpStatus ?? e?.response?.status;
+      if (status === 404 || status === 405) return false;
+      throw err;
+    }
+  }
+
+  async cleanupStaleStagingIndexes(maxAgeMs: number): Promise<string[]> {
+    const prefixes = [`${this.indexName}_stage_`, `${this.toolIndexName}_stage_`];
+    const cutoff = Date.now() - maxAgeMs;
+    const { results } = await this.adminClient.getRawIndexes({ limit: 100 });
+    const removed: string[] = [];
+    for (const info of results) {
+      if (!prefixes.some((p) => info.uid.startsWith(p))) continue;
+      const created = info.createdAt ? new Date(info.createdAt).getTime() : 0;
+      if (created > 0 && created > cutoff) continue;
+      const task = await this.adminClient.deleteIndex(info.uid);
+      await this.waitForSuccess(task.taskUid, `remove stale staging index ${info.uid}`);
+      removed.push(info.uid);
+    }
+    return removed;
+  }
+
   // ---------------------------------------------------------------------------
   // Internal helpers
   // ---------------------------------------------------------------------------
@@ -1102,7 +1296,7 @@ export class MeiliSearchAdapter implements SearchAdapter, LabelStore {
     return this.adminClient.index<SearchDocument>(this.indexName);
   }
 
-  private async waitForSuccess(taskUid: number, action: string): Promise<void> {
+  private async waitForSuccess(taskUid: number, action: string, timeout = 120_000): Promise<void> {
     // Task polling can hit transient backend errors (prod: 408 Request Timeout
     // during concurrent read/write storms — one such poll failed a 9-minute
     // batch mid-flight on 2026-10-16). The task itself keeps running, so the
@@ -1111,7 +1305,7 @@ export class MeiliSearchAdapter implements SearchAdapter, LabelStore {
     for (let attempt = 1; ; attempt++) {
       let task;
       try {
-        task = await this.adminClient.waitForTask(taskUid, { timeOutMs: 120_000, intervalMs: 100 });
+        task = await this.adminClient.tasks.waitForTask(taskUid, { timeout, interval: 100 });
       } catch (err) {
         if (attempt >= attempts || !isTransientMeiliError(err)) throw err;
         const message = err instanceof Error ? err.message : String(err);
@@ -1262,4 +1456,51 @@ function storedEmbeddingOf(doc: Record<string, unknown>): StoredEmbedding {
     vector: vector && vector.length > 0 ? vector : null,
     fields,
   };
+}
+
+/** True for Meilisearch < 1.13 where vector search still needed the experimental feature flag. */
+export function isLegacyVectorStoreVersion(pkgVersion: string): boolean {
+  const m = pkgVersion.trim().match(/^(\d+)\.(\d+)/);
+  if (!m) return false;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  return major < 1 || (major === 1 && minor < 13);
+}
+
+/** Compares only the settings fields managed by toolhub so clean restarts skip redundant tasks. */
+export function managedSettingsMatch(
+  current: Record<string, unknown>,
+  desired: Record<string, unknown>,
+): boolean {
+  const sameOrderedList = (a: unknown, b: unknown): boolean =>
+    Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i]);
+  const sameSet = (a: unknown, b: unknown): boolean => {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    const sa = [...a].map(String).sort();
+    const sb = [...b].map(String).sort();
+    return sa.every((v, i) => v === sb[i]);
+  };
+
+  if (!sameOrderedList(current.searchableAttributes, desired.searchableAttributes)) return false;
+  if (!sameSet(current.filterableAttributes, desired.filterableAttributes)) return false;
+  if (!sameSet(current.sortableAttributes, desired.sortableAttributes)) return false;
+  if (!sameOrderedList(current.displayedAttributes, desired.displayedAttributes)) return false;
+
+  const curTypo = current.typoTolerance as { enabled?: unknown; minWordSizeForTypos?: { oneTypo?: unknown; twoTypos?: unknown } } | undefined;
+  const desTypo = desired.typoTolerance as { enabled?: unknown; minWordSizeForTypos?: { oneTypo?: unknown; twoTypos?: unknown } } | undefined;
+  if (
+    curTypo?.enabled !== desTypo?.enabled ||
+    curTypo?.minWordSizeForTypos?.oneTypo !== desTypo?.minWordSizeForTypos?.oneTypo ||
+    curTypo?.minWordSizeForTypos?.twoTypos !== desTypo?.minWordSizeForTypos?.twoTypos
+  ) {
+    return false;
+  }
+
+  const desEmb = (desired.embedders as { default?: { source?: unknown; dimensions?: unknown; binaryQuantized?: unknown } } | undefined)?.default;
+  const curEmb = (current.embedders as { default?: { source?: unknown; dimensions?: unknown; binaryQuantized?: unknown } } | undefined)?.default;
+  if (desEmb) {
+    if (!curEmb || curEmb.source !== desEmb.source || curEmb.dimensions !== desEmb.dimensions) return false;
+    if (desEmb.binaryQuantized === true && curEmb.binaryQuantized !== true) return false;
+  }
+  return true;
 }

@@ -40,7 +40,7 @@ version changes and verify root `npm ci`.
 - Build: `npm run build` (tsc) · Typecheck: `npm run typecheck` (tsc --noEmit) ·
   Dev-run: `npm run dev` (tsx) — per package.
 - toolhub (backend): `SEARCH_BACKEND=memory npm run dev` → `http://127.0.0.1:7600`;
-  needs no external services in memory mode. For Meili mode, docker: `docker run -d -p 7700:7700 getmeili/meilisearch:v1.11`
+  needs no external services in memory mode. For Meili mode, docker: `docker run -d -p 7700:7700 getmeili/meilisearch:v1.60.1`
 - toolpanel: `npm run dev` → `http://127.0.0.1:7800`.
 - toolconnector: a stdio server — don't run it interactively; drive it from an
   MCP client or the tests. It uses port 29310 for the e2e auth-sim and 29410 for

@@ -232,6 +232,10 @@ export interface IndexerOptions {
    * nothing is sent anywhere.
    */
   labeler?: ToolLabeler | null;
+  /** Hardware-scaled byte cap for the in-memory vector deduplication LRU. */
+  vectorCacheBytes?: number;
+  /** Hardware-scaled entry cap for the in-memory vector deduplication LRU. */
+  vectorCacheEntries?: number;
 }
 
 function envPositiveInt(name: string, fallback: number): number {
@@ -241,11 +245,7 @@ function envPositiveInt(name: string, fallback: number): number {
 
 export class Indexer {
   readonly adapter: SearchAdapter;
-  private readonly vectorCache = new LRUCache<string, number[]>({
-    max: 2000,
-    maxSize: 32 * 1024 * 1024,
-    sizeCalculation: (vector) => vector.length * 8,
-  });
+  private readonly vectorCache: LRUCache<string, number[]>;
   /** Servers of a running push that wait for its last request, by mcp_name (IndexBatchOptions.more). */
   private readonly held = new Map<string, PreparedServer>();
 
@@ -256,6 +256,11 @@ export class Indexer {
     private readonly options: IndexerOptions = {},
   ) {
     this.adapter = adapter;
+    this.vectorCache = new LRUCache<string, number[]>({
+      max: options.vectorCacheEntries ?? 2000,
+      maxSize: options.vectorCacheBytes ?? 32 * 1024 * 1024,
+      sizeCalculation: (vector) => vector.length * 8,
+    });
   }
 
   private get maxDescriptionChars(): number {

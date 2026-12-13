@@ -23,10 +23,12 @@ function mockAdapter(failAction?: string) {
     createIndex: (name: string) => task(`create:${name}`),
     deleteIndex: (name: string) => task(`delete:${name}`),
     swapIndexes: () => task("swap"),
-    waitForTask: async (uid: number) => ({
-      status: tasks.get(uid)?.startsWith(failAction ?? "\u0000") ? "failed" : "succeeded",
-      error: { message: "simulated task failure" },
-    }),
+    tasks: {
+      waitForTask: async (uid: number) => ({
+        status: tasks.get(uid)?.startsWith(failAction ?? "\u0000") ? "failed" : "succeeded",
+        error: { message: "simulated task failure" },
+      }),
+    },
     index: (name: string) => ({
       updateSettings: () => task(`settings:${name}`),
       addDocuments: () => task(`documents:${name}`),
@@ -219,7 +221,9 @@ function mockCaptureAdapter() {
     createIndex: (name: string) => task(`create:${name}`),
     deleteIndex: (name: string) => task(`delete:${name}`),
     swapIndexes: () => task("swap"),
-    waitForTask: async (uid: number) => ({ status: tasks.has(uid) ? "succeeded" : "failed", error: null }),
+    tasks: {
+      waitForTask: async (uid: number) => ({ status: tasks.has(uid) ? "succeeded" : "failed", error: null }),
+    },
     index: (name: string) => ({
       updateSettings: () => task(`settings:${name}`),
       addDocuments: (documents: Array<Record<string, unknown>>) => {
@@ -346,4 +350,79 @@ test("backfill lease: only a missing document reads as free; other errors are no
   failure = new Error("fetch failed");
   await assert.rejects(adapter.readBackfillLease(), /fetch failed/);
 });
+
+test("serverSettings & toolSettings drop bloated fields from lexical search while keeping them displayed", async () => {
+  const { serverSettings, toolSettings, isLegacyVectorStoreVersion, managedSettingsMatch } = await import("../src/adapters/meilisearch.js");
+
+  const srvWithTools = serverSettings(384, { toolIndexEnabled: true });
+  assert.equal((srvWithTools.searchableAttributes as string[]).includes("capabilities"), false);
+  assert.equal((srvWithTools.displayedAttributes as string[]).includes("capabilities"), true);
+  assert.equal((srvWithTools.embedders as any).default.binaryQuantized, undefined);
+
+  const srvWithoutTools = serverSettings(384, { toolIndexEnabled: false });
+  assert.equal((srvWithoutTools.searchableAttributes as string[]).includes("capabilities"), true);
+
+  const tools = toolSettings(384);
+  assert.equal((tools.searchableAttributes as string[]).includes("compact_schema"), false);
+  assert.equal((tools.displayedAttributes as string[]).includes("compact_schema"), true);
+
+  const bqTools = toolSettings(384, { binaryQuantized: true });
+  assert.equal((bqTools.embedders as any).default.binaryQuantized, true);
+
+  assert.equal(isLegacyVectorStoreVersion("1.11.3"), true);
+  assert.equal(isLegacyVectorStoreVersion("1.13.0"), false);
+  assert.equal(isLegacyVectorStoreVersion("1.60.1"), false);
+
+  // Meilisearch sorts filterable/sortable attributes alphabetically and adds extra keys.
+  assert.equal(
+    managedSettingsMatch(
+      {
+        ...srvWithTools,
+        filterableAttributes: [...(srvWithTools.filterableAttributes as string[])].sort(),
+        extraFieldFromNewMeili: true,
+      },
+      srvWithTools,
+    ),
+    true,
+  );
+  assert.equal(
+    managedSettingsMatch(
+      { ...srvWithTools, searchableAttributes: ["mcp_name", "capabilities"] },
+      srvWithTools,
+    ),
+    false,
+  );
+});
+
+test("cleanupStaleStagingIndexes deletes only old orphaned staging indexes", async () => {
+  const adapter = new MeiliSearchAdapter({ url: "http://localhost:7700", searchKey: "", adminKey: "", indexName: "mcp_servers" });
+  const deleted: string[] = [];
+  const oldIso = new Date(Date.now() - 48 * 3600_000).toISOString();
+  const freshIso = new Date(Date.now() - 10 * 60_000).toISOString();
+  Object.assign(adapter, {
+    adminClient: {
+      getRawIndexes: async () => ({
+        results: [
+          { uid: "mcp_servers", createdAt: oldIso },
+          { uid: "mcp_tools", createdAt: oldIso },
+          { uid: "mcp_servers_stage_old", createdAt: oldIso },
+          { uid: "mcp_tools_stage_fresh", createdAt: freshIso },
+          { uid: "unrelated_stage_old", createdAt: oldIso },
+        ],
+      }),
+      deleteIndex: async (uid: string) => {
+        deleted.push(uid);
+        return { taskUid: deleted.length };
+      },
+      tasks: {
+        waitForTask: async () => ({ status: "succeeded", error: null }),
+      },
+    },
+  });
+
+  const removed = await adapter.cleanupStaleStagingIndexes(24 * 3600_000);
+  assert.deepEqual(removed, ["mcp_servers_stage_old"]);
+  assert.deepEqual(deleted, ["mcp_servers_stage_old"]);
+});
+
 

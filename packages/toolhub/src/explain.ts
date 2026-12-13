@@ -240,9 +240,12 @@ export function explainServer(doc: SearchDocument, now: number = Date.now()): Ex
       ? { none: "no sign-in needed", oauth: "an OAuth sign-in needed", api_key: "a key or token needed", required: "a sign-in of an unstated kind needed", unknown: "nothing says whether a sign-in is needed" }[g.value] ?? `login ${g.value}`
       : { free: "free", partly_paid: "free up to a point, then paid", paid: "paid per call", unknown: "cost not stated" }[g.value] ?? `cost ${g.value}`;
     const fix = g.kind === "login" ? loginFix(g.value, g.detail) : costFix(g.value, g.detail);
+    const fromSource = src
+      ? (src.detail.startsWith("a ") ? ` (from ${src.detail})` : ` (from the ${src.detail})`)
+      : "";
     add({
       id: `${g.kind}.${g.value}${g.detail ? `.${g.detail}` : ""}`, topic: g.kind,
-      fact: `${n} of ${tools.length} tools: ${what}${src ? ` (from the ${src.detail})` : ""}.`,
+      fact: `${n} of ${tools.length} tools: ${what}${fromSource}.`,
       source: src?.source ?? "set_by_index", source_detail: src ? g.detail : "nothing stated or observed", date: indexedAt,
       effect: (g.kind === "login" ? LOGIN_EFFECT : COST_EFFECT)[g.value] ?? "Shown to agents as is.",
       ...(fix ? { fix, fix_guide: g.kind === "login" ? "login" : "cost" } : {}),

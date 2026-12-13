@@ -599,6 +599,35 @@ export interface SearchAdapter {
 
   /** Persist the embedding fingerprint document. */
   writeEmbeddingMeta(meta: EmbeddingMeta): Promise<void>;
+
+  // -------------------------------------------------------------------------
+  // Storage observability & self-healing maintenance (optional)
+  // -------------------------------------------------------------------------
+
+  /** Storage & fragmentation stats for managed indexes (servers, tools). */
+  getStorageStats?(): Promise<IndexStorageStats[]>;
+
+  /** True when the backend currently has enqueued or processing write tasks. */
+  hasActiveTasks?(): Promise<boolean>;
+
+  /** Trigger live index compaction to reclaim fragmented storage (Meilisearch v1.23+). */
+  compactIndex?(uid: string): Promise<"compacted" | "unsupported">;
+
+  /** Prune finished backend tasks older than the given date. */
+  pruneFinishedTasks?(before: Date): Promise<boolean>;
+
+  /** Delete orphaned staging indexes (`*_stage_*`) older than maxAgeMs; returns deleted UIDs. */
+  cleanupStaleStagingIndexes?(maxAgeMs: number): Promise<string[]>;
+}
+
+/** Per-index storage metrics returned by adapters that expose LMDB/disk sizing. */
+export interface IndexStorageStats {
+  uid: string;
+  numberOfDocuments: number;
+  isIndexing: boolean;
+  indexSize?: number;
+  usedIndexSize?: number;
+  rawDocumentDbSize?: number;
 }
 
 /**
