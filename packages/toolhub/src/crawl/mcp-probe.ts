@@ -15,12 +15,14 @@ export interface McpRpcResult {
   data?: Record<string, unknown> | null;
   error?: string;
   status?: number;
+  sessionId?: string | null;
 }
 
 export interface McpRequestOptions {
   timeoutMs?: number;
   allowLoopback?: boolean;
   fetcher?: (url: string, init?: PublicFetchOptions) => Promise<Response>;
+  sessionId?: string | null;
 }
 
 function parseSseForMessage(buffer: string, expectedId: string | number): McpRpcResult {
@@ -70,6 +72,10 @@ export async function executeMcpRequest(
     }
   }
 
+  if (opts.sessionId) {
+    headers["Mcp-Session-Id"] = opts.sessionId;
+  }
+
   const controller = new AbortController();
   let bodyDone = false;
   const safeAbort = () => {
@@ -91,6 +97,8 @@ export async function executeMcpRequest(
       timeoutMs,
     });
 
+    const sessionId = postRes.headers.get("mcp-session-id");
+
     if (!postRes.ok) {
       const data = (await postRes.json().catch(() => null)) as Record<string, unknown> | null;
       bodyDone = true;
@@ -99,6 +107,7 @@ export async function executeMcpRequest(
         success: false,
         data,
         status: postRes.status,
+        sessionId,
         error: `HTTP ${postRes.status}${challenge ? ` — ${challenge.slice(0, 200)}` : ""}`,
       };
     }
@@ -106,7 +115,7 @@ export async function executeMcpRequest(
     const contentType = postRes.headers.get("content-type") || "";
     if (contentType.includes("text/event-stream")) {
       const reader = postRes.body?.getReader();
-      if (!reader) return { success: false, error: "No SSE response body" };
+      if (!reader) return { success: false, sessionId, error: "No SSE response body" };
       const decoder = new TextDecoder();
       let buffer = "";
       try {
@@ -114,8 +123,8 @@ export async function executeMcpRequest(
           const { value, done } = await reader.read();
           buffer += decoder.decode(value, { stream: !done });
           const parsed = parseSseForMessage(buffer, rpcMessage.id);
-          if (parsed.success) return parsed;
-          if (done) return { success: false, error: "Stream ended without response" };
+          if (parsed.success) return { ...parsed, sessionId };
+          if (done) return { success: false, sessionId, error: "Stream ended without response" };
         }
       } finally {
         await reader.cancel().catch(() => {});
@@ -130,9 +139,9 @@ export async function executeMcpRequest(
       resJson.id !== rpcMessage.id ||
       (!("result" in resJson) && !("error" in resJson))
     ) {
-      return { success: false, error: "Endpoint did not return a matching JSON-RPC response." };
+      return { success: false, sessionId, error: "Endpoint did not return a matching JSON-RPC response." };
     }
-    return { success: true, data: resJson };
+    return { success: true, data: resJson, sessionId };
   } catch (err) {
     return { success: false, error: err instanceof Error ? err.message : String(err) };
   } finally {
@@ -146,3 +155,30 @@ export const CRAWLER_META = {
   "io.modelcontextprotocol/clientCapabilities": {},
   "io.modelcontextprotocol/clientInfo": { name: "toolhub-crawler", version: "1.0.0" },
 };
+
+/**
+ * Legacy MCP 2025-11-25 fallback for stateful servers that reject stateless
+ * requests with a missing-session or initialize-required error. Returns the
+ * server's `Mcp-Session-Id` header if one was issued, or null otherwise.
+ */
+export async function initializeLegacySession(
+  baseUrl: string,
+  opts: McpRequestOptions = {},
+): Promise<string | null> {
+  const res = await executeMcpRequest(
+    baseUrl,
+    {
+      jsonrpc: "2.0",
+      id: `check-init-${Date.now()}`,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-11-25",
+        capabilities: {},
+        clientInfo: { name: "toolhub-crawler", version: "1.0.0" },
+      },
+    },
+    opts,
+  );
+  if (!res.success || !res.sessionId) return null;
+  return res.sessionId;
+}

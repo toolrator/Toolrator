@@ -169,6 +169,16 @@ export function rejectsModernProtocol(res: McpRpcResult): boolean {
   );
 }
 
+/** True when a legacy MCP 2025-11-25 server rejects stateless calls without an initialized session. */
+export function needsLegacySession(res: McpRpcResult): boolean {
+  const e = rpcErrorOf(res);
+  const body = res.data ? JSON.stringify(res.data).slice(0, 500) : "";
+  const text = `${e?.message ?? ""} ${res.error ?? ""} ${body}`;
+  return /missing session|no valid session|mcp-session-id|session id (?:is )?required|server not initialized|must be initialized|start with initialize/i.test(
+    text,
+  );
+}
+
 const stable = (v: unknown): unknown => {
   if (Array.isArray(v)) return v.map(stable);
   if (v && typeof v === "object") {
@@ -206,18 +216,15 @@ export function isSafeToProbe(tool: Record<string, unknown>): boolean {
   if (!name || name.length > 128) return false;
   const ann = (tool.annotations ?? {}) as Record<string, unknown>;
   if (ann.destructiveHint === true) return false;
+  if (ann.readOnlyHint !== true) return false;
   const spaced = name.replace(/([a-z0-9])([A-Z])/g, "$1_$2");
   if (UNSAFE_NAME.test(spaced)) return false;
-  const schema = (tool.inputSchema ?? {}) as { required?: unknown };
-  const required = Array.isArray(schema.required)
-    ? schema.required.filter((r) => typeof r === "string")
-    : [];
-  if (required.length > 0) return true;
-  return ann.readOnlyHint === true;
+  return true;
 }
 
 export type ProbeOutcome =
   | "ok"
+  | "empty"
   | "payment_required"
   | "auth_required"
   | "invalid_arguments"
@@ -228,9 +235,11 @@ export type ProbeOutcome =
 const PAYMENT_TEXT =
   /\b402\b|payment[ _-]?required|x402|insufficient (?:funds|balance|credits)|requires? (?:a )?payment|pay(?:ment)? (?:to|before) (?:call|use)|PAYMENT-REQUIRED|out of credits|no credits/i;
 const AUTH_TEXT =
-  /\b401\b|\b403\b|unauthori[sz]ed|forbidden|api[ _-]?key (?:is )?(?:required|missing|invalid|not (?:set|provided))|missing (?:api[ _-]?key|token|credentials)|authentication required|login required|sign[ -]?in required|invalid (?:token|credentials)|not authenticated/i;
+  /\b401\b|\b403\b|unauthori[sz]ed|forbidden|api[ _-]?key (?:is )?(?:required|missing|invalid|not (?:set|provided))|missing (?:api[ _-]?key|token|credentials)|needs? (?:a |an )?(?:[\w-]+\s+)?(?:api[ _-]?key|key|token)|sign up with|claim a free key|free anonymous calls are used up|free (?:tier|quota|limit) (?:exceeded|exhausted|used up)|authentication required|login required|sign[ -]?in required|invalid (?:token|credentials)|not authenticated/i;
 const VALIDATION_TEXT =
-  /invalid (?:arguments?|params?|input)|validation|required (?:property|parameter|field|argument)|missing (?:required )?(?:property|parameter|field|argument)|is required|must (?:be|have)|expected .* (?:received|got)|-32602/i;
+  /invalid (?:arguments?|params?|input|request)|invalid_request|validation(?: error)?|required (?:property|parameter|field|argument)|missing (?:required )?(?:property|parameter|field|argument)|is required|must (?:be|have|not be)|not a valid\b|is not valid\b|expected .* (?:received|got)|bad request|malformed|-32602/i;
+const NOT_FOUND_TEXT =
+  /not[ _-]found|no (?:results?|records?|data|match(?:es)?|items?|products?|pages?|sounds?|listings?|pieces?|templates?|entries?|such)\b|does not exist|doesn't exist|unknown (?:id|user|symbol|ticker|city|item|record)|could not find|unable to find|aucun\b.*identifiant/i;
 const ANSWERED_BADLY =
   /No SSE response body|Stream ended without response|did not return a matching JSON-RPC response/;
 
@@ -274,6 +283,7 @@ export function classifyProbeResponse(
       return { outcome: "invalid_arguments", message: msg };
     }
     if (rpcError.code === -32601) return { outcome: "tool_not_found", message: msg };
+    if (NOT_FOUND_TEXT.test(msg)) return { outcome: "empty", message: msg };
     return { outcome: "server_error", message: msg };
   }
   const result = res.data?.result as ToolResult | undefined;
@@ -287,6 +297,9 @@ export function classifyProbeResponse(
   if (result.isError === true || hasRequiredArgs) {
     if (VALIDATION_TEXT.test(out)) {
       return { outcome: "invalid_arguments", message: out.slice(0, 500) };
+    }
+    if (result.isError === true && NOT_FOUND_TEXT.test(out)) {
+      return { outcome: "empty", message: out.slice(0, 500) };
     }
     return { outcome: result.isError === true ? "server_error" : "ok", message: out.slice(0, 500) };
   }

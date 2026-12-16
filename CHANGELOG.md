@@ -45,6 +45,16 @@ Package versions are independent; each version heading identifies its package an
 - Toolhub bounds search/cache work and concurrent index mutations, improves service-name matching, and isolates custom catalogs' tool indexes and embedding metadata.
 - Contributor setup commands, branch links, and user-facing npm commands now use the current public layout and `@latest` where appropriate.
 
+## [`@toolrator/toolhub` 0.2.1](https://github.com/toolrator/Toolrator/releases/tag/toolhub-v0.2.1) - 2026-12-16
+
+Improves live tool-probe accuracy by sending schema-valid test inputs strictly to `readOnlyHint: true` tools, separating clean "not found" responses from server crashes, and adding legacy stateful MCP session fallback.
+
+### Changed
+
+- **Toolhub:** `SiteChecker` now synthesizes minimal schema-valid test arguments (`src/crawl/probe-args.ts`) for required parameters instead of sending `{}`, and strictly restricts probing to tools with `annotations.readOnlyHint === true` and no write verbs.
+- **Toolhub:** refined probe outcome classification (`src/crawl/lifecycle.ts`) so clean `"not found / no match"` JSON-RPC replies record as `empty` (verified open) instead of `server_error`, tightened auth/validation detection, and updated `/admin/catalog/probe-report` to count `empty` separately from `unreachable`.
+- **Toolhub:** added legacy `Mcp-Session-Id` session initialization fallback (`initializeLegacySession`) for stateful MCP `2025-11-25` servers and raised the default per-site probe cap from 10 to 25 (`TOOLHUB_TOOLS_PER_SITE`).
+
 ## [`@toolrator/toolhub` 0.2.0](https://github.com/toolrator/Toolrator/releases/tag/toolhub-v0.2.0) - 2026-12-16
 
 Toolhub is now a self-contained search engine and crawler for the agent web: SQLite catalog, daily official MCP registry crawling, scheduled site and tool health probing, built-in `.well-known` domain discovery, and Meilisearch syncing with no external database or portal required.

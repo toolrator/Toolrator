@@ -337,6 +337,7 @@ describe("SiteChecker (live MCP 2026-07-28, legacy fallback, auth, tool probes, 
                   name: "premium_forecast",
                   description: "Paid forecast",
                   inputSchema: { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
+                  annotations: { readOnlyHint: true },
                 },
                 {
                   name: "delete_station",
@@ -355,6 +356,11 @@ describe("SiteChecker (live MCP 2026-07-28, legacy fallback, auth, tool probes, 
         return;
       }
       if (rpc.method === "tools/call" && rpc.params?.name === "premium_forecast") {
+        const args = (rpc.params as { arguments?: Record<string, unknown> }).arguments ?? {};
+        if (typeof args.city !== "string" || args.city.length === 0) {
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, error: { code: -32602, message: "Missing required city" } }));
+          return;
+        }
         res.statusCode = 402;
         res.end(JSON.stringify({ error: "Payment required (x402)" }));
         return;

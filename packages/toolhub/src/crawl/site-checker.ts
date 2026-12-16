@@ -5,8 +5,9 @@
 //   - MCP 2026-07-28 stateless `tools/list` (+ legacy 2025-11-25 fallback)
 //   - `resources/list` & `prompts/list` counts when tools list is empty
 //   - Auth gating & OAuth client registration metadata discovery
-//   - Optional safe per-tool anonymous probes (`tools/call` with `{}` on
-//     read-only or required-arg safe tools, max 10/site/day, re-probed every 30d)
+//   - Optional safe per-tool anonymous probes (`tools/call` with schema-valid
+//     dummy inputs strictly on `readOnlyHint: true` tools without write verbs,
+//     max 25/site/day, re-probed every 30d)
 //   - Automatic 30d leave-search & 180d retirement lifecycle (never deletes
 //     managed/manual sites; auto-recovers immediately on first OK check)
 // ---------------------------------------------------------------------------
@@ -33,17 +34,22 @@ import {
   emptyListMeansLogin,
   isSafeToProbe,
   lifecycleAfterCheck,
+  needsLegacySession,
   rejectsModernProtocol,
   toolFingerprint,
   toolListFingerprint,
   type CheckObservation,
   type ListOutcome,
 } from "./lifecycle.js";
-import { CRAWLER_META, executeMcpRequest, MCP_PROTOCOL_VERSION } from "./mcp-probe.js";
+import { CRAWLER_META, executeMcpRequest, initializeLegacySession, MCP_PROTOCOL_VERSION } from "./mcp-probe.js";
+import { synthesizeProbeArgs } from "./probe-args.js";
 
 const LIST_TIMEOUT_MS = 6_000;
 const CALL_TIMEOUT_MS = 8_000;
-const DEFAULT_TOOLS_PER_SITE = 10;
+const DEFAULT_TOOLS_PER_SITE = Math.max(
+  1,
+  Math.min(100, Number.parseInt(process.env.TOOLHUB_TOOLS_PER_SITE || "25", 10) || 25),
+);
 const DEFAULT_PAUSE_BETWEEN_CALLS_MS = 250;
 const DEFAULT_CONCURRENCY = 6;
 const DEFAULT_RETRY_PAUSE_MS = 2_000;
@@ -106,7 +112,10 @@ export class SiteChecker {
     return this.running;
   }
 
-  private async listTools(baseUrl: string, opts: SiteCheckOptions): Promise<{ outcome: ListOutcome; protocolVersion: string | null }> {
+  private async listTools(
+    baseUrl: string,
+    opts: SiteCheckOptions,
+  ): Promise<{ outcome: ListOutcome; protocolVersion: string | null; sessionId?: string | null }> {
     const reqOpts = {
       timeoutMs: LIST_TIMEOUT_MS,
       allowLoopback: opts.allowLoopback ?? this.defaults.allowLoopback,
@@ -121,14 +130,32 @@ export class SiteChecker {
     if (modern.kind !== "failed") {
       return { outcome: modern, protocolVersion: MCP_PROTOCOL_VERSION };
     }
+    let legacySessionId: string | null = null;
+    if (needsLegacySession(modernRes)) {
+      legacySessionId = await initializeLegacySession(baseUrl, reqOpts);
+    }
     const legacyRes = await executeMcpRequest(
       baseUrl,
       { jsonrpc: "2.0", id: `check-list-legacy-${Date.now()}`, method: "tools/list", params: {} },
-      reqOpts,
+      legacySessionId ? { ...reqOpts, sessionId: legacySessionId } : reqOpts,
     );
     const legacy = classifyListResponse(legacyRes);
     if (legacy.kind !== "failed") {
-      return { outcome: legacy, protocolVersion: "2025-11-25" };
+      return { outcome: legacy, protocolVersion: "2025-11-25", sessionId: legacySessionId };
+    }
+    if (!legacySessionId && needsLegacySession(legacyRes)) {
+      legacySessionId = await initializeLegacySession(baseUrl, reqOpts);
+      if (legacySessionId) {
+        const withSessionRes = await executeMcpRequest(
+          baseUrl,
+          { jsonrpc: "2.0", id: `check-list-legacy-sess-${Date.now()}`, method: "tools/list", params: {} },
+          { ...reqOpts, sessionId: legacySessionId },
+        );
+        const withSession = classifyListResponse(withSessionRes);
+        if (withSession.kind !== "failed") {
+          return { outcome: withSession, protocolVersion: "2025-11-25", sessionId: legacySessionId };
+        }
+      }
     }
     return { outcome: modern, protocolVersion: null };
   }
@@ -224,32 +251,37 @@ export class SiteChecker {
       allowLoopback: opts.allowLoopback ?? this.defaults.allowLoopback,
       fetcher: opts.fetcher,
     };
+    let legacySessionId: string | null | undefined = undefined;
 
     for (const { t, name, fp } of due) {
       const schema = t.inputSchema as { required?: unknown } | undefined;
       const hasRequired = Array.isArray(schema?.required) && schema!.required.length > 0;
       let outcome = "skipped_unsafe";
       if (isSafeToProbe(t)) {
+        const probeArgs = synthesizeProbeArgs(t.inputSchema, now);
         let res = await executeMcpRequest(
           checkUrl,
           {
             jsonrpc: "2.0",
             id: `check-call-${Date.now()}`,
             method: "tools/call",
-            params: { name, arguments: {}, _meta: CRAWLER_META },
+            params: { name, arguments: probeArgs, _meta: CRAWLER_META },
           },
           reqOpts,
         );
-        if (rejectsModernProtocol(res)) {
+        if (rejectsModernProtocol(res) || needsLegacySession(res)) {
+          if (needsLegacySession(res) && legacySessionId === undefined) {
+            legacySessionId = await initializeLegacySession(checkUrl, reqOpts);
+          }
           res = await executeMcpRequest(
             checkUrl,
             {
               jsonrpc: "2.0",
               id: `check-call-legacy-${Date.now()}`,
               method: "tools/call",
-              params: { name, arguments: {} },
+              params: { name, arguments: probeArgs },
             },
-            reqOpts,
+            legacySessionId ? { ...reqOpts, sessionId: legacySessionId } : reqOpts,
           );
         }
         ({ outcome } = classifyProbeResponse(res, hasRequired));

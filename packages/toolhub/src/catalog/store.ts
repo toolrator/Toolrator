@@ -1179,6 +1179,7 @@ export class CatalogStore {
       skippedUnsafe: 0,
       actuallyCalled: 0,
       ok: 0,
+      empty: 0,
       invalidArguments: 0,
       authRequired: 0,
       serverError: 0,
@@ -1191,6 +1192,7 @@ export class CatalogStore {
       probes.totalChecked += c;
       if (k === "skipped_unsafe") probes.skippedUnsafe += c;
       else if (k === "ok") probes.ok += c;
+      else if (k === "empty") probes.empty += c;
       else if (k === "invalid_arguments") probes.invalidArguments += c;
       else if (k === "auth_required") probes.authRequired += c;
       else if (k === "server_error") probes.serverError += c;
