@@ -1,13 +1,12 @@
 {
   "name": "@toolrator/toolpanel",
-  "version": "0.3.0",
-  "description": "Open-source, self-hostable control panel for toolconnector + Toolhub. Drop-in replacement for the upstream SaaS endpoint.",
+  "version": "0.3.1",
+  "description": "Open-source, self-hostable local control panel for Toolconnector and Toolhub — configure agent-web search backends and manage your self-hosted index.",
   "keywords": [
     "mcp",
     "model-context-protocol",
     "control-panel",
     "self-hosted",
-    "device-flow",
     "hono",
     "admin-ui",
     "tool-discovery",

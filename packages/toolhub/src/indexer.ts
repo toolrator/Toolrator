@@ -786,6 +786,7 @@ export class Indexer {
       return null;
     }
 
+    const checks = normalizeChecks(raw.checks);
     return {
       mcp_name: mcpName,
       display_name: truncate(displayName, MAX_DISPLAY_NAME_LENGTH) as string,
@@ -803,6 +804,7 @@ export class Indexer {
       auth_methods: truncate(nonEmptyString(raw.auth_methods)?.toLowerCase(), 120),
       ...(normalizeUrlVariables(raw.url_variables) ? { url_variables: normalizeUrlVariables(raw.url_variables) } : {}),
       ...(Array.isArray(raw.oauth_clients) ? { oauth_clients: [...new Set((raw.oauth_clients as unknown[]).filter((c): c is string => typeof c === "string" && (OAUTH_CLIENTS as readonly string[]).includes(c)))] } : {}),
+      ...(checks ? { checks } : {}),
       verified: raw.verified === true,
       popularity: normalizePopularity(raw.popularity),
       updated_at: nonEmptyString(raw.updated_at) ?? new Date().toISOString(),
@@ -1041,6 +1043,35 @@ function normalizePopularity(value: unknown): number | undefined {
   return Math.trunc(value);
 }
 
+/** Check-evidence shape shared with the portal (`checks` on a search hit). */
+function normalizeChecks(value: unknown): SearchDocument["checks"] | undefined {
+  if (!isRecord(value)) return undefined;
+  const iso = (v: unknown): string | null => {
+    if (typeof v !== "string" || !v.trim()) return null;
+    const t = Date.parse(v);
+    return Number.isNaN(t) ? null : new Date(t).toISOString();
+  };
+  const listed =
+    typeof value.tools_listed === "string" && value.tools_listed.trim()
+      ? value.tools_listed.trim().toLowerCase().slice(0, 32)
+      : null;
+  const out: NonNullable<SearchDocument["checks"]> = {
+    health_checked_at: iso(value.health_checked_at),
+    tools_listed: listed,
+    tools_listed_at: iso(value.tools_listed_at),
+    auth_checked_at: iso(value.auth_checked_at),
+    last_ok_at: iso(value.last_ok_at),
+  };
+  const since = value.unusable_since === undefined ? null : iso(value.unusable_since);
+  if (since) {
+    out.unusable_since = since;
+    if (typeof value.unusable_reason === "string" && value.unusable_reason.trim()) {
+      out.unusable_reason = value.unusable_reason.trim().slice(0, 64);
+    }
+  }
+  return out;
+}
+
 function sanitizeUrl(value: string | undefined): string | undefined {
   if (!value) return undefined;
   try {
@@ -1068,7 +1099,7 @@ function sanitizeUrl(value: string | undefined): string | undefined {
  * Used by incremental sync diagnostics.
  */
 export function computeContentHash(doc: SearchDocument): string {
-  const { semantic_text, semantic_hash, _vectors, content_hash, has_vector, id, updated_at, ...rest } = doc;
+  const { semantic_text, semantic_hash, _vectors, content_hash, has_vector, id, updated_at, checks, ...rest } = doc;
   // The decision model's picks (capabilities.tools[].decided) ARE part of it:
   // search memoizes the cost/login labels per content_hash, so a document
   // whose labels changed must not keep its old hash.

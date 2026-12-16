@@ -1,60 +1,105 @@
 import { Hono } from "hono";
 import { config } from "../config.js";
-import { upstreamHealth } from "../lib/http.js";
-import { layout, escapeHtml } from "../views/layout.js";
 import { buildGlobalStatus } from "../globalStatus.js";
+import { upstreamHealth } from "../lib/http.js";
+import { icons } from "../views/brand.js";
+import { escapeHtml, layout } from "../views/layout.js";
 
 export const panelSearch = new Hono();
 
 panelSearch.get("/panel/search", async (c) => {
   const [health, globalStatus] = await Promise.all([upstreamHealth(), buildGlobalStatus()]);
   const baseUrl = escapeHtml(config.searchEngineBaseUrl);
-  const healthPill = health.ok
-    ? `<span class="status status-ok" data-search-health-pill>
-         Search engine: reachable
-         ${health.backend ? `&middot; backend: <strong>${escapeHtml(health.backend)}</strong>` : ""}
-         ${typeof health.documentCount === "number" ? ` &middot; ${health.documentCount} docs` : ""}
-       </span>`
-    : `<span class="status status-bad" data-search-health-pill>
-         Search engine: unreachable at <code>${baseUrl}/health</code>
-         &mdash; start <code>packages/toolhub</code> or check <code>SEARCH_ENGINE_BASE_URL</code>
-       </span>`;
+
+  const healthChip = health.ok
+    ? `<span class="chip chip-ok" data-search-health-pill><span class="dot dot-ok"></span>Toolhub online${health.backend ? ` · ${escapeHtml(health.backend)}` : ""}${typeof health.documentCount === "number" ? ` · ${health.documentCount} site${health.documentCount === 1 ? "" : "s"}` : ""}</span>`
+    : `<span class="chip chip-bad" data-search-health-pill><span class="dot dot-bad"></span>Toolhub unreachable at ${baseUrl}</span>`;
 
   const body = `
-    <header class="page-head">
-      <h1>Toolhub Search</h1>
-      <p class="muted">Discovery queries are proxied to <code>${baseUrl}</code>. Submit a search to see matching servers and tools.</p>
-      <div class="page-head-pills">${healthPill}</div>
-    </header>
-    <section class="card">
-      <form class="form-inline" data-search-form>
-        <label class="field field-grow">
-          <span>Query</span>
-          <input name="q" type="text" placeholder="github, weather, finance..." required />
-        </label>
-        <label class="field">
-          <span>Tags (comma)</span>
-          <input name="tags" type="text" placeholder="code, dev" />
-        </label>
-        <label class="field">
-          <span>Provider</span>
-          <input name="provider" type="text" placeholder="acme" />
-        </label>
-        <label class="field">
-          <span>Limit</span>
-          <input name="limit" type="number" min="1" max="100" value="20" />
-        </label>
-        <button class="btn btn-primary" type="submit">Search</button>
-      </form>
-      <div class="facets" data-facets></div>
-    </section>
-    <section class="card">
-      <h2>Results</h2>
-      <div class="results" data-results aria-live="polite" aria-busy="false">
-        <p class="muted">Run a search to see results here.</p>
-      </div>
-      <div class="pagination" data-pagination hidden></div>
-    </section>`;
+    <section class="sheet-section">
+      <form class="search-composer" data-search-form>
+        <div class="search-primary-row">
+          <div class="search-input-wrap">
+            <span class="search-input-icon" aria-hidden="true">${icons.search}</span>
+            <input
+              name="q"
+              type="search"
+              class="search-input"
+              placeholder="Search indexed sites or capabilities — e.g. weather forecast, github pull requests…"
+              autocomplete="off"
+              aria-label="Search query"
+              required
+            />
+          </div>
+          <button class="btn btn-primary" type="submit">
+            <span class="socket" aria-hidden="true">${icons.search}</span>
+            Search
+          </button>
+        </div>
 
-  return c.html(layout({ title: "Toolhub Search", active: "search", body, globalStatus }));
+        <div class="search-controls-row">
+          <div class="filter-toggles" role="group" aria-label="Agent access filters">
+            <label class="toggle-chip">
+              <input type="checkbox" name="no_login" />
+              <span>No login</span>
+            </label>
+            <label class="toggle-chip">
+              <input type="checkbox" name="exclude_paid" />
+              <span>Exclude paid</span>
+            </label>
+            <label class="toggle-chip">
+              <input type="checkbox" name="exclude_unhealthy" />
+              <span>Healthy only</span>
+            </label>
+          </div>
+
+          <div class="search-meta-fields">
+            <label class="inline-field">
+              <span>Tags</span>
+              <input name="tags" type="text" placeholder="code, dev" />
+            </label>
+            <label class="inline-field">
+              <span>Provider</span>
+              <input name="provider" type="text" placeholder="acme" />
+            </label>
+            <label class="inline-field inline-field-sm">
+              <span>Limit</span>
+              <input name="limit" type="number" min="1" max="100" value="20" />
+            </label>
+          </div>
+        </div>
+      </form>
+
+      <div class="facets" data-facets aria-label="Available facets"></div>
+    </section>
+
+    <section class="sheet-section">
+      <div class="results-header">
+        <h2>Results</h2>
+        <div class="results-meta muted" data-results-meta></div>
+      </div>
+
+      <div class="results" data-results aria-live="polite" aria-busy="false">
+        <div class="empty-prompt">
+          <p>Run a search query to inspect what Toolhub returns to AI agents.</p>
+          <p class="muted">Click any indexed site to open the inspector with its live <code>base_url</code>, tools, and Toolhub <code>/explain</code> findings.</p>
+        </div>
+      </div>
+
+      <div class="pagination" data-pagination hidden></div>
+    </section>
+  `;
+
+  return c.html(
+    layout({
+      title: "Toolhub Search",
+      active: "search",
+      deckTitle: "Toolhub Search",
+      deckSubtitle: `Run hybrid server &amp; tool queries against <code>${baseUrl}</code> with the same filters AI agents use.`,
+      deckMeta: healthChip,
+      deckActions: `<a href="/panel/search/admin" class="btn btn-deck-secondary">Manage index</a>`,
+      body,
+      globalStatus,
+    }),
+  );
 });

@@ -1,9 +1,13 @@
 # Toolhub
 
-A fast, typo-tolerant search engine for discovering MCP servers. Part of the toolconnector/toolpanel ecosystem.
+A self-contained open-source search engine and crawler for the agent web. Discovers remote MCP sites via `.well-known` documents and registry feeds, probes endpoints for live health, tools, and auth gating, and serves fast typo-tolerant + hybrid semantic search.
 
 ## Features
 
+- **Self-contained catalog & crawlers (embedded SQLite)** — stores known sites, crawled tool lists, health history, retired dead addresses, and `.well-known` discoveries in a single local SQLite file (`node:sqlite`, zero external database required).
+  - **Registry feed crawler** (`TOOLHUB_REGISTRY_CRAWL=true`) — reads the official MCP Registry (or any compatible `/v0/servers` feed) in full or incremental `updated_since` mode.
+  - **Live health, tool & auth checker** (`TOOLHUB_HEALTH_CHECKS=true`) — checks endpoints daily with stateless MCP `2026-07-28` (+ `2025-11-25` fallback), detects OAuth / auth walls and CIMD/DCR client support, runs safe anonymous per-tool probes (`TOOLHUB_TOOL_PROBES=true`), and enforces automatic 30-day leave-search / 180-day retirement lifecycle rules.
+  - **`.well-known` domain discovery** (`GET /discover/:domain`) — resolves `/.well-known/ai-catalog.json`, `/.well-known/mcp/server-card.json`, and `/.well-known/ucp` via SSRF-safe public fetches with positive SQLite caching and negative memory caching.
 - **Full-text search** with typo tolerance (MeiliSearch) and prefix matching
 - **Semantic / hybrid search** — queries are vectorized by a pluggable embedding provider (opt-in: local ONNX `Xenova/multilingual-e5-small`, or any OpenAI-compatible API — Cloudflare Workers AI, OpenRouter, ... see the embedding models guide below) and fused with lexical results via MeiliSearch's hybrid search. Embeddings are **off by default** (`TOOLHUB_EMBEDDING_PROVIDER` unset → pure lexical search); semantic search activates only when a provider is configured. Lexical-only fallback when no vector is available (e.g. single short keywords, the in-memory backend, or an embedding failure).
 - **Tool-level ranking (D7 tool index)** — every tool from `capabilities.tools` is indexed as its own document (`mcp_tools`) and ranked by RRF against the server surface. Tool evidence rolls up into server cards (bounded: a tool cluster can never outrank the direct rank-1 server) and `toolHits` returns the matched tools with compact schema summaries.
@@ -51,6 +55,8 @@ npm test
 | `/mcp/:name` | `GET` | Get a single MCP server by name |
 | `/explain/:name` | `GET` | What the index knows about one server, as a list of findings: the fact, its source and date, what it does for agents, where to fix it. Finding ids are stable, so a check, a fix and a second check can be compared. Not a grade |
 | `/facets` | `GET` | Get available filter facets with counts |
+| `/discover/:domain` | `GET` | Live `.well-known` domain discovery (AI Catalog, Server Card, UCP); also accepts `/discover?domain=...` |
+| `/discover/stats` | `GET` | Aggregate counts of positively discovered domains and endpoints |
 
 > All routes have CORS enabled and append a `Server-Timing: search;dur=...` header.
 
@@ -66,6 +72,16 @@ npm test
 | `/admin/tools` | `GET` | Export all tool documents (used by the hourly cron for the v2 dump's `tools.json`) |
 | `/admin/dump` | `GET` | Export all indexed documents (used by the hourly cron to build the search-index dump) |
 | `/admin/maintenance` | `POST` | Run index maintenance on demand (clean stale staging indexes, prune finished tasks, compact fragmented indexes; `{ "compact": true }` forces compaction) |
+| `/admin/sites` | `GET` | List sites in Toolhub's embedded catalog (paginated; filter by `source`, `status`, `health_status`, `q`) |
+| `/admin/sites` | `POST` | Submit or update a site in Toolhub's catalog (optional `probe: true` for immediate live check and search sync) |
+| `/admin/sites/:name` | `GET` / `PATCH` / `DELETE` | Inspect a site + its tool checks, patch portal overrides (`verified`, `popularity`, `auth_level`, `tags`, `status`) without losing crawled tools, or delete from catalog & search |
+| `/admin/sites/:name/check` | `POST` | Run an immediate live health/tool/auth check on one site and sync to search |
+| `/admin/sites/:name/rename` | `POST` | Rename a claimed site, forward the old slug (so crawls never recreate it), and update search |
+| `/admin/signals` | `POST` | Batch-update portal ranking signals (`popularity`, `verified`) without touching crawl state |
+| `/admin/crawl/status` | `GET` | Catalog totals, crawler scheduler state, discovery counts, and recent registry runs |
+| `/admin/crawl/registry` | `POST` | Trigger an on-demand registry feed crawl (`{ mode?: "auto" | "full" | "changes", limit?: number }`) |
+| `/admin/crawl/checks` | `POST` | Trigger an on-demand health/tool check batch (`{ limit?: number, probeTools?: boolean }`) |
+| `/admin/crawl/sync` | `POST` | Flush dirty catalog rows into the search index (`{ full?: true }` for full reindex) |
 
 ### Search Query Parameters
 
@@ -253,6 +269,17 @@ All settings are via environment variables:
 | `TOOLHUB_COMPACT_MIN_WASTE_MB` | `256` | Minimum reclaimable storage (MiB) before auto-compacting |
 | `TOOLHUB_TASK_RETENTION_HOURS` | `24` | Delete finished Meilisearch tasks older than this many hours |
 | `TOOLHUB_STAGING_MAX_AGE_HOURS` | `24` | Delete orphaned `*_stage_*` indexes older than this many hours |
+| `TOOLHUB_STATE_DB` | `:memory:` (memory backend) / `./data/toolhub.db` | Embedded SQLite catalog file (`node:sqlite`): sites, tool checks, crawl history, discoveries, name forwards |
+| `TOOLHUB_REGISTRY_URLS` | `https://registry.modelcontextprotocol.io` | Comma-separated MCP-registry-compatible `/v0/servers` feed URLs |
+| `TOOLHUB_REGISTRY_CRAWL` | `false` | Enable the scheduled daily registry crawl |
+| `TOOLHUB_REGISTRY_CRAWL_HOUR_UTC` | `3` | UTC hour of the daily registry crawl |
+| `TOOLHUB_HEALTH_CHECKS` | `false` | Enable the scheduled live health/tool/auth checks |
+| `TOOLHUB_HEALTH_CHECK_INTERVAL_MIN` | `5` | Minutes between check batch runs |
+| `TOOLHUB_HEALTH_CHECK_BATCH_SIZE` | `50` | Sites per check batch |
+| `TOOLHUB_TOOL_PROBES` | `true` | Safe anonymous per-tool probes (read-only / required-arg tools only) |
+| `TOOLHUB_DISCOVERY_ENABLED` | `true` | Public `.well-known` domain discovery (`GET /discover/:domain`) |
+| `TOOLHUB_DISCOVERY_AUTO_SEED` | `false` | Seed positively discovered `.well-known` endpoints into the catalog |
+| `TOOLHUB_CATALOG_SYNC_INTERVAL_MIN` | `5` | Minutes between dirty-catalog → search-index flushes |
 
 ### Embedding models — a practical guide
 

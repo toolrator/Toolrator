@@ -14,6 +14,7 @@ RUN apt-get update \
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev \
     && npm cache clean --force \
+    && mkdir -p /srv/data \
     && chown -R node:node /srv
 COPY --from=build --chown=node:node /srv/dist ./dist
 ENV NODE_ENV=production \

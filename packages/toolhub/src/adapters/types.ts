@@ -103,6 +103,21 @@ export interface SearchDocument {
    */
   url_variables?: UrlVariable[];
 
+  /**
+   * When each check signal was last established, same shape as the portal's
+   * `checks` evidence: an agent can tell fresh observations from stale or
+   * never-checked ones.
+   */
+  checks?: {
+    health_checked_at: string | null;
+    tools_listed: string | null;
+    tools_listed_at: string | null;
+    auth_checked_at: string | null;
+    unusable_since?: string;
+    unusable_reason?: string;
+    last_ok_at?: string | null;
+  };
+
   /** ISO 8601 timestamp of the last update. */
   updated_at?: string;
 }

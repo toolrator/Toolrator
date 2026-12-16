@@ -29,9 +29,9 @@
 
 ---
 
-AI agents should not need a new config entry for every service on the web, or hundreds of unused tool schemas stuffed into their context window.
+AI agents should not need a manual config entry for every website they visit, or hundreds of unused schemas stuffed into their context window.
 
-**Toolrator** gives any MCP client **3 tools** through one local connector (`@toolrator/toolconnector`). Your agent searches for the server it needs — or addresses a website directly by domain — and calls the remote MCP server **straight from your machine**. No proxy, no gateway, and no account required to search or call open servers.
+**Toolrator** is an open-source search engine and direct client for the agent web. Through one local connector (`@toolrator/toolconnector`), your agent gets **3 tools**: search indexed sites across the agent web, resolve any website directly by domain, and connect to remote MCP endpoints **straight from your machine**. No proxy, no gateway, and no account required to search or connect to open sites.
 
 ---
 
@@ -72,7 +72,7 @@ This repository is a native plugin catalog for agents that support plugin market
 }
 ```
 
-Restart your client and ask your agent to find and use any remote MCP server. Search and open servers work immediately with no login. Pin a specific version instead of `@latest` when reproducibility matters.
+Restart your client and ask your agent to find and visit any MCP-enabled site on the web. Search and open sites work immediately with no login. Pin a specific version instead of `@latest` when reproducibility matters.
 
 ---
 
@@ -81,25 +81,25 @@ Restart your client and ask your agent to find and use any remote MCP server. Se
 ```mermaid
 graph LR
     Agent["AI Agent / IDE"] <-->|stdio MCP| TC["@toolrator/toolconnector<br/>(runs locally)"]
-    TC -->|1. search / domain lookup| Search["Search Engine<br/>(toolrator.org or self-hosted)"]
-    TC <==>|2. direct MCP calls| S1["Remote MCP Server A"]
-    TC <==>|2. direct MCP calls| S2["Remote MCP Server B"]
+    TC -->|1. search / domain resolve| Search["Toolhub Search Engine<br/>(toolrator.org or self-hosted)"]
+    TC <==>|2. direct MCP calls| S1["Remote MCP Site A"]
+    TC <==>|2. direct MCP calls| S2["Remote MCP Site B"]
 ```
 
-Toolconnector exposes **3 tools** instead of loading dozens of server schemas up front:
+Toolconnector exposes **3 tools** instead of loading dozens of site schemas up front:
 
 | Tool | What it does |
 | :--- | :--- |
-| **`search_mcp_ecosystem`** | Finds remote MCP servers and tools using hybrid keyword + semantic search. Returns call-ready summaries with observed reachability, login requirements, cost labels, and safety signals. |
-| **`mcp_server`** | Speaks MCP directly to any remote server URL — or a bare domain like `example.com` resolved via its published MCP server card (`tools/list`, `tools/call`, resources, prompts, MRTR, tasks). |
-| **`manage_auth`** | Handles OAuth 2.1 login, token status, logout, and data-sharing preferences — only needed when a target server asks for authentication. |
+| **`search_mcp_ecosystem`** | Searches indexed sites and capabilities across the agent web using hybrid keyword + semantic search. Returns call-ready summaries with observed reachability, login requirements, cost labels, and safety signals. |
+| **`mcp_server`** | Connects over MCP directly to any remote endpoint URL — or a bare domain like `example.com` resolved via its `.well-known` server card (`tools/list`, `tools/call`, resources, prompts, MRTR, tasks). |
+| **`manage_auth`** | Handles OAuth 2.1 login, token status, logout, and data-sharing preferences — only needed when a target site asks for authentication. |
 
 ### Why direct instead of a hosted gateway?
 
-- **Your calls never pass through our servers.** Once your agent knows a server's address, every tool argument, credential, and response travels straight between your machine and that remote server.
-- **3 tools in context, not 300.** Keep your context window clean and pull schemas on demand only for the server your agent actually uses.
-- **Confirmation before acting.** When a tool is not marked read-only and uses your saved key or login, the connector asks you to confirm before sending the call.
-- **No hand-picking or lock-in.** Automatic rules apply equally to every listing. Swap in your own search backend or self-host the entire stack at any time.
+- **Your calls never pass through our servers.** Once your agent resolves a site's endpoint, every request, credential, and response travels straight between your machine and that site.
+- **3 tools in context, not 300.** Keep your context window clean and fetch schemas on demand only for the site your agent actually visits.
+- **Confirmation before acting.** When an action is not marked read-only and uses your saved key or login, the connector asks you to confirm before sending the request.
+- **No hand-picking or lock-in.** Automatic rules apply equally to every indexed site. Swap in your own search backend or self-host the entire stack at any time.
 
 ---
 
@@ -118,8 +118,8 @@ This monorepo contains three open-source TypeScript packages:
 
 | Package | Registry | Purpose |
 | :--- | :--- | :--- |
-| [**`packages/toolconnector`**](./packages/toolconnector/README.md) | [`@toolrator/toolconnector`](https://www.npmjs.com/package/@toolrator/toolconnector) | Local stdio MCP bridge exposing `search_mcp_ecosystem`, `mcp_server`, and `manage_auth`. |
-| [**`packages/toolhub`**](./packages/toolhub/README.md) | Source / Docker | Typo-tolerant + hybrid vector search engine (Meilisearch or in-memory), auto-tuned to available host RAM & CPUs with automatic index maintenance. |
+| [**`packages/toolconnector`**](./packages/toolconnector/README.md) | [`@toolrator/toolconnector`](https://www.npmjs.com/package/@toolrator/toolconnector) | Local stdio MCP client exposing `search_mcp_ecosystem`, `mcp_server`, and `manage_auth` so agents can search the agent web and connect to sites directly. |
+| [**`packages/toolhub`**](./packages/toolhub/README.md) | Source / Docker | Self-contained search engine and crawler for the agent web (Meilisearch or in-memory + embedded SQLite catalog, registry & `.well-known` discovery, live health/auth probing, auto-tuned to host RAM & CPUs). |
 | [**`packages/toolpanel`**](./packages/toolpanel/README.md) | [`@toolrator/toolpanel`](https://www.npmjs.com/package/@toolrator/toolpanel) | Local web UI for configuring search engines and managing a self-hosted Toolhub index (bind to loopback only). |
 
 ---
@@ -162,7 +162,7 @@ See [**`packages/toolhub/README.md`**](./packages/toolhub/README.md) for Meilise
 
 ## Privacy & Data Sharing
 
-**Call-outcome sharing is off by default.** On first use with `toolrator.org`, Toolconnector asks once whether you want to share anonymous call outcomes so search can rank working servers higher.
+**Call-outcome sharing is off by default.** On first use with `toolrator.org`, Toolconnector asks once whether you want to share anonymous call outcomes so search can rank working sites higher.
 
 - **If you say no (or never answer):** nothing is sent.
 - **If you opt in:** only the server URL from search, tool name, outcome class (`ok`, `auth_required`, `unreachable`, etc.), rank, locally scrubbed search words, and a rotating random install ID are sent.
@@ -203,7 +203,7 @@ Full 13-area compliance matrix with test references: [**`packages/toolconnector/
 <details>
 <summary><b>Why isn't Toolrator in the Claude or ChatGPT plugin directory?</b></summary>
 <br />
-Those directories only list integrations that connect to servers owned by the publisher or pre-approved by the store. Toolrator's purpose is the opposite: letting your agent discover and connect directly to servers operated by anyone on the web. Install it from <a href="https://toolrator.org/install">toolrator.org/install</a>, npm, or this repository's plugin catalog.
+Those directories only list integrations that connect to servers owned by the publisher or pre-approved by the store. Toolrator's purpose is the opposite: letting your agent search the open agent web and connect directly to MCP-enabled websites operated by anyone. Install it from <a href="https://toolrator.org/install">toolrator.org/install</a>, npm, or this repository's plugin catalog.
 </details>
 
 <details>

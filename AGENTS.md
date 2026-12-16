@@ -11,9 +11,9 @@ A small npm workspace of **three packages** — no other directories:
 
 | Path | npm name | Published? | What it is |
 |---|---|---|---|
-| `packages/toolconnector` | `@toolrator/toolconnector` | ✅ npm | Local stdio MCP bridge: 3 unified tools (`search_mcp_ecosystem`, `mcp_server`, `manage_auth`) |
+| `packages/toolconnector` | `@toolrator/toolconnector` | ✅ npm | Local stdio MCP client for the agent web: 3 unified tools (`search_mcp_ecosystem`, `mcp_server`, `manage_auth`) |
 | `packages/toolpanel` | `@toolrator/toolpanel` | ✅ npm | Self-hosted Hono control panel: local configuration, search-engine config, admin UI; no authentication |
-| `packages/toolhub` | `@toolrator/toolhub` | ❌ never (`private: true`) | MCP-server search engine: MeiliSearch or in-memory backend, optional embeddings |
+| `packages/toolhub` | `@toolrator/toolhub` | ❌ never (`private: true`) | Self-contained search engine & crawler for the agent web: MeiliSearch or in-memory + embedded SQLite catalog, `.well-known` discovery, live probing |
 
 The public repository root is an npm workspace with a root lockfile. Per-package
 commands are canonical; keep the root lockfile consistent after dependency or
@@ -27,8 +27,8 @@ version changes and verify root `npm ci`.
   cd packages/toolpanel && npm ci
   cd packages/toolhub && npm ci
   ```
-- Node ≥ 20 (toolconnector, toolhub runtime; **toolpanel needs ≥ 22.9** — see
-  `engines`); CI runs Node 22; publish runs Node 24. TypeScript is
+- Node ≥ 20 (toolconnector), **≥ 22.13 (toolhub, unflagged `node:sqlite`)**, **≥ 22.9 (toolpanel)** — see
+  `engines`; CI runs Node 22; publish runs Node 24. TypeScript is
   `"type": "module"` in every package.
 - No .env loader in toolconnector — it reads plain env vars from the process
   that launches it (e.g. the `env` block of your MCP client config). `.env.example`
@@ -89,6 +89,11 @@ version changes and verify root `npm ci`.
   renumbering or re-wording a branch must be a deliberate, documented change.
 - Keep doc claims = code truth: no overclaims ("first-mover", "100% community-driven");
   toolconnector has no .env loader; `base_url` in search documents is allowed.
+- **Web framing, not MCP registry:** Treat remote MCP endpoints as websites with an
+  agent-native frontend, not desktop plugins installed from a directory. In copy and docs,
+  lead with web terms (sites, domains, endpoints, crawling, indexing, searching the agent
+  web, connecting directly) and treat MCP as the underlying open protocol (like HTTP), not
+  as an "MCP server directory" or "registry".
 - Public exports need a doc-comment when behavior is subtle; internal helpers don't.
 - New modules live inside the relevant `packages/<name>/` tree — never at a repo root.
 

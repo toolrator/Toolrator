@@ -5,14 +5,14 @@
     "email": "contact@toolrator.org"
   },
   "metadata": {
-    "description": "Toolrator MCP connector plugin for Cursor.",
-    "version": "0.5.9"
+    "description": "Toolrator agent-web connector plugin for Cursor.",
+    "version": "0.5.10"
   },
   "plugins": [
     {
       "name": "toolrator",
       "source": "./plugins/toolrator",
-      "description": "Your agent finds the right MCP server and calls it directly, without setting it up first."
+      "description": "Your agent searches the agent web and connects directly to MCP-enabled sites, without configuring each one first."
     }
   ]
 }

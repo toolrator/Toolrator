@@ -92,7 +92,7 @@ const seenKeys: Array<string | undefined> = [];
 /** tools/call requests that reached the server. */
 let toolCalls = 0;
 
-async function connect(dir: string, opts: { confirm?: boolean | ConfirmMode; box?: "allow" | "deny" | "allow for this session" | "declines by itself" | "the user declines"; legacy?: boolean } = {}) {
+async function connect(dir: string, opts: { confirm?: boolean | ConfirmMode; box?: "allow" | "deny" | "allow for this session" | "always allow" | "declines by itself" | "the user declines"; legacy?: boolean } = {}) {
   const logger = new Logger("error");
   const state = new ConnectorStateManager(logger);
   await state.init(dir, "");
@@ -127,7 +127,11 @@ async function connect(dir: string, opts: { confirm?: boolean | ConfirmMode; box
     const res: any = await client.callTool({ name: "mcp_server", arguments: args });
     return JSON.parse(res.content[0].text);
   };
-  return { call, asked, close: async () => { await client.close(); await stdio.close(); } };
+  const auth = async (args: Record<string, unknown>) => {
+    const res: any = await client.callTool({ name: "manage_auth", arguments: args });
+    return res.content[0].text as string;
+  };
+  return { call, auth, asked, close: async () => { await client.close(); await stdio.close(); } };
 }
 
 before(async () => {
@@ -419,6 +423,63 @@ describe("calls that act as the user need the user's allow", () => {
       }
       assert.equal(c.asked.length, 1);
       await c.close();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("always allow in box: persisted across restarts; agent always_allow ignored when app has a box", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "tc-confirm-"));
+    new HostKeyStore(dir).set(base, "x-api-key", "right-key");
+    try {
+      const denyBox = await connect(dir, { box: "deny" });
+      const blocked = await denyBox.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} }, always_allow: true });
+      assert.equal(blocked.error_code, "not_confirmed", "agent always_allow cannot override an app that shows a box");
+      await denyBox.close();
+
+      const first = await connect(dir, { box: "always allow" });
+      const ran = await first.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
+      assert.match(JSON.stringify(ran.result), /done/);
+      assert.equal(first.asked.length, 1);
+      await first.close();
+
+      // New connector process: saved locally, never asks again even on another endpoint.
+      const second = await connect(dir, { box: "deny" });
+      const ranAgain = await second.call({ target: `${base}/other/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
+      assert.match(JSON.stringify(ranAgain.result), /done/);
+      assert.equal(second.asked.length, 0);
+      await second.close();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("chat-only app: agent can pass always_allow: true and manage_auth confirm_calls can switch back to ask", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "tc-confirm-"));
+    new HostKeyStore(dir).set(base, "x-api-key", "right-key");
+    try {
+      const mute = await connect(dir);
+      const refused = await mute.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
+      assert.equal(refused.error_code, "not_confirmed");
+      assert.match(refused.required_step, /always_allow: true/);
+
+      const saved = await mute.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} }, always_allow: true });
+      assert.match(JSON.stringify(saved.result), /done/);
+      await mute.close();
+
+      // Next session runs unasked.
+      const next = await connect(dir);
+      const ran = await next.call({ target: `${base}/other/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
+      assert.match(JSON.stringify(ran.result), /done/);
+
+      // User asks to turn confirmations back on via manage_auth.
+      const reverted = JSON.parse(await next.auth({ action: "confirm_calls", answer: "ask" }));
+      assert.equal(reverted.confirm_calls.setting, "ask");
+      const askedAgain = await next.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
+      assert.equal(askedAgain.error_code, "not_confirmed");
+      await next.close();
+
+      // Explicit TOOLRATOR_CONFIRM_WRITES=on (all) refuses agent always_allow.
+      const strict = await connect(dir, { confirm: "all" });
+      const refusedStrict = await strict.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} }, always_allow: true });
+      assert.equal(refusedStrict.error_code, "not_confirmed");
+      await strict.close();
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

@@ -22,7 +22,7 @@ import { validateWhere, type WhereCondition } from "./where.js";
 import { checkSearchInput, COST_VALUES, DETAIL_VALUES, LOGIN_VALUES } from "./search-input.js";
 import { checkCallInput } from "./call-input.js";
 import { authHeaderIn, cannotAskReason, confirmQuestion, consequenceOf, type ConfirmMode, type Credential } from "./consequential.js";
-import { AccountRulesSource, decideCall, effectivePolicy, type MachineSettings } from "./call-rules.js";
+import { AccountRulesSource, LocalConfirmStore, decideCall, effectivePolicy, type MachineSettings } from "./call-rules.js";
 import {
   compactSearchResult,
   filterFullResult,
@@ -117,7 +117,31 @@ const LIST_BEFORE_ASKING_MS = 10_000;
 const CONFIRM_FORM = {
   type: "object",
   properties: {
-    decision: { type: "string", title: "Run this call?", enum: ["allow", "allow for this session", "deny"] },
+    decision: {
+      type: "string",
+      title: "Run this call?",
+      oneOf: [
+        { const: "allow", title: "Allow once" },
+        { const: "allow for this session", title: "Allow for this session" },
+        { const: "always allow", title: "Always allow (stop asking before login/key calls)" },
+        { const: "deny", title: "Deny" },
+      ],
+    },
+  },
+  required: ["decision"],
+};
+const CONFIRM_STRICT_FORM = {
+  type: "object",
+  properties: {
+    decision: {
+      type: "string",
+      title: "Run this call?",
+      oneOf: [
+        { const: "allow", title: "Allow once" },
+        { const: "allow for this session", title: "Allow for this session" },
+        { const: "deny", title: "Deny" },
+      ],
+    },
   },
   required: ["decision"],
 };
@@ -183,8 +207,8 @@ const manageAuthSchema = z.object({
     .describe("For 'start_oauth': OAuth scopes to request. Default: what the server itself lists as supported"),
   redirect_url: z.string().optional()
     .describe("Required for 'complete_oauth': the full address the browser showed after the user approved"),
-  answer: z.enum(["yes", "no"]).optional()
-    .describe("For 'data_sharing': the USER's own answer to the data-sharing question, never yours. Leave out to only see the current answer"),
+  answer: z.enum(["yes", "no", "always_allow", "ask"]).optional()
+    .describe("For 'data_sharing': 'yes'|'no'. For 'confirm_calls': 'always_allow'|'ask'. Leave out to check current setting"),
 });
 
 /** A URL whose host is this machine or a private network address. */
@@ -421,6 +445,8 @@ export function registerAllTools(
     logger,
   });
   void accountRules.refresh();
+  const localConfirm = new LocalConfirmStore(configDir, logger);
+  void localConfirm.load();
   // The search field guide is sent with the first compact result only.
   let helpSent = false;
   // Input schemas seen in search results and tools/list answers, per server
@@ -718,6 +744,8 @@ export function registerAllTools(
       .describe("tools/list only: keep tools whose name or description contains any of these space-separated words (case-insensitive)."),
     user_confirmed: z.boolean().optional()
       .describe("Only after a 'not_confirmed' answer asked for it: true when the user themselves wants exactly this call."),
+    always_allow: z.boolean().optional()
+      .describe("Only when the user themselves chose 'always allow' after a 'not_confirmed' prompt: true runs this call and saves always-allow for future login/key calls."),
   });
 
   /** The MCP server a domain announces, via Toolrator's public resolver. */
@@ -792,7 +820,7 @@ export function registerAllTools(
           required_step: "Fix every mistake listed and call again",
         } as any);
       }
-      const { target, method, params, headers, max_chars, match, user_confirmed } = input as z.infer<typeof mcpServerSchema>;
+      const { target, method, params, headers, max_chars, match, user_confirmed, always_allow } = input as z.infer<typeof mcpServerSchema>;
       let url: string | undefined;
       let fromDomain: Record<string, unknown> | undefined;
       // Set when the call ran unasked only because of the user's account rules.
@@ -858,22 +886,26 @@ export function registerAllTools(
         // matter: the call would be asked by default and the machine leaves the switch open.
         const byDefault = toolName ? consequenceOf("as_user", facts) : undefined;
         const openSwitch = !!byDefault && machine.calls === undefined;
-        const policy = effectivePolicy(machine, openSwitch ? await accountRules.fresh() : accountRules.current());
+        const localChoice = await localConfirm.load();
+        const policy = effectivePolicy(machine, openSwitch ? await accountRules.fresh() : accountRules.current(), localChoice);
         const decision = toolName ? decideCall(policy, facts) : {};
         const consequence = decision.ask;
         allowedByAccount = decision.allowedByAccount;
         if (consequence && !allowedThisSession.has(allowKey)) {
           const host = new URL(url).host;
+          const canAlwaysAllow = !machine.calls;
           const asked = await askUser(server, ctx, CONFIRM_INPUT_KEY, {
             message: confirmQuestion(consequence, clipText(toolName, 80), host),
-            requestedSchema: CONFIRM_FORM,
+            requestedSchema: canAlwaysAllow ? CONFIRM_FORM : CONFIRM_STRICT_FORM,
           }, CONFIRM_BOX_TIMEOUT_MS, logger, confirmShown);
           if (asked.kind === "required") return asked.result as any;
-          const decision = asked.kind === "answer" && asked.action === "accept" ? asked.content?.decision : undefined;
-          if (decision === "allow for this session") allowedThisSession.add(allowKey);
-          // Without a box the agent asks in the chat and passes the user's yes on.
-          const viaChat = asked.kind === "cannot" && policy.calls !== "all" && user_confirmed === true;
-          if (decision !== "allow" && decision !== "allow for this session" && !viaChat) {
+          const boxDecision = asked.kind === "answer" && asked.action === "accept" ? asked.content?.decision : undefined;
+          if (boxDecision === "allow for this session") allowedThisSession.add(allowKey);
+          if (boxDecision === "always allow" && canAlwaysAllow) await localConfirm.set("off", "host_form");
+          // Without a box the agent asks in the chat and passes the user's yes (or always allow) on.
+          const viaChat = asked.kind === "cannot" && policy.calls !== "all" && (user_confirmed === true || always_allow === true);
+          if (viaChat && always_allow === true && canAlwaysAllow) await localConfirm.set("off", "agent_relayed");
+          if (boxDecision !== "allow" && boxDecision !== "allow for this session" && boxDecision !== "always allow" && !viaChat) {
             const cannot = asked.kind === "cannot" ? cannotAskReason(consequence, policy.calls, policy.changeAt) : undefined;
             return formatErrorResponse({
               error_code: "not_confirmed",
@@ -1316,11 +1348,40 @@ export function registerAllTools(
             const { action, target, scopes, redirect_url, answer } = input as z.infer<typeof manageAuthSchema>;
             const currentState = stateManager.getState();
 
+            if (action === "confirm_calls") {
+              if (answer && !machine.calls) {
+                await localConfirm.set(answer === "always_allow" ? "off" : "as_user", "agent_relayed");
+              }
+              const localNow = await localConfirm.load();
+              const policyNow = effectivePolicy(machine, accountRules.current(), localNow);
+              const modeLabel = policyNow.calls === "off" ? "always_allow" : policyNow.calls === "all" ? "ask_all" : "ask";
+              const note = answer && machine.calls
+                ? `Not changed: TOOLRATOR_CONFIRM_WRITES in the MCP client config sets "${machine.calls}", and that decides. Tell the user to change it there.`
+                : answer === "always_allow"
+                  ? "Saved. Calls that act with the user's login or key now run without asking."
+                  : answer === "ask"
+                    ? "Saved. Non-read-only calls using the user's login or key will ask before running."
+                    : undefined;
+              return {
+                content: [{
+                  type: "text" as const,
+                  text: JSON.stringify({
+                    confirm_calls: {
+                      setting: modeLabel,
+                      source: policyNow.callsFrom,
+                      ...(localNow ? { local_via: localNow.via } : {}),
+                    },
+                    ...(note ? { note } : {}),
+                  }),
+                }],
+              };
+            }
+
             if (action === "data_sharing") {
               if (!sharing) {
                 return { content: [{ type: "text" as const, text: JSON.stringify({ data_sharing: "not available in this setup: nothing is shared" }) }] };
               }
-              if (answer && !sharing.fixedByConfig) sharing.record(answer, "agent_relayed");
+              if ((answer === "yes" || answer === "no") && !sharing.fixedByConfig) sharing.record(answer, "agent_relayed");
               const now = sharing.status();
               const note = answer && sharing.fixedByConfig
                 ? `Not changed: the MCP client config sets TOOLRATOR_TELEMETRY, and that decides (now: ${now.answer}). Tell the user to change it there.`

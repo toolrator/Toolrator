@@ -1,6 +1,6 @@
 {
   "name": "@toolrator/toolhub",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "author": "Toolrator <contact@toolrator.org>",
   "license": "Apache-2.0",
@@ -10,12 +10,13 @@
     "url": "git+https://github.com/toolrator/Toolrator.git",
     "directory": "packages/toolhub"
   },
-  "description": "MCP Server search engine with pluggable adapters. Designed for fast, typo-tolerant, faceted discovery of MCP servers.",
+  "description": "Open-source search engine and crawler for the agent web. Discovers, probes, indexes, and searches remote MCP endpoints.",
   "keywords": [
     "mcp",
     "model-context-protocol",
-    "mcp-server",
+    "agent-web",
     "search-engine",
+    "crawler",
     "meilisearch",
     "vector-search",
     "embeddings",
@@ -45,7 +46,7 @@
     "label-backfill": "node --env-file-if-exists=.env dist/label-backfill-cli.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.13.0"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.1",

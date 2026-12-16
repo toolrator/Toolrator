@@ -25,6 +25,9 @@ import { embeddingDimensions } from "./embedder.js";
 import { ToolLabeler } from "./labeling/index.js";
 import type { LabelStore, SearchAdapter, SearchOptions } from "./adapters/types.js";
 import { dailyLabelPlanFromEnv, scheduleDailyLabels } from "./label-schedule.js";
+import { createToolhubRuntime, type ToolhubRuntime } from "./runtime.js";
+import { SITE_NAME_REGEXP } from "./crawl/registry-rules.js";
+import { normalizeDomain } from "./discovery/domain.js";
 
 // ---------------------------------------------------------------------------
 // Adapter factory
@@ -88,6 +91,7 @@ export function createApp(
   config: SearchEngineConfig,
   maintenance?: IndexMaintenance | null,
   onMutationStateChange?: (active: boolean) => void,
+  runtime?: ToolhubRuntime | null,
 ): Hono {
   const app = new Hono();
   app.use("/search", bodyLimit({ maxSize: 64 * 1024 }));
@@ -149,6 +153,12 @@ export function createApp(
       {
         ...health,
         ...(maintenance ? { maintenance: maintenance.getStatus(config.maintenanceEnabled) } : {}),
+        ...(runtime
+          ? {
+              catalog: runtime.store.getStats(),
+              crawl: runtime.scheduler.getStatus(),
+            }
+          : {}),
         ...build,
       },
       status,
@@ -276,6 +286,73 @@ export function createApp(
     const facets = await service.getFacets();
     return c.json({ facets });
   });
+
+  /**
+   * GET /discover/stats
+   * Aggregate counts for `.well-known` domain discoveries stored by Toolhub.
+   */
+  app.get("/discover/stats", (c) => {
+    if (!runtime || !config.discoveryEnabled) {
+      return c.json({ error: "discovery_disabled" }, 503);
+    }
+    return c.json(runtime.resolver.getStats());
+  });
+
+  /**
+   * GET /discover?domain=example.com  or  GET /discover/example.com
+   * Live `.well-known` discovery for a domain (AI Catalog, Server Card, UCP).
+   */
+  const handleDiscover = async (c: Context, rawDomain: string) => {
+    if (!runtime || !config.discoveryEnabled) {
+      return c.json({ error: "discovery_disabled" }, 503);
+    }
+    const domain = rawDomain.trim();
+    if (!domain) {
+      return c.json({ error: "missing_domain", message: "Provide a domain name." }, 400);
+    }
+    if (!normalizeDomain(domain)) {
+      return c.json(
+        { error: "invalid_domain", message: "Provide a public domain name, e.g. example.com." },
+        400,
+      );
+    }
+    let outcome;
+    try {
+      outcome = await runtime.resolver.resolve(domain);
+    } catch (err) {
+      console.warn("[discover] live discovery failed:", err instanceof Error ? err.message : err);
+      return c.json(
+        { error: "discovery_failed", message: "Live domain discovery failed; try again later." },
+        502,
+      );
+    }
+    if (outcome.invalid) {
+      return c.json(
+        { error: "invalid_domain", message: "Provide a public domain name, e.g. example.com." },
+        400,
+      );
+    }
+    if (outcome.busy) {
+      c.header("Retry-After", "15");
+      return c.json(
+        {
+          error: "discovery_busy",
+          message: "Live domain discovery rate limit reached; try again shortly.",
+          ...outcome.result,
+        },
+        429,
+      );
+    }
+    return c.json({
+      ...outcome.result,
+      cached: outcome.cached,
+      ageSec: outcome.ageSec,
+      stale: outcome.stale,
+    });
+  };
+
+  app.get("/discover", (c) => handleDiscover(c, c.req.query("domain") ?? ""));
+  app.get("/discover/:domain", (c) => handleDiscover(c, c.req.param("domain")));
 
   // ── Admin Endpoints (protected) ──────────────────────────────────
 
@@ -557,6 +634,433 @@ export function createApp(
     return c.json({ success: report.errors.length === 0, ...report });
   });
 
+  // ── Self-Contained Catalog & Crawler Admin Endpoints ─────────────
+
+  const requireRuntime = (c: Context): ToolhubRuntime | Response => {
+    if (!runtime) {
+      return c.json({ error: "catalog_not_configured" }, 400);
+    }
+    return runtime;
+  };
+
+  /**
+   * GET /admin/sites
+   * List sites in Toolhub's embedded catalog store (paginated, filterable).
+   */
+  admin.get("/sites", (c) => {
+    const rt = requireRuntime(c);
+    if (rt instanceof Response) return rt;
+    const limitRaw = Number(c.req.query("limit") ?? 50);
+    const offsetRaw = Number(c.req.query("offset") ?? 0);
+    const list = rt.store.listSites({
+      source: c.req.query("source") || undefined,
+      status: c.req.query("status") || undefined,
+      healthStatus: c.req.query("health_status") || undefined,
+      q: c.req.query("q") || undefined,
+      limit: Number.isFinite(limitRaw) ? limitRaw : 50,
+      offset: Number.isFinite(offsetRaw) ? offsetRaw : 0,
+    });
+    return c.json(list);
+  });
+
+  /**
+   * POST /admin/sites
+   * Submit or update a site in Toolhub's catalog (e.g. from toolrator.org or toolpanel).
+   * Optionally probes the endpoint immediately (`probe: true`) and syncs to search.
+   */
+  admin.post("/sites", async (c) => {
+    const rt = requireRuntime(c);
+    if (rt instanceof Response) return rt;
+    let body: Record<string, unknown>;
+    try {
+      body = (await c.req.json()) as Record<string, unknown>;
+    } catch {
+      return c.json({ error: "invalid JSON body" }, 400);
+    }
+    const name = String(body.name ?? body.mcp_name ?? "").trim().toLowerCase();
+    const baseUrl = String(body.base_url ?? body.baseUrl ?? "").trim();
+    const displayName = String(body.display_name ?? body.displayName ?? name).trim();
+    if (!name || !SITE_NAME_REGEXP.test(name)) {
+      return c.json({ error: "invalid_name", message: "Site name must match [a-z0-9][a-z0-9._/-]{0,127}." }, 400);
+    }
+    if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) {
+      return c.json({ error: "invalid_base_url", message: "Provide an http(s) base_url." }, 400);
+    }
+
+    const existingSite = rt.store.getSite(name);
+    const tags = Array.isArray(body.tags)
+      ? body.tags.filter((t): t is string => typeof t === "string" && t.trim().length > 0).map((t) => t.trim())
+      : undefined;
+    const sourceRaw = typeof body.source === "string" ? body.source : "manual";
+    const source = (["registry", "manual", "discovery", "external"].includes(sourceRaw)
+      ? sourceRaw
+      : "manual") as "registry" | "manual" | "discovery" | "external";
+    const statusRaw = typeof body.status === "string" ? body.status : "active";
+    const status = (["active", "inactive", "draft"].includes(statusRaw)
+      ? statusRaw
+      : "active") as "active" | "inactive" | "draft";
+
+    let site = rt.store.upsertSite({
+      name,
+      displayName: displayName || name,
+      description: typeof body.description === "string" ? body.description : body.description === null ? null : undefined,
+      baseUrl: baseUrl.replace(/\/+$/, "") || baseUrl,
+      homepageUrl: typeof (body.homepage_url ?? body.homepageUrl) === "string"
+        ? String(body.homepage_url ?? body.homepageUrl)
+        : undefined,
+      docsUrl: typeof (body.docs_url ?? body.docsUrl) === "string"
+        ? String(body.docs_url ?? body.docsUrl)
+        : undefined,
+      provider: typeof body.provider === "string" ? body.provider : undefined,
+      tags,
+      status,
+      source,
+      managed:
+        typeof body.managed === "boolean"
+          ? body.managed
+          : existingSite
+            ? existingSite.managed
+            : source === "manual",
+      verified: typeof body.verified === "boolean" ? body.verified : undefined,
+      popularity: typeof body.popularity === "number" && Number.isFinite(body.popularity)
+        ? Math.max(0, Math.trunc(body.popularity))
+        : undefined,
+      authLevel: typeof (body.auth_level ?? body.authLevel) === "string"
+        ? String(body.auth_level ?? body.authLevel)
+        : (body.auth_level === null || body.authLevel === null ? null : undefined),
+      urlVariables: Array.isArray(body.url_variables ?? body.urlVariables)
+        ? ((body.url_variables ?? body.urlVariables) as import("./adapters/types.js").UrlVariable[])
+        : undefined,
+      protocolVersion: typeof (body.protocol_version ?? body.protocolVersion) === "string"
+        ? String(body.protocol_version ?? body.protocolVersion)
+        : undefined,
+      capabilities: body.capabilities && typeof body.capabilities === "object" && !Array.isArray(body.capabilities)
+        ? (body.capabilities as Record<string, unknown>)
+        : undefined,
+    });
+
+    let probeResult: Awaited<ReturnType<typeof rt.siteChecker.checkSiteByName>> | undefined;
+    if (body.probe === true) {
+      probeResult = await rt.siteChecker.checkSiteByName(name, { syncAfter: false });
+      if (probeResult?.site) site = probeResult.site;
+    }
+
+    let synced: { indexed: boolean; removed: boolean } | undefined;
+    if (body.sync !== false) {
+      synced = await rt.syncer.syncOne(name);
+    }
+
+    return c.json({
+      success: true,
+      site,
+      ...(probeResult ? { probe: { outcome: probeResult.outcome, toolCount: probeResult.toolCount, toolsProbed: probeResult.toolsProbed, error: probeResult.error } } : {}),
+      ...(synced ? { synced } : {}),
+    });
+  });
+
+  /**
+   * GET /admin/sites/*
+   * Inspect one site's catalog record and per-tool probe checks.
+   */
+  admin.get("/sites/*", (c) => {
+    const rt = requireRuntime(c);
+    if (rt instanceof Response) return rt;
+    let name: string;
+    try {
+      name = decodeURIComponent(c.req.path.replace(/^.*?\/sites\//, ""));
+    } catch {
+      return c.json({ error: "invalid_name" }, 400);
+    }
+    const site = rt.store.getSite(name);
+    if (!site) return c.json({ error: "site_not_found" }, 404);
+    return c.json({ site, toolChecks: rt.store.getToolChecks(name) });
+  });
+
+  /**
+   * PATCH /admin/sites/*
+   * Update portal-owned metadata (verified, popularity, auth_level, tags, etc.)
+   * without overwriting Toolhub's crawled tools or health observations.
+   */
+  admin.patch("/sites/*", async (c) => {
+    const rt = requireRuntime(c);
+    if (rt instanceof Response) return rt;
+    let name: string;
+    try {
+      name = decodeURIComponent(c.req.path.replace(/^.*?\/sites\//, ""));
+    } catch {
+      return c.json({ error: "invalid_name" }, 400);
+    }
+    let body: Record<string, unknown>;
+    try {
+      body = (await c.req.json()) as Record<string, unknown>;
+    } catch {
+      return c.json({ error: "invalid JSON body" }, 400);
+    }
+    const rawBaseUrl = body.base_url ?? body.baseUrl;
+    if (typeof rawBaseUrl === "string" && !/^https?:\/\/\S+$/i.test(rawBaseUrl.trim())) {
+      return c.json({ error: "invalid_base_url", message: "Provide an http(s) base_url." }, 400);
+    }
+    const updated = rt.store.patchSite(name, {
+      displayName: typeof (body.display_name ?? body.displayName) === "string" ? String(body.display_name ?? body.displayName) : undefined,
+      description: typeof body.description === "string" ? body.description : body.description === null ? null : undefined,
+      baseUrl: typeof (body.base_url ?? body.baseUrl) === "string" ? String(body.base_url ?? body.baseUrl).replace(/\/+$/, "") : undefined,
+      homepageUrl: typeof (body.homepage_url ?? body.homepageUrl) === "string" ? String(body.homepage_url ?? body.homepageUrl) : (body.homepage_url === null || body.homepageUrl === null ? null : undefined),
+      docsUrl: typeof (body.docs_url ?? body.docsUrl) === "string" ? String(body.docs_url ?? body.docsUrl) : (body.docs_url === null || body.docsUrl === null ? null : undefined),
+      provider: typeof body.provider === "string" ? body.provider : undefined,
+      tags: Array.isArray(body.tags) ? body.tags.filter((t): t is string => typeof t === "string") : undefined,
+      status: typeof body.status === "string" && ["active", "inactive", "draft"].includes(body.status) ? (body.status as "active" | "inactive" | "draft") : undefined,
+      managed: typeof body.managed === "boolean" ? body.managed : undefined,
+      verified: typeof body.verified === "boolean" ? body.verified : undefined,
+      popularity: typeof body.popularity === "number" && Number.isFinite(body.popularity) ? Math.max(0, Math.trunc(body.popularity)) : undefined,
+      authLevel: typeof (body.auth_level ?? body.authLevel) === "string" ? String(body.auth_level ?? body.authLevel) : (body.auth_level === null || body.authLevel === null ? null : undefined),
+    });
+    if (!updated) return c.json({ error: "site_not_found" }, 404);
+    const synced = body.sync !== false ? await rt.syncer.syncOne(name) : undefined;
+    return c.json({ success: true, site: updated, ...(synced ? { synced } : {}) });
+  });
+
+  /**
+   * DELETE /admin/sites/*
+   * Delete a site from Toolhub's catalog and search index.
+   */
+  admin.delete("/sites/*", async (c) => {
+    const rt = requireRuntime(c);
+    if (rt instanceof Response) return rt;
+    let name: string;
+    try {
+      name = decodeURIComponent(c.req.path.replace(/^.*?\/sites\//, ""));
+    } catch {
+      return c.json({ error: "invalid_name" }, 400);
+    }
+    const existed = rt.store.deleteSite(name);
+    try {
+      await service.indexer.remove(name);
+      service.clearCache();
+    } catch {
+      /* may not have been indexed */
+    }
+    return c.json({ success: true, removed: name, existed });
+  });
+
+  /**
+   * POST /admin/sites/<name>/check   — live health/tool/auth check on demand
+   * POST /admin/sites/<name>/rename  — record claim rename + forward old slug
+   */
+  admin.post("/sites/*", async (c) => {
+    const rt = requireRuntime(c);
+    if (rt instanceof Response) return rt;
+    let tail: string;
+    try {
+      tail = decodeURIComponent(c.req.path.replace(/^.*?\/sites\//, ""));
+    } catch {
+      return c.json({ error: "invalid_path" }, 400);
+    }
+    if (tail.endsWith("/check")) {
+      const name = tail.slice(0, -"/check".length);
+      let body: Record<string, unknown> = {};
+      try {
+        body = (await c.req.json()) as Record<string, unknown>;
+      } catch {
+        /* empty body allowed */
+      }
+      const res = await rt.siteChecker.checkSiteByName(name, {
+        probeTools: typeof body.probeTools === "boolean" ? body.probeTools : undefined,
+        syncAfter: body.sync !== false,
+      });
+      if (!res) return c.json({ error: "site_not_found" }, 404);
+      if (res.outcome === "busy") {
+        return c.json({ error: "check_busy", outcome: "busy", site: res.site }, 409);
+      }
+      return c.json({ success: true, ...res });
+    }
+    if (tail.endsWith("/rename")) {
+      const oldName = tail.slice(0, -"/rename".length);
+      let body: Record<string, unknown>;
+      try {
+        body = (await c.req.json()) as Record<string, unknown>;
+      } catch {
+        return c.json({ error: "invalid JSON body" }, 400);
+      }
+      const newName = String(body.new_name ?? body.newName ?? "").trim().toLowerCase();
+      if (!newName || !SITE_NAME_REGEXP.test(newName)) {
+        return c.json({ error: "invalid_new_name" }, 400);
+      }
+      try {
+        const renamed = rt.store.renameSite(oldName, newName, {
+          provider: typeof body.provider === "string" ? body.provider : undefined,
+          verified: typeof body.verified === "boolean" ? body.verified : undefined,
+          managed: typeof body.managed === "boolean" ? body.managed : undefined,
+        });
+        if (!renamed) return c.json({ error: "site_not_found" }, 404);
+        await rt.syncer.syncOne(oldName);
+        await rt.syncer.syncOne(newName);
+        return c.json({ success: true, oldName, site: renamed });
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 409);
+      }
+    }
+    return c.json({ error: "unsupported_site_action" }, 404);
+  });
+
+  /**
+   * POST /admin/signals
+   * Batch-update portal ranking signals (popularity, verified) without touching crawl state.
+   */
+  admin.post("/signals", async (c) => {
+    const rt = requireRuntime(c);
+    if (rt instanceof Response) return rt;
+    let body: { signals?: unknown; sync?: boolean };
+    try {
+      body = (await c.req.json()) as { signals?: unknown; sync?: boolean };
+    } catch {
+      return c.json({ error: "invalid JSON body" }, 400);
+    }
+    if (!Array.isArray(body.signals)) {
+      return c.json({ error: "signals array required" }, 400);
+    }
+    const updates = body.signals
+      .filter((s): s is Record<string, unknown> => !!s && typeof s === "object")
+      .map((s) => ({
+        name: String(s.name ?? s.mcp_name ?? "").trim(),
+        popularity: typeof s.popularity === "number" && Number.isFinite(s.popularity)
+          ? Math.max(0, Math.trunc(s.popularity))
+          : undefined,
+        verified: typeof s.verified === "boolean" ? s.verified : undefined,
+      }))
+      .filter((s) => s.name.length > 0);
+
+    const applied = rt.store.applySignals(updates);
+    const sync = body.sync !== false && applied.updated > 0 ? await rt.syncer.sync() : undefined;
+    return c.json({ success: true, ...applied, ...(sync ? { sync } : {}) });
+  });
+
+  /**
+   * GET /admin/crawl/status
+   * Overview of Toolhub's autonomous catalog, crawler scheduler, and recent runs.
+   */
+  admin.get("/crawl/status", (c) => {
+    const rt = requireRuntime(c);
+    if (rt instanceof Response) return rt;
+    return c.json({
+      stats: rt.store.getStats(),
+      scheduler: rt.scheduler.getStatus(),
+      discovery: rt.resolver.getStats(),
+      recentRegistryCrawls: rt.store.getRecentRegistryCrawls(10),
+    });
+  });
+
+  /**
+   * POST /admin/crawl/registry
+   * Trigger a registry feed crawl on demand.
+   */
+  admin.post("/crawl/registry", async (c) => {
+    const rt = requireRuntime(c);
+    if (rt instanceof Response) return rt;
+    let body: Record<string, unknown> = {};
+    try {
+      body = (await c.req.json()) as Record<string, unknown>;
+    } catch {
+      /* empty body allowed */
+    }
+    const mode =
+      body.mode === "full" || body.mode === "changes" || body.mode === "auto" ? body.mode : "auto";
+    const limit = typeof body.limit === "number" && body.limit > 0 ? Math.trunc(body.limit) : undefined;
+    const forceRetire = body.forceRetire === true;
+    const syncAfter = body.syncAfter !== false;
+    const registryUrl = typeof body.registryUrl === "string" && body.registryUrl.trim() ? body.registryUrl.trim() : undefined;
+    if (registryUrl !== undefined) {
+      let valid = false;
+      try {
+        const u = new URL(registryUrl);
+        valid = (u.protocol === "http:" || u.protocol === "https:") && !u.username && !u.password;
+      } catch {
+        valid = false;
+      }
+      if (!valid) {
+        return c.json(
+          { error: "invalid_registry_url", message: "registryUrl must be an http(s) URL without credentials." },
+          400,
+        );
+      }
+    }
+
+    if (rt.registryCrawler.isRunning()) {
+      return c.json({ error: "registry_crawl_running" }, 409);
+    }
+    try {
+      const result = registryUrl
+        ? await rt.registryCrawler.crawl({ registryUrl, mode, limit, forceRetire, syncAfter })
+        : await rt.registryCrawler.crawlAll({ mode, limit, forceRetire, syncAfter });
+      return c.json({ success: true, result });
+    } catch (err) {
+      return c.json(
+        { error: "registry_crawl_failed", message: err instanceof Error ? err.message : String(err) },
+        502,
+      );
+    }
+  });
+
+  /**
+   * POST /admin/crawl/checks
+   * Trigger a site health/tool check batch on demand.
+   */
+  admin.post("/crawl/checks", async (c) => {
+    const rt = requireRuntime(c);
+    if (rt instanceof Response) return rt;
+    let body: Record<string, unknown> = {};
+    try {
+      body = (await c.req.json()) as Record<string, unknown>;
+    } catch {
+      /* empty body allowed */
+    }
+    if (rt.siteChecker.isRunning()) {
+      return c.json({ error: "site_checks_running" }, 409);
+    }
+    const stats = await rt.siteChecker.runDueChecks({
+      limit: typeof body.limit === "number" && body.limit > 0 ? Math.trunc(body.limit) : undefined,
+      probeTools: typeof body.probeTools === "boolean" ? body.probeTools : undefined,
+      syncAfter: body.syncAfter !== false,
+    });
+    return c.json({ success: true, stats });
+  });
+
+  /**
+   * POST /admin/crawl/sync
+   * Flush dirty catalog rows into the search index (or full reindex with `{ full: true }`).
+   */
+  admin.post("/crawl/sync", async (c) => {
+    const rt = requireRuntime(c);
+    if (rt instanceof Response) return rt;
+    let body: Record<string, unknown> = {};
+    try {
+      body = (await c.req.json()) as Record<string, unknown>;
+    } catch {
+      /* empty body allowed */
+    }
+    const report = await rt.syncer.sync({ full: body.full === true });
+    return c.json({ success: true, ...report });
+  });
+
+  /**
+   * GET /admin/catalog/probe-report
+   * Aggregate probe outcomes, auth breakdown, and host concentration from Toolhub's catalog.
+   */
+  admin.get("/catalog/probe-report", (c) => {
+    const rt = requireRuntime(c);
+    if (rt instanceof Response) return rt;
+    return c.json(rt.store.getProbeReport());
+  });
+
+  /**
+   * GET /admin/catalog/endpoints
+   * Active endpoint URLs and health states for aggregate domain/adoption tracking.
+   */
+  admin.get("/catalog/endpoints", (c) => {
+    const rt = requireRuntime(c);
+    if (rt instanceof Response) return rt;
+    return c.json({ endpoints: rt.store.listActiveEndpoints() });
+  });
+
   app.route("/admin", admin);
 
   // ── Error handling ───────────────────────────────────────────────
@@ -620,7 +1124,16 @@ async function main(): Promise<void> {
     },
     serviceLogger,
   );
-  const app = createApp(service, config, maintenance, (active) => { adminWriteActive = active; });
+  const runtime = createToolhubRuntime(service, config, {
+    isBusy: () => adminWriteActive || searchesRunning() > 0,
+    logger: serviceLogger,
+  });
+  const app = createApp(service, config, maintenance, (active) => { adminWriteActive = active; }, runtime);
+  runtime.scheduler.start();
+  console.log(
+    `[search] Autonomous catalog ready (db=${config.stateDbPath}, registryCrawl=${config.registryCrawlEnabled ? `daily ${String(config.registryCrawlHourUtc).padStart(2, "0")}:00 UTC` : "off"}, ` +
+      `healthChecks=${config.healthChecksEnabled ? `every ${config.healthCheckIntervalMin}m` : "off"}, discovery=${config.discoveryEnabled ? "on" : "off"})`,
+  );
   if (config.maintenanceEnabled) {
     maintenance.start();
     console.log(
@@ -630,14 +1143,25 @@ async function main(): Promise<void> {
   }
   // Once a day, label what indexing left open, within a budget (label-schedule.ts).
   const dailyLabels = dailyLabelPlanFromEnv();
+  let stopDailyLabels: (() => void) | null = null;
   if (dailyLabels && labeler) {
-    scheduleDailyLabels(adapter, labeler.config, dailyLabels, serviceLogger);
+    stopDailyLabels = scheduleDailyLabels(adapter, labeler.config, dailyLabels, serviceLogger);
     console.log(`[search] Daily label run at ${String(dailyLabels.hourUtc).padStart(2, "0")}:00 UTC, budget $${dailyLabels.usd} (TOOLHUB_LABEL_DAILY_USD).`);
   } else if (dailyLabels) {
     console.warn("[search] TOOLHUB_LABEL_DAILY_USD is set but TOOLHUB_DECISION_API_KEY is not: no daily label run.");
   }
 
-  serve({ fetch: app.fetch, port: config.port, hostname: config.host }, (info) => {
+  let shuttingDown = false;
+  let cleanedUp = false;
+  const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    stopDailyLabels?.();
+    maintenance.stop();
+    runtime.close();
+  };
+
+  const server = serve({ fetch: app.fetch, port: config.port, hostname: config.host }, (info) => {
     console.log(`\n✅ Toolhub is ready on http://${config.host}:${info.port}`);
     console.log(`   Search:  GET http://localhost:${info.port}/search?q=...`);
     console.log(`   Health:  GET http://localhost:${info.port}/health`);
@@ -647,6 +1171,21 @@ async function main(): Promise<void> {
     // search: loading blocks the event loop for seconds on a small VM.
     void service.warmUp();
   });
+
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[search] ${signal} received, shutting down...`);
+    const done = () => {
+      cleanup();
+      process.exit(0);
+    };
+    const force = setTimeout(done, 5000);
+    force.unref?.();
+    server.close(done);
+  };
+  process.once("SIGINT", () => shutdown("SIGINT"));
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
 }
 
 function createServiceLogger(level: SearchEngineConfig["logLevel"]): Pick<Console, "info" | "warn" | "error"> {

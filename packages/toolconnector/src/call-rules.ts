@@ -47,7 +47,7 @@ export function machineSettings(env: Record<string, string | undefined>): Machin
   return calls ? { calls: parseConfirmMode(calls) } : {};
 }
 
-export type RuleSource = "machine" | "account" | "default";
+export type RuleSource = "machine" | "local" | "account" | "default";
 
 export interface ConfirmPolicy {
   calls: ConfirmMode;
@@ -57,11 +57,25 @@ export interface ConfirmPolicy {
   changeAt?: string;
 }
 
-/** The switch in force: the machine wins, then the account, then "ask". */
-export function effectivePolicy(machine: MachineSettings, account: AccountRules | null): ConfirmPolicy {
+export type LocalConfirmChoice = "off" | "as_user";
+export type LocalConfirmVia = "host_form" | "agent_relayed";
+
+export interface LocalConfirmRules {
+  calls: LocalConfirmChoice;
+  via: LocalConfirmVia;
+  at: string;
+}
+
+/** The switch in force: the machine config wins, then local choice, then the account, then "ask". */
+export function effectivePolicy(
+  machine: MachineSettings,
+  account: AccountRules | null,
+  local?: LocalConfirmRules | null,
+): ConfirmPolicy {
+  const hasLocal = !machine.calls && (local?.calls === "off" || local?.calls === "as_user");
   return {
-    calls: machine.calls ?? (account?.calls_as_me === "auto" ? "off" : "as_user"),
-    callsFrom: machine.calls ? "machine" : account ? "account" : "default",
+    calls: machine.calls ?? (hasLocal ? local!.calls : account?.calls_as_me === "auto" ? "off" : "as_user"),
+    callsFrom: machine.calls ? "machine" : hasLocal ? "local" : account ? "account" : "default",
     ...(account ? { account: account.account, ...(account.change_at ? { changeAt: account.change_at } : {}) } : {}),
   };
 }
@@ -252,5 +266,50 @@ export class AccountRulesSource {
     } catch (err) {
       this.opts.logger.debug(`Connector rules: could not save the copy: ${String(err)}`);
     }
+  }
+}
+
+const LOCAL_CONFIRM_FILE = "confirm-writes.json";
+
+/**
+ * Local persistent "always allow" / "ask" choice saved in <configDir>/confirm-writes.json
+ * when the user selects "Always allow" in an IDE prompt or relays it through the agent.
+ */
+export class LocalConfirmStore {
+  private pref: LocalConfirmRules | null = null;
+  private loaded = false;
+
+  constructor(private readonly configDir: string, private readonly logger?: Logger) {}
+
+  async load(): Promise<LocalConfirmRules | null> {
+    if (this.loaded) return this.pref;
+    this.loaded = true;
+    try {
+      const raw = JSON.parse(await readFile(join(this.configDir, LOCAL_CONFIRM_FILE), "utf8")) as Record<string, unknown>;
+      if (raw && (raw.calls === "off" || raw.calls === "as_user")) {
+        this.pref = {
+          calls: raw.calls,
+          via: raw.via === "host_form" || raw.via === "agent_relayed" ? raw.via : "agent_relayed",
+          at: typeof raw.at === "string" ? raw.at : "",
+        };
+      }
+    } catch { /* no local choice saved yet */ }
+    return this.pref;
+  }
+
+  current(): LocalConfirmRules | null {
+    return this.pref;
+  }
+
+  async set(calls: LocalConfirmChoice, via: LocalConfirmVia): Promise<LocalConfirmRules> {
+    this.loaded = true;
+    this.pref = { calls, via, at: new Date().toISOString() };
+    try {
+      await mkdir(this.configDir, { recursive: true });
+      await writeFile(join(this.configDir, LOCAL_CONFIRM_FILE), `${JSON.stringify(this.pref, null, 2)}\n`, { mode: 0o600 });
+    } catch (err) {
+      this.logger?.debug(`Local confirm preference: could not save: ${String(err)}`);
+    }
+    return this.pref;
   }
 }

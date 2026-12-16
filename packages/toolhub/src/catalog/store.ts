@@ -1,0 +1,1213 @@
+// ---------------------------------------------------------------------------
+// toolhub — Embedded SQLite catalog state store (node:sqlite)
+// ---------------------------------------------------------------------------
+// Stores everything Toolhub needs to be a self-contained open-source search
+// engine without Postgres or object storage:
+//   - sites (known endpoints, crawled capabilities, health, auth, portal overrides)
+//   - retired_sites (addresses deleted after 180d unusable so crawls don't re-add them)
+//   - tool_checks (per-tool safe probe outcomes & fingerprints)
+//   - registry_crawls (history of full/incremental MCP Registry reads)
+//   - domain_discoveries (positive .well-known discoveries & resolve counts)
+//   - name_forwards (claimed/renamed sites so crawls never recreate the old slug)
+// ---------------------------------------------------------------------------
+
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type { UrlVariable } from "../adapters/types.js";
+import type { DomainDiscovery } from "../discovery/discover.js";
+import { addressKey, LEAVE_SEARCH_AFTER_MS } from "../crawl/lifecycle.js";
+
+export type SiteSource = "registry" | "manual" | "discovery" | "external";
+export type SiteStatus = "active" | "inactive" | "draft";
+
+export interface CatalogSite {
+  name: string;
+  displayName: string;
+  description: string | null;
+  baseUrl: string;
+  homepageUrl: string | null;
+  docsUrl: string | null;
+  provider: string;
+  tags: string[];
+  status: SiteStatus;
+  inactiveReason: string | null;
+  source: SiteSource;
+  /** True for manual/claimed portal sites: never auto-deleted after 180d unusable. */
+  managed: boolean;
+  verified: boolean;
+  popularity: number;
+  authLevel: string | null;
+  authDetectedLevel: string | null;
+  authDetectedMethods: string | null;
+  authCheckedAt: string | null;
+  oauthClients: string | null;
+  oauthClientsCheckedAt: string | null;
+  urlVariables: UrlVariable[] | null;
+  healthStatus: string;
+  lastHealthCheckAt: string | null;
+  lastOkCheckAt: string | null;
+  nextCheckAt: string | null;
+  unusableSince: string | null;
+  unusableReason: string | null;
+  protocolVersion: string | null;
+  capabilities: Record<string, unknown> | null;
+  capabilitiesFetchedAt: string | null;
+  /** When tools/list last answered (even if the list did not change). */
+  lastToolsCheckAt: string | null;
+  toolsFingerprint: string | null;
+  resourcesCount: number | null;
+  promptsCount: number | null;
+  toolsCrawlStatus: string | null;
+  toolsCrawlError: string | null;
+  registryFingerprint: string | null;
+  createdAt: string;
+  updatedAt: string;
+  indexedAt: string | null;
+}
+
+export interface UpsertSiteInput {
+  name: string;
+  displayName: string;
+  description?: string | null;
+  baseUrl: string;
+  homepageUrl?: string | null;
+  docsUrl?: string | null;
+  provider?: string;
+  tags?: string[];
+  status?: SiteStatus;
+  inactiveReason?: string | null;
+  source?: SiteSource;
+  managed?: boolean;
+  verified?: boolean;
+  popularity?: number;
+  authLevel?: string | null;
+  urlVariables?: UrlVariable[] | null;
+  protocolVersion?: string | null;
+  capabilities?: Record<string, unknown> | null;
+  registryFingerprint?: string | null;
+}
+
+export interface PatchSiteInput {
+  displayName?: string;
+  description?: string | null;
+  baseUrl?: string;
+  homepageUrl?: string | null;
+  docsUrl?: string | null;
+  provider?: string;
+  tags?: string[];
+  status?: SiteStatus;
+  inactiveReason?: string | null;
+  managed?: boolean;
+  verified?: boolean;
+  popularity?: number;
+  authLevel?: string | null;
+  authDetectedLevel?: string | null;
+  authDetectedMethods?: string | null;
+  authCheckedAt?: string | null;
+  oauthClients?: string | null;
+  oauthClientsCheckedAt?: string | null;
+  urlVariables?: UrlVariable[] | null;
+  healthStatus?: string;
+  lastHealthCheckAt?: string | null;
+  lastOkCheckAt?: string | null;
+  nextCheckAt?: string | null;
+  unusableSince?: string | null;
+  unusableReason?: string | null;
+  protocolVersion?: string | null;
+  capabilities?: Record<string, unknown> | null;
+  capabilitiesFetchedAt?: string | null;
+  lastToolsCheckAt?: string | null;
+  toolsFingerprint?: string | null;
+  resourcesCount?: number | null;
+  promptsCount?: number | null;
+  toolsCrawlStatus?: string | null;
+  toolsCrawlError?: string | null;
+  registryFingerprint?: string | null;
+  /** Set true when updatedAt should advance (triggers search index sync). Default true. */
+  touchUpdatedAt?: boolean;
+}
+
+export interface ToolCheckRecord {
+  siteName: string;
+  toolName: string;
+  fingerprint: string;
+  probeOutcome: string | null;
+  probedAt: string | null;
+}
+
+export interface RetiredSiteRecord {
+  address: string;
+  name: string;
+  registryFingerprint: string | null;
+  reason: string;
+  unusableSince: string | null;
+  retiredAt: string;
+}
+
+export interface RegistryCrawlRecord {
+  id: number;
+  registryUrl: string;
+  mode: "full" | "changes";
+  since: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+  status: "running" | "success" | "failed";
+  stats: Record<string, unknown> | null;
+  error: string | null;
+}
+
+export interface StoredDomainRecord {
+  domain: string;
+  result: DomainDiscovery;
+  sources: string;
+  endpointCount: number;
+  firstSeenAt: string;
+  lastProbedAt: string;
+  resolveCount: number;
+}
+
+export interface CatalogStats {
+  totalSites: number;
+  activeSites: number;
+  searchableSites: number;
+  unhealthySites: number;
+  emptySites: number;
+  needsAddressSites: number;
+  retiredSites: number;
+  discoveredDomains: number;
+  dueChecks: number;
+  dirtySites: number;
+  bySource: Record<string, number>;
+}
+
+export interface CatalogProbeReport {
+  totalServers: number;
+  uniqueHosts: number;
+  auth: {
+    open: number;
+    required: number;
+    partial: number;
+    unknown: number;
+  };
+  probes: {
+    totalChecked: number;
+    skippedUnsafe: number;
+    actuallyCalled: number;
+    ok: number;
+    invalidArguments: number;
+    authRequired: number;
+    serverError: number;
+    paymentRequired: number;
+    unreachable: number;
+  };
+  topHosts: Array<{
+    rank: number;
+    host: string;
+    listings: number;
+  }>;
+  top10Total: number;
+  otherHostsCount: number;
+  otherHostsAvg: number;
+}
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS sites (
+  name TEXT PRIMARY KEY,
+  display_name TEXT NOT NULL,
+  description TEXT,
+  base_url TEXT NOT NULL,
+  homepage_url TEXT,
+  docs_url TEXT,
+  provider TEXT NOT NULL DEFAULT 'community',
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'active',
+  inactive_reason TEXT,
+  source TEXT NOT NULL DEFAULT 'manual',
+  managed INTEGER NOT NULL DEFAULT 0,
+  verified INTEGER NOT NULL DEFAULT 0,
+  popularity INTEGER NOT NULL DEFAULT 0,
+  auth_level TEXT,
+  auth_detected_level TEXT,
+  auth_detected_methods TEXT,
+  auth_checked_at TEXT,
+  oauth_clients TEXT,
+  oauth_clients_checked_at TEXT,
+  url_variables_json TEXT,
+  health_status TEXT NOT NULL DEFAULT 'unknown',
+  last_health_check_at TEXT,
+  last_ok_check_at TEXT,
+  next_check_at TEXT,
+  unusable_since TEXT,
+  unusable_reason TEXT,
+  protocol_version TEXT,
+  capabilities_json TEXT,
+  capabilities_fetched_at TEXT,
+  last_tools_check_at TEXT,
+  tools_fingerprint TEXT,
+  resources_count INTEGER,
+  prompts_count INTEGER,
+  tools_crawl_status TEXT,
+  tools_crawl_error TEXT,
+  registry_fingerprint TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  indexed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_sites_status ON sites(status);
+CREATE INDEX IF NOT EXISTS idx_sites_next_check ON sites(next_check_at);
+CREATE INDEX IF NOT EXISTS idx_sites_source ON sites(source);
+CREATE INDEX IF NOT EXISTS idx_sites_base_url ON sites(base_url);
+
+CREATE TABLE IF NOT EXISTS retired_sites (
+  address TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  registry_fingerprint TEXT,
+  reason TEXT NOT NULL,
+  unusable_since TEXT,
+  retired_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tool_checks (
+  site_name TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  probe_outcome TEXT,
+  probed_at TEXT,
+  PRIMARY KEY (site_name, tool_name),
+  FOREIGN KEY (site_name) REFERENCES sites(name) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS registry_crawls (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  registry_url TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  since TEXT,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  status TEXT NOT NULL,
+  stats_json TEXT,
+  error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS domain_discoveries (
+  domain TEXT PRIMARY KEY,
+  result_json TEXT NOT NULL,
+  sources TEXT NOT NULL DEFAULT '',
+  endpoint_count INTEGER NOT NULL DEFAULT 0,
+  first_seen_at TEXT NOT NULL,
+  last_probed_at TEXT NOT NULL,
+  resolve_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS name_forwards (
+  old_name TEXT PRIMARY KEY,
+  new_name TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+`;
+
+function parseJson<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== "string" || !raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function rowToSite(row: Record<string, unknown>): CatalogSite {
+  return {
+    name: String(row.name),
+    displayName: String(row.display_name),
+    description: typeof row.description === "string" ? row.description : null,
+    baseUrl: String(row.base_url),
+    homepageUrl: typeof row.homepage_url === "string" ? row.homepage_url : null,
+    docsUrl: typeof row.docs_url === "string" ? row.docs_url : null,
+    provider: String(row.provider ?? "community"),
+    tags: parseJson<string[]>(row.tags_json, []),
+    status: (row.status as SiteStatus) || "active",
+    inactiveReason: typeof row.inactive_reason === "string" ? row.inactive_reason : null,
+    source: (row.source as SiteSource) || "manual",
+    managed: Number(row.managed) === 1,
+    verified: Number(row.verified) === 1,
+    popularity: Number(row.popularity) || 0,
+    authLevel: typeof row.auth_level === "string" ? row.auth_level : null,
+    authDetectedLevel: typeof row.auth_detected_level === "string" ? row.auth_detected_level : null,
+    authDetectedMethods:
+      typeof row.auth_detected_methods === "string" ? row.auth_detected_methods : null,
+    authCheckedAt: typeof row.auth_checked_at === "string" ? row.auth_checked_at : null,
+    oauthClients: typeof row.oauth_clients === "string" ? row.oauth_clients : null,
+    oauthClientsCheckedAt:
+      typeof row.oauth_clients_checked_at === "string" ? row.oauth_clients_checked_at : null,
+    urlVariables: parseJson<UrlVariable[] | null>(row.url_variables_json, null),
+    healthStatus: String(row.health_status ?? "unknown"),
+    lastHealthCheckAt: typeof row.last_health_check_at === "string" ? row.last_health_check_at : null,
+    lastOkCheckAt: typeof row.last_ok_check_at === "string" ? row.last_ok_check_at : null,
+    nextCheckAt: typeof row.next_check_at === "string" ? row.next_check_at : null,
+    unusableSince: typeof row.unusable_since === "string" ? row.unusable_since : null,
+    unusableReason: typeof row.unusable_reason === "string" ? row.unusable_reason : null,
+    protocolVersion: typeof row.protocol_version === "string" ? row.protocol_version : null,
+    capabilities: parseJson<Record<string, unknown> | null>(row.capabilities_json, null),
+    capabilitiesFetchedAt:
+      typeof row.capabilities_fetched_at === "string" ? row.capabilities_fetched_at : null,
+    lastToolsCheckAt:
+      typeof row.last_tools_check_at === "string" ? row.last_tools_check_at : null,
+    toolsFingerprint: typeof row.tools_fingerprint === "string" ? row.tools_fingerprint : null,
+    resourcesCount: typeof row.resources_count === "number" ? row.resources_count : null,
+    promptsCount: typeof row.prompts_count === "number" ? row.prompts_count : null,
+    toolsCrawlStatus: typeof row.tools_crawl_status === "string" ? row.tools_crawl_status : null,
+    toolsCrawlError: typeof row.tools_crawl_error === "string" ? row.tools_crawl_error : null,
+    registryFingerprint:
+      typeof row.registry_fingerprint === "string" ? row.registry_fingerprint : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+    indexedAt: typeof row.indexed_at === "string" ? row.indexed_at : null,
+  };
+}
+
+export class CatalogStore {
+  private readonly db: DatabaseSync;
+  private closed = false;
+  public readonly dbPath: string;
+
+  constructor(dbPath: string = ":memory:") {
+    this.dbPath = dbPath;
+    if (dbPath !== ":memory:") {
+      const dir = path.dirname(path.resolve(dbPath));
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec("PRAGMA foreign_keys = ON;");
+    if (dbPath !== ":memory:") {
+      this.db.exec("PRAGMA journal_mode = WAL;");
+      this.db.exec("PRAGMA synchronous = NORMAL;");
+      this.db.exec("PRAGMA busy_timeout = 5000;");
+    }
+    this.db.exec(SCHEMA_SQL);
+    this.ensureColumns();
+  }
+
+  /** Add columns introduced after a database file was first created. */
+  private ensureColumns(): void {
+    const cols = new Set(
+      (this.db.prepare("PRAGMA table_info(sites)").all() as { name: string }[]).map((r) => r.name),
+    );
+    if (!cols.has("last_tools_check_at")) {
+      this.db.exec("ALTER TABLE sites ADD COLUMN last_tools_check_at TEXT");
+    }
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.db.close();
+  }
+
+  // ── Sites ────────────────────────────────────────────────────────────────
+
+  getSite(name: string): CatalogSite | null {
+    const row = this.db.prepare("SELECT * FROM sites WHERE name = ?").get(name) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? rowToSite(row) : null;
+  }
+
+  listSites(opts: {
+    source?: string;
+    status?: string;
+    healthStatus?: string;
+    q?: string;
+    limit?: number;
+    offset?: number;
+  } = {}): { sites: CatalogSite[]; total: number } {
+    const clauses: string[] = [];
+    const params: (string | number | null)[] = [];
+    if (opts.source) {
+      clauses.push("source = ?");
+      params.push(opts.source);
+    }
+    if (opts.status) {
+      clauses.push("status = ?");
+      params.push(opts.status);
+    }
+    if (opts.healthStatus) {
+      clauses.push("health_status = ?");
+      params.push(opts.healthStatus);
+    }
+    if (opts.q) {
+      clauses.push("(name LIKE ? OR display_name LIKE ? OR base_url LIKE ?)");
+      const like = `%${opts.q}%`;
+      params.push(like, like, like);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const totalRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM sites ${where}`)
+      .get(...params) as { cnt: number };
+    const limit = Math.min(Math.max(opts.limit ?? 50, 1), 500);
+    const offset = Math.max(opts.offset ?? 0, 0);
+    const rows = this.db
+      .prepare(`SELECT * FROM sites ${where} ORDER BY updated_at DESC LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset) as Record<string, unknown>[];
+    return { sites: rows.map(rowToSite), total: Number(totalRow.cnt) };
+  }
+
+  getAllSites(): CatalogSite[] {
+    const rows = this.db.prepare("SELECT * FROM sites").all() as Record<string, unknown>[];
+    return rows.map(rowToSite);
+  }
+
+  getDirtySites(limit = 500): CatalogSite[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM sites WHERE indexed_at IS NULL OR updated_at > indexed_at ORDER BY updated_at ASC LIMIT ?",
+      )
+      .all(limit) as Record<string, unknown>[];
+    return rows.map(rowToSite);
+  }
+
+  markIndexed(names: string[], indexedAt: string = new Date().toISOString()): void {
+    if (names.length === 0) return;
+    const stmt = this.db.prepare("UPDATE sites SET indexed_at = ? WHERE name = ?");
+    this.db.exec("BEGIN");
+    try {
+      for (const name of names) {
+        stmt.run(indexedAt, name);
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  upsertSite(input: UpsertSiteInput, nowIso: string = new Date().toISOString()): CatalogSite {
+    const existing = this.getSite(input.name);
+    if (!existing) {
+      this.db
+        .prepare(
+          `INSERT INTO sites (
+            name, display_name, description, base_url, homepage_url, docs_url,
+            provider, tags_json, status, inactive_reason, source, managed,
+            verified, popularity, auth_level, url_variables_json,
+            protocol_version, capabilities_json, capabilities_fetched_at,
+            registry_fingerprint, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.name,
+          input.displayName,
+          input.description ?? null,
+          input.baseUrl,
+          input.homepageUrl ?? null,
+          input.docsUrl ?? null,
+          input.provider ?? "community",
+          JSON.stringify(input.tags ?? []),
+          input.status ?? "active",
+          input.inactiveReason ?? null,
+          input.source ?? "manual",
+          input.managed ? 1 : 0,
+          input.verified ? 1 : 0,
+          input.popularity ?? 0,
+          input.authLevel ?? null,
+          input.urlVariables ? JSON.stringify(input.urlVariables) : null,
+          input.protocolVersion ?? null,
+          input.capabilities ? JSON.stringify(input.capabilities) : null,
+          input.capabilities ? nowIso : null,
+          input.registryFingerprint ?? null,
+          nowIso,
+          nowIso,
+        );
+      return this.getSite(input.name)!;
+    }
+
+    // Detect real change so unchanged re-reads never bump updated_at or re-embed.
+    const nextDisplayName = input.displayName;
+    const nextDescription = input.description !== undefined ? input.description : existing.description;
+    const nextBaseUrl = input.baseUrl;
+    const nextHomepageUrl = input.homepageUrl !== undefined ? input.homepageUrl : existing.homepageUrl;
+    const nextDocsUrl = input.docsUrl !== undefined ? input.docsUrl : existing.docsUrl;
+    const nextProvider = input.provider ?? existing.provider;
+    const nextTags = input.tags !== undefined ? input.tags : existing.tags;
+    const nextStatus = input.status ?? existing.status;
+    const nextInactiveReason =
+      input.inactiveReason !== undefined ? input.inactiveReason : existing.inactiveReason;
+    const nextManaged = input.managed !== undefined ? input.managed : existing.managed;
+    const nextVerified = input.verified !== undefined ? input.verified : existing.verified;
+    const nextPopularity = input.popularity !== undefined ? input.popularity : existing.popularity;
+    const nextAuthLevel = input.authLevel !== undefined ? input.authLevel : existing.authLevel;
+    const nextUrlVars =
+      input.urlVariables !== undefined ? input.urlVariables : existing.urlVariables;
+    const nextProtocol =
+      input.protocolVersion !== undefined ? input.protocolVersion : existing.protocolVersion;
+    const nextCaps = input.capabilities !== undefined ? input.capabilities : existing.capabilities;
+    const nextRegFp =
+      input.registryFingerprint !== undefined
+        ? input.registryFingerprint
+        : existing.registryFingerprint;
+
+    const changed =
+      nextDisplayName !== existing.displayName ||
+      nextDescription !== existing.description ||
+      nextBaseUrl !== existing.baseUrl ||
+      nextHomepageUrl !== existing.homepageUrl ||
+      nextDocsUrl !== existing.docsUrl ||
+      nextProvider !== existing.provider ||
+      JSON.stringify(nextTags) !== JSON.stringify(existing.tags) ||
+      nextStatus !== existing.status ||
+      nextInactiveReason !== existing.inactiveReason ||
+      nextManaged !== existing.managed ||
+      nextVerified !== existing.verified ||
+      nextPopularity !== existing.popularity ||
+      nextAuthLevel !== existing.authLevel ||
+      JSON.stringify(nextUrlVars) !== JSON.stringify(existing.urlVariables) ||
+      nextProtocol !== existing.protocolVersion ||
+      JSON.stringify(nextCaps) !== JSON.stringify(existing.capabilities) ||
+      nextRegFp !== existing.registryFingerprint;
+
+    if (!changed) return existing;
+
+    this.db
+      .prepare(
+        `UPDATE sites SET
+          display_name = ?, description = ?, base_url = ?, homepage_url = ?, docs_url = ?,
+          provider = ?, tags_json = ?, status = ?, inactive_reason = ?, managed = ?,
+          verified = ?, popularity = ?, auth_level = ?, url_variables_json = ?,
+          protocol_version = ?, capabilities_json = ?,
+          capabilities_fetched_at = CASE WHEN ? != COALESCE(capabilities_json, '') THEN ? ELSE capabilities_fetched_at END,
+          registry_fingerprint = ?, updated_at = ?
+        WHERE name = ?`,
+      )
+      .run(
+        nextDisplayName,
+        nextDescription,
+        nextBaseUrl,
+        nextHomepageUrl,
+        nextDocsUrl,
+        nextProvider,
+        JSON.stringify(nextTags),
+        nextStatus,
+        nextInactiveReason,
+        nextManaged ? 1 : 0,
+        nextVerified ? 1 : 0,
+        nextPopularity,
+        nextAuthLevel,
+        nextUrlVars ? JSON.stringify(nextUrlVars) : null,
+        nextProtocol,
+        nextCaps ? JSON.stringify(nextCaps) : null,
+        nextCaps ? JSON.stringify(nextCaps) : "",
+        nowIso,
+        nextRegFp,
+        nowIso,
+        input.name,
+      );
+    return this.getSite(input.name)!;
+  }
+
+  patchSite(
+    name: string,
+    patch: PatchSiteInput,
+    nowIso: string = new Date().toISOString(),
+  ): CatalogSite | null {
+    const existing = this.getSite(name);
+    if (!existing) return null;
+
+    const sets: string[] = [];
+    const values: (string | number | null)[] = [];
+    const add = (col: string, val: string | number | null) => {
+      sets.push(`${col} = ?`);
+      values.push(val);
+    };
+
+    if (patch.displayName !== undefined) add("display_name", patch.displayName);
+    if (patch.description !== undefined) add("description", patch.description);
+    if (patch.baseUrl !== undefined) add("base_url", patch.baseUrl);
+    if (patch.homepageUrl !== undefined) add("homepage_url", patch.homepageUrl);
+    if (patch.docsUrl !== undefined) add("docs_url", patch.docsUrl);
+    if (patch.provider !== undefined) add("provider", patch.provider);
+    if (patch.tags !== undefined) add("tags_json", JSON.stringify(patch.tags));
+    if (patch.status !== undefined) add("status", patch.status);
+    if (patch.inactiveReason !== undefined) add("inactive_reason", patch.inactiveReason);
+    if (patch.managed !== undefined) add("managed", patch.managed ? 1 : 0);
+    if (patch.verified !== undefined) add("verified", patch.verified ? 1 : 0);
+    if (patch.popularity !== undefined) add("popularity", patch.popularity);
+    if (patch.authLevel !== undefined) add("auth_level", patch.authLevel);
+    if (patch.authDetectedLevel !== undefined) add("auth_detected_level", patch.authDetectedLevel);
+    if (patch.authDetectedMethods !== undefined) {
+      add("auth_detected_methods", patch.authDetectedMethods);
+    }
+    if (patch.authCheckedAt !== undefined) add("auth_checked_at", patch.authCheckedAt);
+    if (patch.oauthClients !== undefined) add("oauth_clients", patch.oauthClients);
+    if (patch.oauthClientsCheckedAt !== undefined) {
+      add("oauth_clients_checked_at", patch.oauthClientsCheckedAt);
+    }
+    if (patch.urlVariables !== undefined) {
+      add("url_variables_json", patch.urlVariables ? JSON.stringify(patch.urlVariables) : null);
+    }
+    if (patch.healthStatus !== undefined) add("health_status", patch.healthStatus);
+    if (patch.lastHealthCheckAt !== undefined) add("last_health_check_at", patch.lastHealthCheckAt);
+    if (patch.lastOkCheckAt !== undefined) add("last_ok_check_at", patch.lastOkCheckAt);
+    if (patch.nextCheckAt !== undefined) add("next_check_at", patch.nextCheckAt);
+    if (patch.unusableSince !== undefined) add("unusable_since", patch.unusableSince);
+    if (patch.unusableReason !== undefined) add("unusable_reason", patch.unusableReason);
+    if (patch.protocolVersion !== undefined) add("protocol_version", patch.protocolVersion);
+    if (patch.capabilities !== undefined) {
+      add("capabilities_json", patch.capabilities ? JSON.stringify(patch.capabilities) : null);
+    }
+    if (patch.capabilitiesFetchedAt !== undefined) {
+      add("capabilities_fetched_at", patch.capabilitiesFetchedAt);
+    }
+    if (patch.lastToolsCheckAt !== undefined) add("last_tools_check_at", patch.lastToolsCheckAt);
+    if (patch.toolsFingerprint !== undefined) add("tools_fingerprint", patch.toolsFingerprint);
+    if (patch.resourcesCount !== undefined) add("resources_count", patch.resourcesCount);
+    if (patch.promptsCount !== undefined) add("prompts_count", patch.promptsCount);
+    if (patch.toolsCrawlStatus !== undefined) add("tools_crawl_status", patch.toolsCrawlStatus);
+    if (patch.toolsCrawlError !== undefined) add("tools_crawl_error", patch.toolsCrawlError);
+    if (patch.registryFingerprint !== undefined) {
+      add("registry_fingerprint", patch.registryFingerprint);
+    }
+    if (sets.length === 0) return existing;
+    if (patch.touchUpdatedAt !== false) add("updated_at", nowIso);
+
+    this.db.prepare(`UPDATE sites SET ${sets.join(", ")} WHERE name = ?`).run(...values, name);
+    return this.getSite(name);
+  }
+
+  deleteSite(name: string): boolean {
+    const res = this.db.prepare("DELETE FROM sites WHERE name = ?").run(name);
+    return Number(res.changes) > 0;
+  }
+
+  getDueSitesForCheck(limit: number, nowIso: string = new Date().toISOString()): CatalogSite[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM sites
+         WHERE status = 'active' AND (next_check_at IS NULL OR next_check_at <= ?)
+         ORDER BY CASE WHEN next_check_at IS NULL THEN 0 ELSE 1 END, next_check_at ASC
+         LIMIT ?`,
+      )
+      .all(nowIso, limit) as Record<string, unknown>[];
+    return rows.map(rowToSite);
+  }
+
+  getExistingByNormalizedUrl(): Map<string, { name: string }> {
+    const rows = this.db.prepare("SELECT name, base_url FROM sites").all() as {
+      name: string;
+      base_url: string;
+    }[];
+    const map = new Map<string, { name: string }>();
+    for (const r of rows) {
+      map.set(r.base_url.replace(/\/+$/, ""), { name: r.name });
+      map.set(addressKey(r.base_url), { name: r.name });
+    }
+    return map;
+  }
+
+  // ── Signals (batch portal hints: popularity / verified) ──────────────────
+
+  applySignals(
+    updates: Array<{ name: string; popularity?: number; verified?: boolean }>,
+    nowIso: string = new Date().toISOString(),
+  ): { updated: number; missing: number } {
+    let updated = 0;
+    let missing = 0;
+    this.db.exec("BEGIN");
+    try {
+      for (const u of updates) {
+        const existing = this.getSite(u.name);
+        if (!existing) {
+          missing++;
+          continue;
+        }
+        const nextPop = u.popularity !== undefined ? u.popularity : existing.popularity;
+        const nextVer = u.verified !== undefined ? u.verified : existing.verified;
+        if (nextPop === existing.popularity && nextVer === existing.verified) continue;
+        this.db
+          .prepare("UPDATE sites SET popularity = ?, verified = ?, updated_at = ? WHERE name = ?")
+          .run(nextPop, nextVer ? 1 : 0, nowIso, u.name);
+        updated++;
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+    return { updated, missing };
+  }
+
+  // ── Tool Checks ──────────────────────────────────────────────────────────
+
+  getToolChecks(siteName: string): ToolCheckRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM tool_checks WHERE site_name = ?")
+      .all(siteName) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      siteName: String(r.site_name),
+      toolName: String(r.tool_name),
+      fingerprint: String(r.fingerprint),
+      probeOutcome: typeof r.probe_outcome === "string" ? r.probe_outcome : null,
+      probedAt: typeof r.probed_at === "string" ? r.probed_at : null,
+    }));
+  }
+
+  upsertToolCheck(rec: ToolCheckRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO tool_checks (site_name, tool_name, fingerprint, probe_outcome, probed_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(site_name, tool_name) DO UPDATE SET
+           fingerprint = excluded.fingerprint,
+           probe_outcome = excluded.probe_outcome,
+           probed_at = excluded.probed_at`,
+      )
+      .run(rec.siteName, rec.toolName, rec.fingerprint, rec.probeOutcome, rec.probedAt);
+  }
+
+  deleteToolCheck(siteName: string, toolName: string): void {
+    this.db
+      .prepare("DELETE FROM tool_checks WHERE site_name = ? AND tool_name = ?")
+      .run(siteName, toolName);
+  }
+
+  // ── Retired Sites ────────────────────────────────────────────────────────
+
+  getRetiredMap(): Map<string, RetiredSiteRecord> {
+    const rows = this.db.prepare("SELECT * FROM retired_sites").all() as Record<string, unknown>[];
+    const map = new Map<string, RetiredSiteRecord>();
+    for (const r of rows) {
+      const rec: RetiredSiteRecord = {
+        address: String(r.address),
+        name: String(r.name),
+        registryFingerprint:
+          typeof r.registry_fingerprint === "string" ? r.registry_fingerprint : null,
+        reason: String(r.reason),
+        unusableSince: typeof r.unusable_since === "string" ? r.unusable_since : null,
+        retiredAt: String(r.retired_at),
+      };
+      map.set(rec.address, rec);
+    }
+    return map;
+  }
+
+  retireSite(site: CatalogSite, reason: string, nowIso: string = new Date().toISOString()): void {
+    const key = addressKey(site.baseUrl);
+    this.db.exec("BEGIN");
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO retired_sites (address, name, registry_fingerprint, reason, unusable_since, retired_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(address) DO UPDATE SET
+             name = excluded.name,
+             registry_fingerprint = excluded.registry_fingerprint,
+             reason = excluded.reason,
+             unusable_since = excluded.unusable_since,
+             retired_at = excluded.retired_at`,
+        )
+        .run(key, site.name, site.registryFingerprint, reason, site.unusableSince, nowIso);
+      this.db.prepare("DELETE FROM sites WHERE name = ?").run(site.name);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  removeRetired(address: string): void {
+    this.db.prepare("DELETE FROM retired_sites WHERE address = ?").run(address);
+  }
+
+  // ── Name Forwards (claimed/renamed sites) ────────────────────────────────
+
+  getForwardedNames(): Set<string> {
+    const rows = this.db.prepare("SELECT old_name FROM name_forwards").all() as {
+      old_name: string;
+    }[];
+    return new Set(rows.map((r) => r.old_name));
+  }
+
+  renameSite(
+    oldName: string,
+    newName: string,
+    overrides: { provider?: string; verified?: boolean; managed?: boolean } = {},
+    nowIso: string = new Date().toISOString(),
+  ): CatalogSite | null {
+    const existing = this.getSite(oldName);
+    if (!existing) return null;
+    if (this.getSite(newName)) {
+      throw new Error(`Target site name "${newName}" already exists`);
+    }
+    const checks = this.getToolChecks(oldName);
+    this.db.exec("BEGIN");
+    try {
+      this.db.prepare("DELETE FROM sites WHERE name = ?").run(oldName);
+      this.db
+        .prepare(
+          `INSERT INTO sites (
+            name, display_name, description, base_url, homepage_url, docs_url,
+            provider, tags_json, status, inactive_reason, source, managed,
+            verified, popularity, auth_level, auth_detected_level, auth_detected_methods,
+            auth_checked_at, oauth_clients, oauth_clients_checked_at, url_variables_json,
+            health_status, last_health_check_at, last_ok_check_at, next_check_at,
+            unusable_since, unusable_reason, protocol_version, capabilities_json,
+            capabilities_fetched_at, last_tools_check_at, tools_fingerprint, resources_count, prompts_count,
+            tools_crawl_status, tools_crawl_error, registry_fingerprint,
+            created_at, updated_at, indexed_at
+          ) VALUES (
+            ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, NULL
+          )`,
+        )
+        .run(
+          newName,
+          existing.displayName,
+          existing.description,
+          existing.baseUrl,
+          existing.homepageUrl,
+          existing.docsUrl,
+          overrides.provider ?? existing.provider,
+          JSON.stringify(existing.tags),
+          existing.status,
+          existing.inactiveReason,
+          existing.source,
+          (overrides.managed ?? existing.managed) ? 1 : 0,
+          (overrides.verified ?? existing.verified) ? 1 : 0,
+          existing.popularity,
+          existing.authLevel,
+          existing.authDetectedLevel,
+          existing.authDetectedMethods,
+          existing.authCheckedAt,
+          existing.oauthClients,
+          existing.oauthClientsCheckedAt,
+          existing.urlVariables ? JSON.stringify(existing.urlVariables) : null,
+          existing.healthStatus,
+          existing.lastHealthCheckAt,
+          existing.lastOkCheckAt,
+          existing.nextCheckAt,
+          existing.unusableSince,
+          existing.unusableReason,
+          existing.protocolVersion,
+          existing.capabilities ? JSON.stringify(existing.capabilities) : null,
+          existing.capabilitiesFetchedAt,
+          existing.lastToolsCheckAt,
+          existing.toolsFingerprint,
+          existing.resourcesCount,
+          existing.promptsCount,
+          existing.toolsCrawlStatus,
+          existing.toolsCrawlError,
+          existing.registryFingerprint,
+          existing.createdAt,
+          nowIso,
+        );
+      for (const chk of checks) {
+        this.upsertToolCheck({ ...chk, siteName: newName });
+      }
+      this.db
+        .prepare(
+          `INSERT INTO name_forwards (old_name, new_name, created_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(old_name) DO UPDATE SET new_name = excluded.new_name, created_at = excluded.created_at`,
+        )
+        .run(oldName, newName, nowIso);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+    return this.getSite(newName);
+  }
+
+  // ── Registry Crawl History ───────────────────────────────────────────────
+
+  startRegistryCrawl(
+    registryUrl: string,
+    mode: "full" | "changes",
+    since: string | null,
+    startedAt: string = new Date().toISOString(),
+  ): number {
+    const res = this.db
+      .prepare(
+        `INSERT INTO registry_crawls (registry_url, mode, since, started_at, status)
+         VALUES (?, ?, ?, ?, 'running')`,
+      )
+      .run(registryUrl, mode, since, startedAt);
+    return Number(res.lastInsertRowid);
+  }
+
+  finishRegistryCrawl(
+    id: number,
+    status: "success" | "failed",
+    stats: Record<string, unknown> | null,
+    error: string | null,
+    finishedAt: string = new Date().toISOString(),
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE registry_crawls
+         SET status = ?, stats_json = ?, error = ?, finished_at = ?
+         WHERE id = ?`,
+      )
+      .run(status, stats ? JSON.stringify(stats) : null, error, finishedAt, id);
+  }
+
+  getLastSuccessfulCrawls(registryUrl: string): {
+    lastSuccessStartedAt: Date | null;
+    lastFullStartedAt: Date | null;
+  } {
+    const anyRow = this.db
+      .prepare(
+        `SELECT started_at FROM registry_crawls
+         WHERE registry_url = ? AND status = 'success'
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(registryUrl) as { started_at: string } | undefined;
+    const fullRow = this.db
+      .prepare(
+        `SELECT started_at FROM registry_crawls
+         WHERE registry_url = ? AND status = 'success' AND mode = 'full'
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(registryUrl) as { started_at: string } | undefined;
+    return {
+      lastSuccessStartedAt: anyRow ? new Date(anyRow.started_at) : null,
+      lastFullStartedAt: fullRow ? new Date(fullRow.started_at) : null,
+    };
+  }
+
+  getRecentRegistryCrawls(limit = 10): RegistryCrawlRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM registry_crawls ORDER BY id DESC LIMIT ?")
+      .all(limit) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: Number(r.id),
+      registryUrl: String(r.registry_url),
+      mode: r.mode === "full" ? "full" : "changes",
+      since: typeof r.since === "string" ? r.since : null,
+      startedAt: String(r.started_at),
+      finishedAt: typeof r.finished_at === "string" ? r.finished_at : null,
+      status: (r.status as RegistryCrawlRecord["status"]) || "failed",
+      stats: parseJson<Record<string, unknown> | null>(r.stats_json, null),
+      error: typeof r.error === "string" ? r.error : null,
+    }));
+  }
+
+  // ── Domain Discoveries ───────────────────────────────────────────────────
+
+  getDomainDiscovery(domain: string): StoredDomainRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM domain_discoveries WHERE domain = ?")
+      .get(domain) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const result = parseJson<DomainDiscovery | null>(row.result_json, null);
+    if (!result) return null;
+    return {
+      domain: String(row.domain),
+      result,
+      sources: String(row.sources ?? ""),
+      endpointCount: Number(row.endpoint_count) || 0,
+      firstSeenAt: String(row.first_seen_at),
+      lastProbedAt: String(row.last_probed_at),
+      resolveCount: Number(row.resolve_count) || 0,
+    };
+  }
+
+  putDomainDiscovery(result: DomainDiscovery, nowIso: string = new Date().toISOString()): void {
+    const sources = [...new Set(result.endpoints.flatMap((e) => e.sources))].sort().join(",");
+    this.db
+      .prepare(
+        `INSERT INTO domain_discoveries (domain, result_json, sources, endpoint_count, first_seen_at, last_probed_at, resolve_count)
+         VALUES (?, ?, ?, ?, ?, ?, 1)
+         ON CONFLICT(domain) DO UPDATE SET
+           result_json = excluded.result_json,
+           sources = excluded.sources,
+           endpoint_count = excluded.endpoint_count,
+           last_probed_at = excluded.last_probed_at,
+           resolve_count = domain_discoveries.resolve_count + 1`,
+      )
+      .run(result.domain, JSON.stringify(result), sources, result.endpoints.length, nowIso, nowIso);
+  }
+
+  touchDomainDiscovery(domain: string): void {
+    this.db
+      .prepare("UPDATE domain_discoveries SET resolve_count = resolve_count + 1 WHERE domain = ?")
+      .run(domain);
+  }
+
+  getDiscoveryStats(): {
+    domains: number;
+    endpoints: number;
+    resolves: number;
+    bySource: Record<string, number>;
+  } {
+    const totals = this.db
+      .prepare(
+        `SELECT COUNT(*) AS domains,
+                COALESCE(SUM(endpoint_count), 0) AS endpoints,
+                COALESCE(SUM(resolve_count), 0) AS resolves
+         FROM domain_discoveries`,
+      )
+      .get() as { domains: number; endpoints: number; resolves: number };
+    const sourceRows = this.db
+      .prepare("SELECT sources FROM domain_discoveries")
+      .all() as { sources: string }[];
+    const bySource: Record<string, number> = {};
+    for (const r of sourceRows) {
+      for (const s of r.sources.split(",").filter(Boolean)) {
+        bySource[s] = (bySource[s] ?? 0) + 1;
+      }
+    }
+    return {
+      domains: Number(totals.domains),
+      endpoints: Number(totals.endpoints),
+      resolves: Number(totals.resolves),
+      bySource,
+    };
+  }
+
+  // ── Aggregate Stats ──────────────────────────────────────────────────────
+
+  getStats(now: Date = new Date()): CatalogStats {
+    const nowIso = now.toISOString();
+    // Same rule as inSearch(): still searchable while unusable for < 30 days.
+    const cutoffIso = new Date(now.getTime() - LEAVE_SEARCH_AFTER_MS).toISOString();
+    const row = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total,
+           COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active,
+           COALESCE(SUM(CASE WHEN status = 'active' AND (unusable_since IS NULL OR unusable_since > ?) THEN 1 ELSE 0 END), 0) AS searchable,
+           COALESCE(SUM(CASE WHEN health_status = 'unhealthy' THEN 1 ELSE 0 END), 0) AS unhealthy,
+           COALESCE(SUM(CASE WHEN health_status = 'empty' THEN 1 ELSE 0 END), 0) AS empty,
+           COALESCE(SUM(CASE WHEN health_status = 'needs_address' THEN 1 ELSE 0 END), 0) AS needs_address,
+           COALESCE(SUM(CASE WHEN status = 'active' AND (next_check_at IS NULL OR next_check_at <= ?) THEN 1 ELSE 0 END), 0) AS due_checks,
+           COALESCE(SUM(CASE WHEN indexed_at IS NULL OR updated_at > indexed_at THEN 1 ELSE 0 END), 0) AS dirty
+         FROM sites`,
+      )
+      .get(cutoffIso, nowIso) as Record<string, number>;
+    const sourceRows = this.db
+      .prepare("SELECT source, COUNT(*) AS cnt FROM sites GROUP BY source")
+      .all() as { source: string; cnt: number }[];
+    const bySource: Record<string, number> = {};
+    for (const r of sourceRows) bySource[r.source] = Number(r.cnt);
+
+    const retiredRow = this.db.prepare("SELECT COUNT(*) AS cnt FROM retired_sites").get() as {
+      cnt: number;
+    };
+    const discRow = this.db.prepare("SELECT COUNT(*) AS cnt FROM domain_discoveries").get() as {
+      cnt: number;
+    };
+
+    return {
+      totalSites: Number(row.total),
+      activeSites: Number(row.active),
+      searchableSites: Number(row.searchable),
+      unhealthySites: Number(row.unhealthy),
+      emptySites: Number(row.empty),
+      needsAddressSites: Number(row.needs_address),
+      retiredSites: Number(retiredRow.cnt),
+      discoveredDomains: Number(discRow.cnt),
+      dueChecks: Number(row.due_checks),
+      dirtySites: Number(row.dirty),
+      bySource,
+    };
+  }
+
+  /** Active endpoint URLs and health states for weekly web/domain adoption snapshots. */
+  listActiveEndpoints(): Array<{ baseUrl: string; healthStatus: string }> {
+    const rows = this.db
+      .prepare("SELECT base_url, health_status FROM sites WHERE status = 'active' AND base_url IS NOT NULL")
+      .all() as Array<{ base_url: string; health_status: string }>;
+    return rows.map((r) => ({
+      baseUrl: String(r.base_url),
+      healthStatus: String(r.health_status ?? "unknown"),
+    }));
+  }
+
+  /** Empirical probe, auth, and host-concentration breakdown across active catalog sites. */
+  getProbeReport(): CatalogProbeReport {
+    const siteRows = this.db
+      .prepare(
+        `SELECT base_url, COALESCE(auth_detected_level, auth_level, 'unknown') AS auth_state
+         FROM sites
+         WHERE status = 'active'`,
+      )
+      .all() as Array<{ base_url: string | null; auth_state: string }>;
+
+    const totalServers = siteRows.length;
+    const auth = { open: 0, required: 0, partial: 0, unknown: 0 };
+    const hostCounts = new Map<string, number>();
+
+    for (const r of siteRows) {
+      const k = String(r.auth_state ?? "unknown");
+      if (k === "none" || k === "open") auth.open++;
+      else if (k === "required") auth.required++;
+      else if (k === "partial") auth.partial++;
+      else auth.unknown++;
+
+      if (r.base_url) {
+        const cleaned = r.base_url.replace(/^https?:\/\//i, "").split("/")[0]?.split("?")[0]?.toLowerCase() ?? "";
+        if (cleaned) hostCounts.set(cleaned, (hostCounts.get(cleaned) ?? 0) + 1);
+      }
+    }
+
+    const sortedHosts = [...hostCounts.entries()].sort((a, b) => b[1] - a[1]);
+    const topHosts = sortedHosts.slice(0, 10).map(([host, listings], idx) => ({
+      rank: idx + 1,
+      host,
+      listings,
+    }));
+    const top10Total = topHosts.reduce((sum, h) => sum + h.listings, 0);
+    const uniqueHosts = hostCounts.size;
+    const otherHostsCount = Math.max(1, uniqueHosts - topHosts.length);
+    const otherListings = Math.max(0, totalServers - top10Total);
+    const otherHostsAvg = Number((otherListings / otherHostsCount).toFixed(2));
+
+    const probeRows = this.db
+      .prepare("SELECT COALESCE(probe_outcome, 'other') AS outcome, COUNT(*) AS cnt FROM tool_checks GROUP BY 1")
+      .all() as Array<{ outcome: string; cnt: number }>;
+
+    const probes = {
+      totalChecked: 0,
+      skippedUnsafe: 0,
+      actuallyCalled: 0,
+      ok: 0,
+      invalidArguments: 0,
+      authRequired: 0,
+      serverError: 0,
+      paymentRequired: 0,
+      unreachable: 0,
+    };
+    for (const r of probeRows) {
+      const k = String(r.outcome ?? "");
+      const c = Number(r.cnt) || 0;
+      probes.totalChecked += c;
+      if (k === "skipped_unsafe") probes.skippedUnsafe += c;
+      else if (k === "ok") probes.ok += c;
+      else if (k === "invalid_arguments") probes.invalidArguments += c;
+      else if (k === "auth_required") probes.authRequired += c;
+      else if (k === "server_error") probes.serverError += c;
+      else if (k === "payment_required") probes.paymentRequired += c;
+      else probes.unreachable += c;
+    }
+    probes.actuallyCalled = probes.totalChecked - probes.skippedUnsafe;
+
+    return {
+      totalServers,
+      uniqueHosts,
+      auth,
+      probes,
+      topHosts,
+      top10Total,
+      otherHostsCount,
+      otherHostsAvg,
+    };
+  }
+}

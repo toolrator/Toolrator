@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "toolrator",
-  "version": "0.5.9",
-  "description": "Your agent finds the right MCP server and calls it directly, without setting it up first.",
+  "version": "0.5.10",
+  "description": "Your agent searches the agent web and connects directly to MCP-enabled sites, without configuring each one first.",
   "author": {
     "name": "Toolrator",
     "url": "https://toolrator.org"
@@ -21,8 +21,8 @@
     "com.openai": {
       "interface": {
         "displayName": "Toolrator",
-        "shortDescription": "Your agent finds the right MCP server and calls it directly, without setting it up first.",
-        "longDescription": "Toolrator helps an AI agent find the MCP server it needs and call it directly, without adding it to a configuration first. The connector runs on your own machine and gives your agent three tools: search, call a server, and sign in. Calls go straight from your machine to the server. Toolrator is not a gateway and never sees them. Search and most calls work without an account. Open source (Apache-2.0).",
+        "shortDescription": "Your agent searches the agent web and connects directly to MCP-enabled sites, without configuring each one first.",
+        "longDescription": "Toolrator is an open search engine and direct client for the agent web. Your agent finds websites that speak MCP — or resolves a domain directly — and connects straight from your machine without configuring each site first. The local connector gives your agent three tools: search the agent web, connect to a site, and sign in when a site asks. Requests go straight from your machine to the remote site; Toolrator is not a gateway and never sees them. Search and open sites work without an account. Open source (Apache-2.0).",
         "developerName": "Toolrator",
         "category": "Developer Tools",
         "capabilities": [
@@ -33,9 +33,9 @@
         "privacyPolicyURL": "https://toolrator.org/privacy",
         "termsOfServiceURL": "https://toolrator.org/terms",
         "defaultPrompt": [
-          "Find an MCP server for exchange rates and tell me today's EUR to USD rate.",
-          "Find an MCP server for weather and tell me the forecast for Berlin.",
-          "Does allbirds.com have an MCP server? What can it do?"
+          "Find a site on the agent web for exchange rates and tell me today's EUR to USD rate.",
+          "Find an open weather endpoint and tell me the forecast for Berlin.",
+          "Does allbirds.com expose an MCP endpoint? What can it do?"
         ],
         "brandColor": "#0D0C09",
         "composerIcon": "./assets/logo.png",

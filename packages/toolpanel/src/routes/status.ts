@@ -1,18 +1,25 @@
 import { Hono } from "hono";
 import { config } from "../config.js";
+import { enginesForConnector, hasCustomEnginesFile } from "../storage.js";
 import { getWhoami } from "../whoami.js";
 import { upstreamHealth } from "../lib/http.js";
 
 export const status = new Hono();
 
-// GET /api/status — overall toolpanel status, used by the landing page
-// (already server-rendered, but available for any future client island).
+// GET /api/status — overall toolpanel status, used by the status refresh button and health checks.
 status.get("/api/status", async (c) => {
-  const [whoami, upstream] = await Promise.all([getWhoami(), upstreamHealth()]);
+  const [whoami, upstream, effectiveEngines] = await Promise.all([
+    getWhoami(),
+    upstreamHealth(),
+    enginesForConnector(),
+  ]);
   return c.json({
     toolpanel: {
       publicUrl: config.publicUrl,
       apiKeyConfigured: config.apiKey.trim() !== "",
+      usingDefaultEngine: !hasCustomEnginesFile(),
+      activeEngineCount: effectiveEngines.filter((e) => e.enabled !== false).length,
+      totalEngineCount: effectiveEngines.length,
     },
     toolconnector: {
       state: whoami.state,

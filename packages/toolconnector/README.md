@@ -1,6 +1,6 @@
 # 🔌 Toolconnector
 
-**The local stdio bridge connecting any local AI agent to search-engine backends (via toolpanel or any compatible upstream).**
+**The local stdio MCP client for the agent web: search indexed sites, resolve domains via `.well-known`, and connect directly to remote MCP endpoints.**
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
 [![Protocol: MCP](https://img.shields.io/badge/Protocol-MCP%202026--07--28-blueviolet)](https://modelcontextprotocol.io/specification/2026-07-28)
@@ -10,7 +10,7 @@
 
 ## 🟢 Project Status
 
-The connector exposes three tools: search, calling a server, and sign-in. Search and most calls work without any account or login. It uses modern MCP 2026-07-28 and retains tested compatibility with older stdio clients. Nothing is shared with Toolrator unless the user says yes (see [Sharing call outcomes](#-sharing-call-outcomes-opt-in-asked-once)). See [`MCP-FEATURES.md`](./MCP-FEATURES.md) for protocol coverage.
+The connector exposes three tools: search the agent web, connect to a site's MCP endpoint, and sign in when a site asks. Search and open sites work without any account or login. It uses modern MCP 2026-07-28 and retains tested compatibility with older stdio clients. Nothing is shared with Toolrator unless the user says yes (see [Sharing call outcomes](#-sharing-call-outcomes-opt-in-asked-once)). See [`MCP-FEATURES.md`](./MCP-FEATURES.md) for protocol coverage.
 
 **Requirements**: Node.js >= 20.
 
@@ -54,15 +54,15 @@ npm install -g @toolrator/toolconnector
 
 The **Toolconnector** is a lightweight, local **stdio Model Context Protocol (MCP) server** designed to run directly on the client machine. 
 
-`toolconnector` acts as the **universal adapter**. By installing `toolconnector` locally, your local AI agent gains instant, secure, and authenticated access to any configured search-engine backend (via toolpanel or a compatible upstream) and external MCP servers.
+`toolconnector` acts as a **direct agent-web client**. By installing `toolconnector` locally, your AI agent can search any configured search-engine backend (toolrator.org, self-hosted Toolhub/Toolpanel, or custom engines), resolve websites by domain, and connect straight to remote MCP endpoints from your machine.
 
-Toolconnector exposes exactly **3 tools**, so the agent's context window carries three tool definitions instead of dozens. No login is needed to search or to call open servers; sign-in is only for servers that ask for it (see [Signing in and keys](#-signing-in-and-keys-only-when-a-server-asks)).
+Toolconnector exposes exactly **3 tools**, so the agent's context window carries three tool definitions instead of hundreds of site schemas. No login is needed to search or connect to open sites; sign-in is only for sites that ask for it (see [Signing in and keys](#-signing-in-and-keys-only-when-a-server-asks)).
 
 ---
 
 ## 📈 Sharing call outcomes (opt-in, asked once)
 
-Search ranks servers by what actually works for agents. To learn that, the connector can report **the outcome of calls to servers it found through search** — but only after the user says yes. Until then nothing is sent.
+Search ranks indexed sites by what actually works for agents. To learn that, the connector can report **the outcome of calls to sites it found through search** — but only after the user says yes. Until then nothing is sent.
 
 **How the question reaches the user:**
 
@@ -139,6 +139,7 @@ The `toolconnector` exposes exactly **3 client-facing tools** to your AI agent:
   * `max_chars` (integer, 200–500000, default 100000): cap the result; the start of the tool's text and data is kept as `{ truncated: true, chars_total, head }`.
   * `match` (string, optional, `tools/list` only): keep tools whose name or description contains any of the space-separated words (`tools_total` gives the full count).
   * `user_confirmed` (boolean, optional): after a `not_confirmed` answer asked for it, the user's yes from the chat (see *Confirm before acting*).
+  * `always_allow` (boolean, optional): only when the user explicitly chose to always allow future login/key calls after a `not_confirmed` prompt; saves that choice locally (`confirm-writes.json`).
 * **Behavior notes**:
   * Pictures and sound in a tool's answer reach the app as such (PNG, JPEG, GIF, WebP and audio; at most 10 per answer, 5 MB of base64 each), not as base64 inside the text.
   * A `tools/call` whose argument names the tool's schema does not know (or that misses required ones) gets an `argument_warning` with `expected_input` — servers often ignore unknown arguments and answer with a default. Schemas come from earlier search results and `tools/list` answers; no extra request.
@@ -149,14 +150,14 @@ The `toolconnector` exposes exactly **3 client-facing tools** to your AI agent:
   * Elicitation (`resultType: "input_required"`) is supported: retry `tools/call` with `params { requestState, inputResponses }`.
   * Unknown methods are forwarded raw; errors are classified into structured error types (`auth_required`, `resource_not_found`, `header_mismatch`, etc.) and say what to do next. For `tools/call`, the connector checks the server's tool list to tell an unknown tool (`tool_not_found` + `available_tools`) from rejected arguments (`invalid_arguments` + `expected_input`); `auth_required` names the exact `manage_auth` call with the server's URL; unreachable hosts get a plain cause. The upstream text is kept in `upstream_message`.
   * A tool result with `isError: true` makes the whole `mcp_server` result an error, and carries the tool's `expected_input` when the failure looks like an argument problem.
-  * **Confirm before acting**: a call that acts as the user (a key they saved for the host, their stored login, or a credential header the agent sends) to a tool not marked read-only first asks the user in the app's own question box (*allow / allow for this session / deny*). Anything but *allow* returns `not_confirmed` and the call is not made. An app that cannot show a question box (or declines it by itself) gets `not_confirmed` too: the agent asks in the chat and calls again with `user_confirmed: true`. That second way trusts the agent; where a box was shown, the agent's word does not count. Calls without the user's credentials and tools marked read-only (by the search or the server's own `tools/list`, which the connector reads before it asks) are not asked. `TOOLRATOR_CONFIRM_WRITES`: `on` asks for every tool not marked read-only and accepts only the question box, `off` asks for none.
+  * **Confirm before acting**: a call that acts as the user (a key they saved for the host, their stored login, or a credential header the agent sends) to a tool not marked read-only first asks the user in the app's own question box (*allow once / allow for this session / always allow / deny*). *Always allow* saves the preference locally (`confirm-writes.json`) so future login/key calls run automatically across sessions. Anything else except *allow* or *allow for this session* returns `not_confirmed` and the call is not made. An app that cannot show a question box (or declines it by itself) gets `not_confirmed` too: the agent asks in the chat and calls again with `user_confirmed: true` (for one call) or `always_allow: true` (to skip future login/key confirmations). Where a box was shown, the agent's word does not count. Calls without the user's credentials and tools marked read-only (by the search or the server's own `tools/list`, which the connector reads before it asks) are not asked. `TOOLRATOR_CONFIRM_WRITES`: `on` asks for every tool not marked read-only and accepts only the question box (and ignores *always allow*), `off` asks for none.
   * **Connector rules in the user's account**: with `TOOLRATOR_CONFIRM_WRITES` unset, the user's own rule on the upstream (on toolrator.org: *My account → Connector rules*) decides. The connector reads it with its own login, at most every five minutes, and keeps a copy while the upstream cannot be reached. It can only be changed in the user's signed-in browser: no tool of this connector or of the upstream's MCP server changes it, and the upstream refuses a change made with a key or token. A call that ran unasked because of it says whose rule it was (`allowed_by_account_rule`), so a stranger's account shows up. Not signed in, or no rule read yet: asked. Logging out ends it.
 * **Returns**: The server's response envelope with `origin` — `search_result` (found by search in this session), `announced_by_domain` (a domain `target` was resolved; `from_domain` says which) or `not_from_search` — and `used_saved_key: true` when a saved key was sent. Transport bookkeeping (`_meta` server identity, `ttlMs`, `cacheScope`) is dropped.
 
 ### 3. `manage_auth`
 * **Purpose**: Sign-in (OAuth 2.1 against the Toolrator cloud or any MCP server that fronts an OAuth 2.1 authorization server), status/logout, and recording the user's answer to the data-sharing question.
 * **Parameters**:
-  * `action` (required): `"status"`, `"start_oauth"`, `"complete_oauth"`, `"oauth_status"`, `"oauth_logout"`, `"logout"` or `"data_sharing"` (always all seven — the schema is static so cached client schemas never go stale). Fields an action does not read, unknown fields and wrong values are refused with what to write instead, never silently dropped.
+  * `action` (required): `"status"`, `"start_oauth"`, `"complete_oauth"`, `"oauth_status"`, `"oauth_logout"`, `"logout"`, `"data_sharing"`, or `"confirm_calls"` (always all eight — the schema is static so cached client schemas never go stale). Fields an action does not read, unknown fields and wrong values are refused with what to write instead, never silently dropped.
   * `target` (string, optional): For `start_oauth` — the MCP server URL to authenticate against (default: the configured upstream's `/mcp` endpoint; `https://toolrator.org/mcp` by default).
   * `scopes` (string[], optional): For `start_oauth` — OAuth scopes to request. Default: the scopes the server itself publishes; for the Toolrator cloud, those that cover search-engine configuration.
   * `redirect_url` (string, optional): Required for `complete_oauth` — the full post-approval redirect URL to paste back.
@@ -467,7 +468,7 @@ See [`CONTRIBUTING.md`](https://github.com/toolrator/Toolrator/blob/main/CONTRIB
 
 ## 🙏 Acknowledgements
 
-- [MCP SDK](https://github.com/modelcontextprotocol/sdk) — `@modelcontextprotocol/client` and `@modelcontextprotocol/server` v2
+- [MCP SDK](https://github.com/modelcontextprotocol/typescript-sdk) — `@modelcontextprotocol/client` and `@modelcontextprotocol/server` v2
 - [Hono](https://hono.dev/) — HTTP test harness framework
 - [Zod](https://zod.dev/) — Schema validation
 

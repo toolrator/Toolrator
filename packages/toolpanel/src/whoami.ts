@@ -101,7 +101,7 @@ export async function recordVerifyKey(ok: boolean, bearer: string): Promise<void
       lastErrorAt: undefined,
     };
   } else {
-    const reason = bearer ? "invalid bearer's connector state" : "missing bearer";
+    const reason = bearer ? "invalid bearer" : "missing bearer";
     patch = {
       lastVerifyKeyOk: false,
       lastVerifyKeyAt: Date.now(),

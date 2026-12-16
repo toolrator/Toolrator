@@ -23,7 +23,7 @@ import { DEFAULT_SCHEMA } from "../src/schema-cache.js";
 import { HostKeyStore } from "../src/host-keys.js";
 import { OAuthStore } from "../src/oauth-store.js";
 import {
-  AccountRulesSource, decideCall, effectivePolicy, machineSettings, parseAccountRules, type AccountRules, type MachineSettings,
+  AccountRulesSource, LocalConfirmStore, decideCall, effectivePolicy, machineSettings, parseAccountRules, type AccountRules, type MachineSettings,
 } from "../src/call-rules.js";
 
 const logger = new Logger("error");
@@ -49,6 +49,29 @@ describe("the switch", () => {
     const machine = effectivePolicy({ calls: "as_user" }, rules({ calls_as_me: "auto" }));
     assert.equal(machine.calls, "as_user");
     assert.equal(machine.callsFrom, "machine");
+    const localOff = effectivePolicy({}, null, { calls: "off", via: "host_form", at: "2026-12-15T00:00:00Z" });
+    assert.equal(localOff.calls, "off");
+    assert.equal(localOff.callsFrom, "local");
+    const localWinsAccount = effectivePolicy({}, rules({ calls_as_me: "auto" }), { calls: "as_user", via: "agent_relayed", at: "2026-12-15T00:00:00Z" });
+    assert.equal(localWinsAccount.calls, "as_user");
+    assert.equal(localWinsAccount.callsFrom, "local");
+    const machineWinsLocal = effectivePolicy({ calls: "as_user" }, null, { calls: "off", via: "host_form", at: "2026-12-15T00:00:00Z" });
+    assert.equal(machineWinsLocal.calls, "as_user");
+    assert.equal(machineWinsLocal.callsFrom, "machine");
+  });
+
+  test("local confirm store persists across reloads with 0600 mode", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "tc-local-confirm-"));
+    try {
+      const store = new LocalConfirmStore(dir, logger);
+      assert.equal(await store.load(), null);
+      await store.set("off", "host_form");
+      if (process.platform !== "win32") assert.equal(statSync(path.join(dir, "confirm-writes.json")).mode & 0o777, 0o600);
+      const reloaded = new LocalConfirmStore(dir, logger);
+      const loaded = await reloaded.load();
+      assert.equal(loaded?.calls, "off");
+      assert.equal(loaded?.via, "host_form");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   test("a call let through by an account rule names the account; the machine's own setting does not", () => {

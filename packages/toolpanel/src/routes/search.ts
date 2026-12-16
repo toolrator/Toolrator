@@ -1,11 +1,13 @@
 import { Hono } from "hono";
 import { config } from "../config.js";
+import { probeMcpServer } from "../lib/mcp-probe.js";
 
 export const search = new Hono();
 
 // Canonical search schema returned to toolconnector's schema-cache.
-// Used by the implicit-default engine as its schemaUrl target.
-const CANONICAL_SCHEMA = {
+// Used by the implicit-default engine as its schemaUrl target and displayed in
+// /panel/toolconnector's Reference panel.
+export const CANONICAL_SCHEMA = {
   inputSchema: {
     type: "object",
     properties: {
@@ -13,18 +15,36 @@ const CANONICAL_SCHEMA = {
         type: "string",
         description: "Search query (supports typos and prefixes; multi-word triggers hybrid semantic search).",
       },
-      limit: { type: "number", description: "Max results (default 20, server cap 100)." },
+      limit: { type: "number", description: "Max results (default 10–20, server cap 100)." },
       offset: { type: "number", description: "Pagination offset." },
+      exclude_paid: { type: "boolean", description: "Drop servers/tools whose publisher states a per-call cost." },
+      no_login: { type: "boolean", description: "Keep only servers with auth_status 'open'." },
+      exclude_unhealthy: { type: "boolean", description: "Drop servers whose last health check failed." },
+      cost: {
+        type: "array",
+        items: { type: "string", enum: ["free", "partly_paid", "paid", "unknown"] },
+        description: "Filter tools by publisher-stated cost.",
+      },
+      login: {
+        type: "array",
+        items: { type: "string", enum: ["none", "oauth", "api_key", "required", "unknown"] },
+        description: "Filter tools by required login kind.",
+      },
+      auth: {
+        type: "array",
+        items: { type: "string", enum: ["open", "partial", "required", "unknown"] },
+        description: "Filter servers by auth_status.",
+      },
     },
     required: ["query"],
   },
   outputDescription:
-    "JSON object with `hits` (matching servers), `toolHits` (matched tools inside those servers), `facets` (distribution counts for tags/provider), and pagination (`total`, `offset`, `limit`).",
+    "JSON object with `hits` (matching servers), `toolHits` (matched tools inside those servers), `facets` (distribution counts for tags/provider), `total`, `offset`, `limit`, `processingTimeMs`, and optional `intent` / `diagnostics`.",
 };
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
   "Access-Control-Max-Age": "3600",
 };
@@ -44,28 +64,13 @@ search.get("/api/search/schema", (c) => {
 search.options("/api/search/schema", corsOptions);
 search.options("/api/search", corsOptions);
 search.options("/api/facets", corsOptions);
+search.options("/api/mcp/*", corsOptions);
+search.options("/api/explain/*", corsOptions);
 search.options("/api/search/admin", corsOptions);
 search.options("/api/search/admin/reindex", corsOptions);
+search.options("/api/search/admin/probe", corsOptions);
 
 // ── Unified upstream-error envelope ───────────────────────────────────────
-//
-// Every proxy path on this router returns one of these on error:
-//
-//   200 — upstream success, body forwarded verbatim.
-//   4xx/5xx — JSON:
-//     {
-//       "error": "upstream_unreachable" | "upstream_error" | "invalid_input",
-//       "status":  <toolpanel status code>,
-//       "upstreamStatus": <upstream status code, or null>,
-//       "message": "<human summary>",
-//       "upstreamMessage": "<upstream's message, or null>",
-//       "upstreamUrl": "<sanitized upstream URL, no auth headers>"
-//     }
-//
-// `upstream_unreachable` (503): fetch threw — DNS, connection refused, abort/timeout.
-// `upstream_error`: fetch succeeded but upstream returned non-2xx; we forward upstream's
-//    status verbatim and include the upstream body's message if it was JSON.
-// `invalid_input` (400): local validation before fetch.
 
 interface UpstreamErrorBody {
   error: "upstream_unreachable" | "upstream_error" | "invalid_input";
@@ -79,7 +84,6 @@ interface UpstreamErrorBody {
 function sanitizeUpstreamUrl(url: string): string {
   try {
     const u = new URL(url);
-    // Never leak any Authorization or query-string secrets; keep origin + pathname + non-sensitive query.
     u.searchParams.delete("token");
     return `${u.origin}${u.pathname}${u.search ? u.search : ""}`;
   } catch {
@@ -117,7 +121,6 @@ function unreachableResponse(upstreamUrl: string, err: unknown): Response {
 async function forwardUpstreamResponse(res: Response, upstreamUrl: string): Promise<Response> {
   const text = await res.text();
   const contentType = res.headers.get("Content-Type") ?? "application/json";
-  // Forward verbatim on 2xx.
   if (res.status >= 200 && res.status < 300) {
     return new Response(text, {
       status: res.status,
@@ -129,7 +132,6 @@ async function forwardUpstreamResponse(res: Response, upstreamUrl: string): Prom
       },
     });
   }
-  // Non-2xx: try to extract the upstream's error message.
   let upstreamMessage: string | null = null;
   try {
     const parsed = text ? JSON.parse(text) : null;
@@ -139,7 +141,6 @@ async function forwardUpstreamResponse(res: Response, upstreamUrl: string): Prom
       else if (typeof p.error === "string") upstreamMessage = p.error;
     }
   } catch {
-    // Non-JSON body — keep raw text trimmed as the message if short.
     if (text && text.length < 500) upstreamMessage = text.trim();
   }
   return errorResponse({
@@ -170,16 +171,14 @@ function buildUpstreamUrl(path: string, query: URLSearchParams): string {
   return u.toString();
 }
 
-// GET /api/search — legacy GET used by the implicit default engine
-// (see search-engine-http.ts in packages/toolconnector). The engine's
-// search() issues a GET `${endpoint}/api/search?q=...&limit=...&offset=...`.
+// GET /api/search — used by toolconnector's implicit default engine.
 search.get("/api/search", async (c) => {
   const q = new URLSearchParams();
-  // Every parameter toolhub's GET /search reads, filters included: the
-  // connector sends exclude_paid, no_login, exclude_unhealthy, cost, login and
-  // auth, and a dropped filter silently returns servers the agent asked to skip.
-  const allowed = ["q", "limit", "offset", "tags", "provider", "maxTools", "view",
-    "exclude_paid", "no_login", "exclude_unhealthy", "cost", "login", "auth"];
+  // Every parameter toolhub's GET /search reads, filters included.
+  const allowed = [
+    "q", "limit", "offset", "tags", "provider", "maxTools", "view",
+    "exclude_paid", "no_login", "exclude_unhealthy", "cost", "login", "auth",
+  ];
   for (const k of allowed) {
     const v = c.req.query(k);
     if (v) q.append(k, v);
@@ -206,8 +205,25 @@ search.get("/api/facets", async (c) => {
   return proxyUpstream(`${config.searchEngineBaseUrl}/facets`, { method: "GET" });
 });
 
-// GET /api/search/health — used by the search/admin pages to render the status pill
-// on first render (no polling per the user's decision). Returns a stable envelope.
+// GET /api/mcp/* — inspect a single server document in Toolhub (supports slash names)
+search.get("/api/mcp/*", async (c) => {
+  const rawName = c.req.path.slice("/api/mcp/".length);
+  if (!rawName) {
+    return c.json({ error: "invalid_input", message: "Server name is required." }, 400, CORS_HEADERS);
+  }
+  return proxyUpstream(`${config.searchEngineBaseUrl}/mcp/${rawName}`, { method: "GET" });
+});
+
+// GET /api/explain/* — inspect Toolhub's findings/explanation for a single server
+search.get("/api/explain/*", async (c) => {
+  const rawName = c.req.path.slice("/api/explain/".length);
+  if (!rawName) {
+    return c.json({ error: "invalid_input", message: "Server name is required." }, 400, CORS_HEADERS);
+  }
+  return proxyUpstream(`${config.searchEngineBaseUrl}/explain/${rawName}`, { method: "GET" });
+});
+
+// GET /api/search/health — single-shot health check for Toolhub
 search.get("/api/search/health", async (c) => {
   const url = `${config.searchEngineBaseUrl}/health`;
   try {
@@ -253,10 +269,8 @@ search.get("/api/search/health", async (c) => {
 });
 
 // ----- Admin proxies used by /panel/search/admin UI -----
-// These wrap Toolhub /admin/* with the configured admin token.
-// All return the same envelope on error.
 
-// GET /api/search/admin — dump all docs
+// GET /api/search/admin — dump all docs from Toolhub
 search.get("/api/search/admin", async (c) => {
   return proxyUpstream(`${config.searchEngineBaseUrl}/admin/dump`, { method: "GET" });
 });
@@ -287,4 +301,19 @@ search.post("/api/search/admin/reindex", async (c) => {
     method: "POST",
     body: raw,
   });
+});
+
+// POST /api/search/admin/probe — probe a live MCP server (2026-07-28 + 2025-11-25 fallback)
+search.post("/api/search/admin/probe", async (c) => {
+  let body: { url?: string };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid_input", message: "Expected JSON body with `url`." }, 400, CORS_HEADERS);
+  }
+  if (!body?.url || typeof body.url !== "string") {
+    return c.json({ error: "invalid_input", message: "`url` is required." }, 400, CORS_HEADERS);
+  }
+  const result = await probeMcpServer(body.url);
+  return c.json(result, 200, { "Cache-Control": "no-store", ...CORS_HEADERS });
 });

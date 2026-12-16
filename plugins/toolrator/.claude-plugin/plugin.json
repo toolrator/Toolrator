@@ -1,8 +1,8 @@
 {
   "name": "toolrator",
-  "version": "0.5.9",
+  "version": "0.5.10",
   "displayName": "Toolrator",
-  "description": "Your agent finds the right MCP server and calls it directly, without setting it up first.",
+  "description": "Your agent searches the agent web and connects directly to MCP-enabled sites, without configuring each one first.",
   "author": {
     "name": "Toolrator",
     "url": "https://toolrator.org"

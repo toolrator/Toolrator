@@ -1,9 +1,6 @@
 # Toolrator
 
-Toolrator lets your agent find the MCP server it needs and call it directly, without adding that server
-to your configuration first. This plugin adds the Toolrator connector to your agent. It gives the agent
-three tools: search for MCP servers, call a server it found, and sign in where a server needs it.
-Search and most calls work without an account.
+Toolrator lets your agent search the agent web, resolve websites by domain, and connect directly to remote MCP endpoints without configuring each site first. This plugin adds the Toolrator connector to your agent, giving it three tools: search indexed sites, connect to a site's MCP endpoint, and sign in where a site asks for it. Search and open sites work without an account.
 
 ## What it runs
 
@@ -16,10 +13,10 @@ Apache-2.0.
 
 - **Searches** go to toolrator.org: the search words and filters your agent sends. They are used to
   answer and are not stored.
-- **Calls** go straight from your machine to the MCP server your agent picked. Toolrator is not a gateway
+- **Calls** go straight from your machine to the remote MCP endpoint your agent picked. Toolrator is not a gateway
   and never sees them.
-- **Domain lookups:** when your agent names a website instead of a server address, the connector asks
-  toolrator.org which MCP server that domain announces.
+- **Domain lookups:** when your agent names a website instead of an endpoint URL, the connector asks
+  toolrator.org which MCP endpoint that domain publishes via `.well-known`.
 - **Sign-ins** to a server (OAuth in your browser, or a key you save) stay on your machine and are only
   ever sent to the server they belong to.
 - **Call reports, only with your yes:** on its first search the connector asks you once whether it may
@@ -34,7 +31,7 @@ Privacy policy: [toolrator.org/privacy](https://toolrator.org/privacy).
 
 ## Try it
 
-Ask your agent: "Find an MCP server for exchange rates and tell me today's EUR to USD rate."
+Ask your agent: "Find a site on the agent web for exchange rates and tell me today's EUR to USD rate."
 
 Docs: [toolrator.org/docs](https://toolrator.org/docs) · Issues:
 [github.com/toolrator/Toolrator/issues](https://github.com/toolrator/Toolrator/issues)

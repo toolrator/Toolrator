@@ -120,6 +120,7 @@ export function describeManageAuth(
   }
 
   base += " 'data_sharing': record the USER's yes/no to the data-sharing question (answer: 'yes'|'no'; leave it out to see the current answer). Only pass on what the user said; never decide for them.";
+  base += " 'confirm_calls': check or update whether login/key calls run without asking (answer: 'always_allow'|'ask'; leave it out to see the current setting).";
 
   const sourceTag = searchConfigState?.source === "remote:toolpanel"
     ? "local toolpanel"

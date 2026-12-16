@@ -188,6 +188,7 @@ export function serverSettings(
       "docs_url", "homepage_url", "base_url", "protocol_version",
       "capabilities", "health_status", "verified", "popularity", "updated_at",
       "auth_status", "auth_source", "auth_methods", "oauth_clients", "url_variables",
+      "checks",
     ],
     typoTolerance: { enabled: true, minWordSizeForTypos: { oneTypo: 4, twoTypos: 8 } },
     ...(dimensions > 0
@@ -242,7 +243,7 @@ export function toolSettings(
 const SERVER_RESULT_ATTRIBUTES = [
   "id", "mcp_name", "display_name", "description", "tags", "provider", "docs_url", "homepage_url", "base_url",
   "protocol_version", "capabilities", "content_hash", "has_vector", "health_status", "auth_status", "auth_source",
-  "auth_methods", "oauth_clients", "url_variables", "verified", "popularity", "updated_at",
+  "auth_methods", "oauth_clients", "url_variables", "checks", "verified", "popularity", "updated_at",
 ];
 
 export class MeiliSearchAdapter implements SearchAdapter, LabelStore {

@@ -16,6 +16,7 @@ export const AUTH_ACTIONS = [
   "start_oauth",
   "complete_oauth",
   "data_sharing",
+  "confirm_calls",
 ] as const;
 
 const FIELDS = ["action", "target", "scopes", "redirect_url", "answer"];
@@ -29,6 +30,7 @@ const READS: Record<string, string[]> = {
   start_oauth: ["target", "scopes"],
   complete_oauth: ["redirect_url"],
   data_sharing: ["answer"],
+  confirm_calls: ["answer"],
 };
 
 const LOOKALIKES: Record<string, string> = {
@@ -81,8 +83,12 @@ export function checkAuthInput(input: unknown): string[] {
   if (action === "complete_oauth" && (typeof input.redirect_url !== "string" || !input.redirect_url.trim())) {
     mistakes.push("\"complete_oauth\" needs \"redirect_url\": the FULL address the browser showed after the user approved.");
   }
-  if (input.answer !== undefined && input.answer !== "yes" && input.answer !== "no") {
-    mistakes.push("\"answer\" must be \"yes\" or \"no\", exactly as the user answered. Leave it out to only see the current answer.");
+  if (input.answer !== undefined) {
+    if (action === "data_sharing" && input.answer !== "yes" && input.answer !== "no") {
+      mistakes.push("\"answer\" must be \"yes\" or \"no\", exactly as the user answered. Leave it out to only see the current answer.");
+    } else if (action === "confirm_calls" && input.answer !== "always_allow" && input.answer !== "ask") {
+      mistakes.push("\"answer\" must be \"always_allow\" or \"ask\". Leave it out to only see the current setting.");
+    }
   }
   return mistakes;
 }

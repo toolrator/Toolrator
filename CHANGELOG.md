@@ -45,6 +45,37 @@ Package versions are independent; each version heading identifies its package an
 - Toolhub bounds search/cache work and concurrent index mutations, improves service-name matching, and isolates custom catalogs' tool indexes and embedding metadata.
 - Contributor setup commands, branch links, and user-facing npm commands now use the current public layout and `@latest` where appropriate.
 
+## [`@toolrator/toolhub` 0.2.0](https://github.com/toolrator/Toolrator/releases/tag/toolhub-v0.2.0) - 2026-12-16
+
+Toolhub is now a self-contained search engine and crawler for the agent web: SQLite catalog, daily official MCP registry crawling, scheduled site and tool health probing, built-in `.well-known` domain discovery, and Meilisearch syncing with no external database or portal required.
+
+### Added
+
+- **Toolhub:** embedded SQLite catalog (`TOOLHUB_STATE_DB`) storing sites, capabilities, per-tool probe results, retired sites, forwarded names, domain discoveries, and crawl cursors.
+- **Toolhub:** autonomous official MCP registry crawler (`TOOLHUB_REGISTRY_CRAWL`), scheduled site/tool health & auth/paywall prober (`TOOLHUB_HEALTH_CHECKS`, `TOOLHUB_HEALTH_CHECK_BATCH_SIZE`, `TOOLHUB_TOOL_PROBES`), and built-in `.well-known` domain discovery (`GET /discover`, `GET /discover/stats`, `TOOLHUB_DISCOVERY_ENABLED`).
+- **Toolhub:** admin catalog and crawl control endpoints (`/admin/sites`, `/admin/sites/:name/check`, `/admin/crawl/registry`, `/admin/crawl/checks`, `/admin/crawl/sync`, `/admin/catalog/probe-report`, `/admin/catalog/endpoints`, `/admin/signals`).
+
+### Changed
+
+- **Repository & Docs:** updated copy across README, Toolhub, Toolpanel, and Toolconnector to frame remote MCP endpoints as websites on the agent web rather than a registry/marketplace.
+
+## [`@toolrator/toolconnector` 0.5.10](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.5.10) - 2026-12-16
+
+Adds a persistent local "always allow" choice for authenticated write-call confirmations in both IDE elicitation prompts and chat-only agents.
+
+### Added
+
+- **Toolconnector:** "Always allow" option on write-call confirmations for authenticated endpoints — available in both the IDE elicitation checkbox and chat-only `mcp_server` (`always_allow: true`) / `manage_auth` (`action: "confirm_calls"`), stored locally in `confirm-writes.json`.
+
+## [`@toolrator/toolpanel` 0.3.1](https://github.com/toolrator/Toolrator/releases/tag/toolpanel-v0.3.1) - 2026-12-16
+
+UI/UX redesign, admin list and search pagination fixes, engine validation improvements, and Windows test fixes.
+
+### Changed
+
+- **Toolpanel:** refreshed UI/UX across landing, search, connector, and admin views; improved search pagination, admin listing, and engine URL validation.
+- **Toolpanel:** fixed Windows test portability in storage tests.
+
 ## [`@toolrator/toolconnector` 0.5.9](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.5.9) - 2026-12-13
 
 Scheme-less server URLs now work alongside bare domains, and the one-time data-sharing prompt is clearer. Also refreshes the repository README/banner and upgrades Toolhub for automatic hardware scaling and self-healing Meilisearch v1.60 maintenance.

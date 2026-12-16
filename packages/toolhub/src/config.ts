@@ -203,6 +203,39 @@ export interface SearchEngineConfig {
 
   /** Max age in hours before orphaned `*_stage_*` indexes are cleaned up (default 24). */
   staleStagingMaxAgeHours: number;
+
+  /** Embedded SQLite catalog DB path (`:memory:` in memory mode, `./data/toolhub.db` otherwise). */
+  stateDbPath: string;
+
+  /** MCP-registry-compatible feed URLs crawled by Toolhub. */
+  registryUrls: string[];
+
+  /** Enable scheduled daily MCP Registry crawl inside Toolhub (default false). */
+  registryCrawlEnabled: boolean;
+
+  /** UTC hour (0-23) when the daily registry crawl runs (default 3). */
+  registryCrawlHourUtc: number;
+
+  /** Enable scheduled live health, tool-list & auth checks inside Toolhub (default false). */
+  healthChecksEnabled: boolean;
+
+  /** Minutes between scheduled check batches (default 5). */
+  healthCheckIntervalMin: number;
+
+  /** Max sites checked per scheduled batch (default 50). */
+  healthCheckBatchSize: number;
+
+  /** Allow safe anonymous per-tool calls during site checks (default true). */
+  toolProbesEnabled: boolean;
+
+  /** Enable public `.well-known` domain discovery (`GET /discover/:domain`, default true). */
+  discoveryEnabled: boolean;
+
+  /** Automatically seed positively discovered `.well-known` endpoints into the catalog (default false). */
+  discoveryAutoSeed: boolean;
+
+  /** Minutes between dirty-catalog → search-index flushes (default 5). */
+  catalogSyncIntervalMin: number;
 }
 
 export function loadConfig(env: Record<string, string | undefined> = process.env): SearchEngineConfig {
@@ -267,6 +300,28 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     compactMinWasteMb: readInt(env, "TOOLHUB_COMPACT_MIN_WASTE_MB", 256),
     taskRetentionHours: readInt(env, "TOOLHUB_TASK_RETENTION_HOURS", 24),
     staleStagingMaxAgeHours: readInt(env, "TOOLHUB_STAGING_MAX_AGE_HOURS", 24),
+    stateDbPath: readString(
+      env,
+      "TOOLHUB_STATE_DB",
+      searchBackend === "memory" ? ":memory:" : "./data/toolhub.db",
+    ),
+    registryUrls: readString(
+      env,
+      "TOOLHUB_REGISTRY_URLS",
+      readString(env, "TOOLHUB_REGISTRY_URL", "https://registry.modelcontextprotocol.io"),
+    )
+      .split(",")
+      .map((u) => u.trim().replace(/\/+$/, ""))
+      .filter(Boolean),
+    registryCrawlEnabled: readBool(env, "TOOLHUB_REGISTRY_CRAWL", false),
+    registryCrawlHourUtc: Math.min(23, Math.max(0, readZeroOrPosInt(env, "TOOLHUB_REGISTRY_CRAWL_HOUR_UTC", 3))),
+    healthChecksEnabled: readBool(env, "TOOLHUB_HEALTH_CHECKS", false),
+    healthCheckIntervalMin: readInt(env, "TOOLHUB_HEALTH_CHECK_INTERVAL_MIN", 5),
+    healthCheckBatchSize: readInt(env, "TOOLHUB_HEALTH_CHECK_BATCH_SIZE", 50),
+    toolProbesEnabled: readBool(env, "TOOLHUB_TOOL_PROBES", true),
+    discoveryEnabled: readBool(env, "TOOLHUB_DISCOVERY_ENABLED", true),
+    discoveryAutoSeed: readBool(env, "TOOLHUB_DISCOVERY_AUTO_SEED", false),
+    catalogSyncIntervalMin: readInt(env, "TOOLHUB_CATALOG_SYNC_INTERVAL_MIN", 5),
   };
 }
 
@@ -299,6 +354,18 @@ function readInt(
   if (!Number.isFinite(parsed) || parsed <= 0) {
     return fallback;
   }
+  return Math.trunc(parsed);
+}
+
+function readZeroOrPosInt(
+  env: Record<string, string | undefined>,
+  key: string,
+  fallback: number,
+): number {
+  const raw = env[key];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return fallback;
   return Math.trunc(parsed);
 }
 

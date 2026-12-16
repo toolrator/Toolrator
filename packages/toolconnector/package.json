@@ -1,9 +1,9 @@
 {
   "name": "@toolrator/toolconnector",
-  "version": "0.5.9",
+  "version": "0.5.10",
   "mcpName": "org.toolrator/toolconnector",
   "type": "module",
-  "description": "Local stdio MCP bridge connecting AI agents to search-engine backends (via toolpanel or any compatible upstream).",
+  "description": "Local stdio MCP client for the agent web: search indexed sites, resolve domains via .well-known, and connect directly to remote MCP endpoints.",
   "keywords": [
     "mcp",
     "model-context-protocol",

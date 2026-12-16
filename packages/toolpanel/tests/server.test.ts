@@ -1,19 +1,18 @@
 /**
- * Toolpanel server test suite — the package's first automated tests.
+ * Toolpanel server test suite.
  *
- * Strategy: import the route modules directly and exercise them through
- * Hono's app.request() (no network, no bound ports). The routes persist
- * connector config to TOOLPANEL_CONFIG_DIR, which each
- * test file redirects to a fresh temp directory. config.ts is a
- * module-load-time snapshot, so the env must be set BEFORE the first
- * dynamic import of any toolpanel module in this process.
+ * Exercises every route via Hono's app.request() plus live loopback mock servers
+ * for MCP 2026-07-28 / 2025-11-25 probing and engine connectivity testing.
+ * config.ts snapshots process.env at import time, so env vars are set before
+ * dynamically importing server.js.
  */
-import { test, describe, before, after } from "node:test";
+import { test, describe, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, readFile, writeFile, utimes } from "node:fs/promises";
+import { createServer } from "node:http";
+import { mkdtemp, rm, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 
 // ---------------------------------------------------------------------------
 // Isolated environment — set BEFORE importing any toolpanel module.
@@ -33,9 +32,7 @@ after(async () => {
   await rm(testRoot, { recursive: true, force: true });
 });
 
-// Import AFTER env is in place (config.ts snapshots process.env at import).
-const { createApp } = await import("../src/server.js");
-
+const { createApp, isDirectEntry } = await import("../src/server.js");
 const app = createApp();
 
 function jsonReq(pathname: string, init: { method?: string; body?: unknown; headers?: Record<string, string> } = {}) {
@@ -48,7 +45,7 @@ function jsonReq(pathname: string, init: { method?: string; body?: unknown; head
 }
 
 // ---------------------------------------------------------------------------
-// Liveness + landing contract (what the toolconnector boot probe relies on)
+// Liveness + status contract
 // ---------------------------------------------------------------------------
 
 describe("well-known + status", () => {
@@ -62,20 +59,18 @@ describe("well-known + status", () => {
     const res = await jsonReq("/api/status");
     assert.equal(res.status, 200);
     const body = (await res.json()) as {
-      toolpanel: { publicUrl: string; apiKeyConfigured: boolean };
+      toolpanel: { publicUrl: string; apiKeyConfigured: boolean; usingDefaultEngine: boolean };
       searchEngine: { reachable: boolean };
     };
     assert.equal(body.toolpanel.publicUrl, "http://127.0.0.1:7800");
     assert.equal(body.toolpanel.apiKeyConfigured, true);
-    // The dead-port SEARCH_ENGINE_BASE_URL must surface as reachable:false —
-    // this is exactly what the /panel UI status pill renders.
+    assert.equal(typeof body.toolpanel.usingDefaultEngine, "boolean");
     assert.equal(body.searchEngine.reachable, false);
   });
-
 });
 
 // ---------------------------------------------------------------------------
-// verify-key — the connector's session validation call.
+// verify-key
 // ---------------------------------------------------------------------------
 
 describe("verify-key", () => {
@@ -101,14 +96,10 @@ describe("verify-key", () => {
 });
 
 // ---------------------------------------------------------------------------
-// OAuth bearer compatibility — the connector may present an OAuth 2.1 access
-// token (opaque, issued by toolrator.org/mcp) where an API key used to go.
-// Open mode accepts ANY bearer; these tests lock that contract so a future
-// credential-type check cannot silently break OAuth-authenticated connectors.
+// OAuth bearer compatibility
 // ---------------------------------------------------------------------------
 
 describe("oauth bearer compatibility", () => {
-  // Shape of an opaque AS access token: prefix + ≥32 base64url chars.
   const oauthShapedToken = `mockat_${"A".repeat(43)}`;
 
   test("verify-key accepts an OAuth-shaped opaque bearer", async () => {
@@ -133,7 +124,7 @@ describe("oauth bearer compatibility", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Connector config — engines file CRUD + conditional auto-pull (Last-Modified/304).
+// Connector config — CRUD, toolconnector schema parity, reset, 304
 // ---------------------------------------------------------------------------
 
 describe("connector config", () => {
@@ -152,13 +143,23 @@ describe("connector config", () => {
     assert.equal(res.status, 200);
     const body = (await res.json()) as { searchEngines: Array<{ id: string; endpoint: string; transport: string }> };
     assert.equal(body.searchEngines.length, 1);
-    assert.equal(body.searchEngines[0].id, "toolconnector-default");
-    assert.equal(body.searchEngines[0].transport, "http");
+    assert.equal(body.searchEngines[0]!.id, "toolconnector-default");
+    assert.equal(body.searchEngines[0]!.transport, "http");
     // An empty list the operator saves on purpose is served as it is.
     const put = await jsonReq("/api/connector/config", { method: "PUT", body: { searchEngines: [] } });
     assert.equal(put.status, 200);
     const after = (await (await jsonReq("/api/connector/config/auto", { headers: { Authorization: "Bearer x" } })).json()) as { searchEngines: unknown[] };
     assert.deepEqual(after.searchEngines, []);
+  });
+
+  test("DELETE /api/connector/config resets back to built-in default engine", async () => {
+    const del = await jsonReq("/api/connector/config", { method: "DELETE" });
+    assert.equal(del.status, 200);
+    const cfg = (await (await jsonReq("/api/connector/config")).json()) as { usingDefault: boolean };
+    assert.equal(cfg.usingDefault, true);
+    const auto = (await (await jsonReq("/api/connector/config/auto", { headers: { Authorization: "Bearer x" } })).json()) as { searchEngines: Array<{ id: string }> };
+    assert.equal(auto.searchEngines.length, 1);
+    assert.equal(auto.searchEngines[0]!.id, "toolconnector-default");
   });
 
   test("config/auto requires a bearer", async () => {
@@ -179,14 +180,13 @@ describe("connector config", () => {
     });
     assert.equal(auto.status, 200);
     const lastModified = auto.headers.get("Last-Modified");
-    assert.ok(lastModified, "auto response must carry Last-Modified (connector caches it for 304s)");
+    assert.ok(lastModified, "auto response must carry Last-Modified");
     const body = (await auto.json()) as { searchEngines: Array<{ id: string }> };
     assert.equal(body.searchEngines.length, 1);
     assert.equal(body.searchEngines[0]!.id, "test-engine");
   });
 
   test("auto honors If-Modified-Since with 304 + Last-Modified", async () => {
-    // Touch the engines file to a known mtime.
     const enginesPath = path.join(configDir, "search-engines.json");
     const t = new Date(Date.now() - 60_000);
     await utimes(enginesPath, t, t);
@@ -201,21 +201,31 @@ describe("connector config", () => {
     assert.ok(res.headers.get("Last-Modified"));
   });
 
-  test("PUT validates engines and reports per-row field errors", async () => {
-    const put = await jsonReq("/api/connector/config", {
-      method: "PUT",
-      body: {
-        searchEngines: [
-          { ...validEngine, id: "Bad_Id_With_Underscores" },
-        ],
-      },
-    });
-    assert.equal(put.status, 400);
-    const body = (await put.json()) as { error: string; invalid: Array<{ field: string; message: string }> };
-    assert.equal(body.error, "invalid_input");
-    assert.ok(body.invalid.some((i) => i.field === "id"));
+  test("PUT validates toolconnector schema parity (id, mcp-stdio args, headerName, schemaUrl, duplicates)", async () => {
+    const cases = [
+      { engine: { ...validEngine, id: "Bad_Id_With_Underscores" }, expectField: "id" },
+      { engine: { ...validEngine, id: "stdio-no-args", transport: "mcp-stdio", endpoint: "npx" }, expectField: "args" },
+      { engine: { ...validEngine, id: "hdr-no-name", auth: { type: "header", tokenEnv: "TOK" } }, expectField: "auth.headerName" },
+      { engine: { ...validEngine, id: "rel-schema", schemaUrl: "/api/search/schema" }, expectField: "schemaUrl" },
+    ];
+    for (const tc of cases) {
+      const put = await jsonReq("/api/connector/config", { method: "PUT", body: { searchEngines: [tc.engine] } });
+      assert.equal(put.status, 400, `expected 400 for ${tc.expectField}`);
+      const body = (await put.json()) as { error: string; invalid: Array<{ field: string }> };
+      assert.equal(body.error, "invalid_input");
+      assert.ok(body.invalid.some((i) => i.field === tc.expectField), `expected invalid field ${tc.expectField}, got ${JSON.stringify(body.invalid)}`);
+    }
 
-    // Invalid payload must NOT clobber the previously stored engines.
+    // Duplicate IDs
+    const dup = await jsonReq("/api/connector/config", {
+      method: "PUT",
+      body: { searchEngines: [validEngine, { ...validEngine, label: "Second copy" }] },
+    });
+    assert.equal(dup.status, 400);
+    const dupBody = (await dup.json()) as { invalid: Array<{ index: number; field: string }> };
+    assert.ok(dupBody.invalid.some((i) => i.index === 1 && i.field === "id"));
+
+    // Invalid payloads must NOT clobber previously stored engines.
     const readBack = await jsonReq("/api/connector/config");
     const body2 = (await readBack.json()) as { searchEngines: Array<{ id: string }> };
     assert.equal(body2.searchEngines.length, 1);
@@ -229,17 +239,18 @@ describe("connector config", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Search proxy — forwards to the (dead) upstream with the admin token and
-// maps failures to the documented unified error envelope.
+// Search proxy & inspector endpoints
 // ---------------------------------------------------------------------------
 
 describe("search proxy", () => {
-  test("GET /api/search/schema serves the canonical schema with CORS", async () => {
+  test("GET /api/search/schema serves the canonical schema with CORS and current filters", async () => {
     const res = await app.request("/api/search/schema");
     assert.equal(res.status, 200);
     assert.equal(res.headers.get("Access-Control-Allow-Origin"), "*");
-    const body = (await res.json()) as { inputSchema: { required: string[] } };
+    const body = (await res.json()) as { inputSchema: { required: string[]; properties: Record<string, unknown> } };
     assert.deepEqual(body.inputSchema.required, ["query"]);
+    assert.ok("exclude_paid" in body.inputSchema.properties);
+    assert.ok("no_login" in body.inputSchema.properties);
   });
 
   test("OPTIONS preflight on proxied paths returns 204 with CORS headers", async () => {
@@ -255,14 +266,11 @@ describe("search proxy", () => {
     const body = (await res.json()) as { error: string; upstreamStatus: number | null; upstreamUrl: string };
     assert.equal(body.error, "upstream_unreachable");
     assert.equal(body.upstreamStatus, null);
-    // The URL must point at the configured engine base, never leak auth data.
     assert.ok(body.upstreamUrl.startsWith("http://127.0.0.1:1/"));
     assert.ok(!body.upstreamUrl.includes("test-admin-token"));
   });
 
   test("GET /api/search forwards allowed params only", async () => {
-    // Can't reach a live upstream here; assert the request still routes to
-    // the same dead upstream envelope (proves param handling didn't throw).
     const res = await app.request("/api/search?q=echo&limit=5&injected=1");
     assert.equal(res.status, 503);
     assert.equal(((await res.json()) as { error: string }).error, "upstream_unreachable");
@@ -280,9 +288,179 @@ describe("search proxy", () => {
 
   test("POST /api/search proxies the JSON body", async () => {
     const res = await jsonReq("/api/search", { method: "POST", body: { query: "echo", limit: 3 } });
-    assert.equal(res.status, 503); // dead upstream, but route + body handling verified
+    assert.equal(res.status, 503);
     assert.equal(((await res.json()) as { error: string }).error, "upstream_unreachable");
+  });
+
+  test("GET /api/mcp/* and /api/explain/* proxy to toolhub without leaking admin token", async () => {
+    for (const p of ["/api/mcp/acme/weather", "/api/explain/acme/weather"]) {
+      const res = await app.request(p);
+      assert.equal(res.status, 503);
+      const body = (await res.json()) as { error: string; upstreamUrl: string };
+      assert.equal(body.error, "upstream_unreachable");
+      assert.ok(!body.upstreamUrl.includes("test-admin-token"));
+    }
   });
 });
 
 // ---------------------------------------------------------------------------
+// MCP 2026-07-28 + 2025-11-25 probe & engine connection test
+// ---------------------------------------------------------------------------
+
+describe("MCP probe & engine test", () => {
+  test("probes a live MCP 2026-07-28 stateless server and extracts serverInfo + tools", async () => {
+    const srv = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id: number; method: string };
+      res.setHeader("Content-Type", "application/json");
+      if (body.method === "server/discover") {
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            resultType: "complete",
+            capabilities: { tools: {} },
+            _meta: { "io.modelcontextprotocol/serverInfo": { name: "weather-2026", title: "Weather 2026", version: "1.0.0" } },
+          },
+        }));
+      } else if (body.method === "tools/list") {
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            resultType: "complete",
+            tools: [{ name: "search", description: "Search weather stations" }],
+          },
+        }));
+      } else {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "unknown" } }));
+      }
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const addr = srv.address() as { port: number };
+    const url = `http://127.0.0.1:${addr.port}/mcp`;
+
+    try {
+      const probeRes = await jsonReq("/api/search/admin/probe", { method: "POST", body: { url } });
+      assert.equal(probeRes.status, 200);
+      const probe = (await probeRes.json()) as {
+        ok: boolean;
+        protocolVersion: string;
+        transportMode: string;
+        serverInfo: { title: string };
+        tools: Array<{ name: string }>;
+      };
+      assert.equal(probe.ok, true);
+      assert.equal(probe.protocolVersion, "2026-07-28");
+      assert.equal(probe.transportMode, "stateless-2026-07-28");
+      assert.equal(probe.serverInfo.title, "Weather 2026");
+      assert.equal(probe.tools.length, 1);
+      assert.equal(probe.tools[0]!.name, "search");
+
+      const testRes = await jsonReq("/api/connector/test-engine", {
+        method: "POST",
+        body: { id: "w", transport: "mcp-http", endpoint: url },
+      });
+      assert.equal(testRes.status, 200);
+      const eng = (await testRes.json()) as { ok: boolean; summary: string };
+      assert.equal(eng.ok, true);
+      assert.match(eng.summary, /2026-07-28/);
+      assert.match(eng.summary, /has search/);
+    } finally {
+      srv.close();
+    }
+  });
+
+  test("falls back cleanly to legacy MCP 2025-11-25 initialize", async () => {
+    const srv = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id: number; method: string };
+      res.setHeader("Content-Type", "application/json");
+      if (body.method === "server/discover") {
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "Method not found" } }));
+      } else if (body.method === "initialize") {
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { protocolVersion: "2025-11-25", serverInfo: { name: "legacy-srv", version: "0.9" }, capabilities: {} },
+        }));
+      } else if (body.method === "tools/list") {
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { tools: [{ name: "ping_legacy", description: "Legacy tool" }] },
+        }));
+      }
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const addr = srv.address() as { port: number };
+    try {
+      const probeRes = await jsonReq("/api/search/admin/probe", { method: "POST", body: { url: `http://127.0.0.1:${addr.port}/mcp` } });
+      const probe = (await probeRes.json()) as { ok: boolean; protocolVersion: string; transportMode: string; tools: Array<{ name: string }> };
+      assert.equal(probe.ok, true);
+      assert.equal(probe.protocolVersion, "2025-11-25");
+      assert.equal(probe.transportMode, "legacy-2025-11-25");
+      assert.equal(probe.tools[0]!.name, "ping_legacy");
+    } finally {
+      srv.close();
+    }
+  });
+
+  test("rejects non-http(s) probe URLs", async () => {
+    const probeRes = await jsonReq("/api/search/admin/probe", { method: "POST", body: { url: "file:///etc/passwd" } });
+    assert.equal(probeRes.status, 200);
+    const probe = (await probeRes.json()) as { ok: boolean; error: string };
+    assert.equal(probe.ok, false);
+    assert.match(probe.error, /http/i);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// SSR HTML views, static assets & CLI entrypoint
+// ---------------------------------------------------------------------------
+
+describe("HTML views & static assets", () => {
+  test("all panel pages render 200 HTML without stale copy or broken schema", async () => {
+    for (const p of ["/", "/panel/toolconnector", "/panel/search", "/panel/search/admin"]) {
+      const res = await app.request(p);
+      assert.equal(res.status, 200, `${p} did not return 200`);
+      const html = await res.text();
+      assert.ok(!html.includes("mcp-search-engine"), `${p} still mentions stale mcp-search-engine`);
+      assert.ok(!html.includes("start_oauth"), `${p} still mentions inaccurate start_oauth`);
+      assert.ok(!html.includes("Schema unavailable"), `${p} rendered broken fallback schema`);
+    }
+
+    const adminHtml = await (await app.request("/panel/search/admin")).text();
+    assert.ok(adminHtml.includes('name="base_url"'), "admin form must include base_url input");
+    assert.ok(adminHtml.includes('name="auth_status"'), "admin form must include auth_status select");
+  });
+
+  test("static assets serve CSS/JS and block path traversal", async () => {
+    const css = await app.request("/static/styles.css");
+    assert.equal(css.status, 200);
+    assert.match(css.headers.get("Content-Type") ?? "", /text\/css/);
+
+    const js = await app.request("/static/app.js");
+    assert.equal(js.status, 200);
+    assert.match(js.headers.get("Content-Type") ?? "", /javascript/);
+
+    const traversal = await app.request("/static/..%2Fpackage.json");
+    assert.equal(traversal.status, 404);
+  });
+
+  test("isDirectEntry handles symlinks (npx bin execution)", () => {
+    const target = path.resolve("/opt/pkg/dist/server.js");
+    const other = path.resolve("/opt/other/index.js");
+    assert.equal(
+      isDirectEntry(pathToFileURL(target).href, "/opt/bin/toolpanel", () => target),
+      true,
+    );
+    assert.equal(
+      isDirectEntry(pathToFileURL(target).href, "/opt/bin/other", () => other),
+      false,
+    );
+  });
+});
