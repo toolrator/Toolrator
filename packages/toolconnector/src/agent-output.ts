@@ -1065,7 +1065,7 @@ export function splitMedia(result: unknown): { result: unknown; media: MediaPart
  * about what agent apps accept from one tool call before they refuse it or
  * lose the rest of the conversation.
  */
-export const DEFAULT_MAX_CHARS = 100_000;
+export const DEFAULT_MAX_CHARS = 15_000;
 
 /**
  * Keep the start of an oversized result, with its full size, instead of

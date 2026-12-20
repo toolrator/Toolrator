@@ -1196,21 +1196,20 @@ function rrfMerge(
 }
 
 /**
- * Trust/ranking multiplier: verified publishers get a fixed bonus and
- * popularity contributes a log-scaled bonus, so an official server outranks a
- * keyword-stuffed copy of similar textual relevance while a clearly better
- * text match still wins. Bonuses are small on purpose — relevance dominates.
+ * Ranking multiplier: popularity contributes a log-scaled bonus, so a widely
+ * used server can outrank a keyword-stuffed copy of similar textual relevance
+ * while a clearly better text match still wins. Small on purpose — relevance
+ * dominates. The `verified` flag is ignored: it marked every registry import.
  */
 function trustFactor(
-  hit: { verified?: boolean; popularity?: number },
+  hit: { popularity?: number },
   config: SearchEngineConfig,
 ): number {
-  const verifiedPart = hit.verified ? config.verifiedBoost : 0;
   const pop = Math.max(0, hit.popularity ?? 0);
   const saturation = Math.max(1, config.popularitySaturation);
   const popularityPart =
     config.popularityBoost * Math.min(1, Math.log10(1 + pop) / Math.log10(1 + saturation));
-  return 1 + verifiedPart + popularityPart;
+  return 1 + popularityPart;
 }
 
 const TOOL_ROLLUP_TOP_N = 5;

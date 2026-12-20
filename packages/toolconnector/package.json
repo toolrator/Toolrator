@@ -1,6 +1,6 @@
 {
   "name": "@toolrator/toolconnector",
-  "version": "0.5.10",
+  "version": "0.5.11",
   "mcpName": "org.toolrator/toolconnector",
   "type": "module",
   "description": "Local stdio MCP client for the agent web: search indexed sites, resolve domains via .well-known, and connect directly to remote MCP endpoints.",

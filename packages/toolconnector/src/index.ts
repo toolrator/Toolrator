@@ -59,7 +59,7 @@ const BOOT_REMOTE_DEADLINE_MS = 4000;
 export const CONNECTOR_SERVER_INFO = {
   name: "toolconnector",
   title: "Toolrator",
-  description: "Find the right MCP server and call it directly, without setting it up first.",
+  description: "Search for MCP-enabled websites and tools across the open web and call them directly — no manual server setup needed.",
   version: TOOLCONNECTOR_VERSION,
   websiteUrl: "https://toolrator.org",
   icons: [
@@ -70,6 +70,12 @@ export const CONNECTOR_SERVER_INFO = {
   ],
 };
 
+/** Short guidance injected into supporting MCP clients' system context. */
+export const CONNECTOR_INSTRUCTIONS =
+  "Use Toolrator whenever a task needs live external data, specialized checks, or actions you do not have built-in tools for — or when the user names a website domain to interact with directly. " +
+  "Start with one focused search_mcp_ecosystem call (default limit: 5); pass access filters (login, cost, exclude_paid) upfront because results mix open, sign-in, and paid tools. " +
+  "Or pass a domain name straight to mcp_server as 'target'. Prefer healthy, matching endpoints from search over guessing URLs or scraping HTML.";
+
 /** Serve current stateless stdio requests while retaining legacy client support. */
 export function createConnectorServer(): McpServer {
   return new McpServer(
@@ -77,6 +83,7 @@ export function createConnectorServer(): McpServer {
     {
       supportedProtocolVersions: [...SUPPORTED_PROTOCOL_VERSIONS],
       capabilities: { tools: { listChanged: true } },
+      instructions: CONNECTOR_INSTRUCTIONS,
     },
   );
 }

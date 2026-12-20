@@ -227,10 +227,16 @@ export function explainServer(doc: SearchDocument, now: number = Date.now()): Ex
     }
     const checked = validCheckedCall(t.checked_call, now);
     if (checked && checked.outcome !== "ok" && checked.outcome !== "empty") {
-      add({ id: `checked_call.${checked.outcome}:${name}`, topic: "checked_call", source: "observed", source_detail: "a real call without arguments", date: checked.at,
-        fact: `A call to this tool answered: ${checked.outcome.replace(/_/g, " ")}.`,
-        effect: checked.outcome === "auth_required" ? "Agents are told the tool needs a sign-in." : checked.outcome === "payment_required" ? "Agents are told the tool costs money." : "Shown to agents as the last check's outcome.",
-        tools: [name] });
+      const inputSchema = (t.inputSchema ?? t.compactSchema ?? t.compact_schema) as { required?: unknown } | undefined;
+      const needsInput = Array.isArray(inputSchema?.required) && inputSchema!.required.length > 0;
+      // A tool with required fields answers an empty test call with "invalid
+      // input"; that is expected and not a problem to report.
+      if (!(checked.outcome === "invalid_arguments" && needsInput)) {
+        add({ id: `checked_call.${checked.outcome}:${name}`, topic: "checked_call", source: "observed", source_detail: "a test call by the index", date: checked.at,
+          fact: `A test call to this tool answered: ${checked.outcome.replace(/_/g, " ")}.`,
+          effect: checked.outcome === "auth_required" ? "Agents are told the tool needs a sign-in." : checked.outcome === "payment_required" ? "Agents are told the tool costs money." : "Shown to agents as the last check's outcome.",
+          tools: [name] });
+      }
     }
   }
   for (const g of groups.values()) {
@@ -263,7 +269,7 @@ export function explainServer(doc: SearchDocument, now: number = Date.now()): Ex
   if (doc.verified) {
     add({ id: "identity.verified_flag", topic: "identity", source: "set_by_index", date: indexedAt,
       fact: "The index operator marked this listing as verified.",
-      effect: "Verified listings get a small ranking bonus in this index (TOOLHUB_VERIFIED_BOOST, default 0.1). What the mark rests on is the index operator's to say.",
+      effect: "No effect on ranking: this index ignores the flag. What the mark rests on is the index operator's to say.",
     });
   }
 

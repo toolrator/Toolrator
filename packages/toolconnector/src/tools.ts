@@ -73,17 +73,17 @@ const DEFAULT_OAUTH_SCOPES = [
  * often flatten the call to `{ engine, query }`, which used to fail validation
  * with a message that did not say how to fix it.
  */
+const DEFAULT_SEARCH_LIMIT = 5;
+
 function buildSearchSchema(engineIds: string[]) {
   const ids = (engineIds.length > 0 ? engineIds : ["none"]) as [string, ...string[]];
-  return z.object({
-    engine: z.enum(ids).optional().describe(`Which search engine to query. Default: '${ids[0]}'`),
-    arguments: z.record(z.string(), z.unknown()).optional()
-      .describe("Engine-specific search arguments, e.g. { query: 'send an email', limit: 5 } for the default engine"),
-    query: z.string().optional().describe("Shortcut for arguments.query"),
-    limit: z.number().int().positive().optional().describe("Shortcut for arguments.limit"),
-    offset: z.number().int().nonnegative().optional().describe("Shortcut for arguments.offset"),
+  const multiEngine = engineIds.length >= 2;
+  const base = {
+    query: z.string().optional().describe("Natural-language search query (e.g. 'send an email')."),
+    limit: z.number().int().positive().optional().describe("Max servers to return (default 5). Start small; only widen if nothing fits."),
+    offset: z.number().int().nonnegative().optional().describe("Pagination offset."),
     exclude_paid: z.boolean().optional().describe("Drop tools stated or observed to be paid (unknown cost is kept)."),
-    exclude_unhealthy: z.boolean().optional().describe("Drop servers whose last reachability check failed."),
+    exclude_unhealthy: z.boolean().optional().describe("Drop servers whose last reachability check failed (default true; pass false to include them)."),
     cost: z.array(z.enum(COST_VALUES)).optional()
       .describe("Only tools with these costs. partly_paid = free tier/quota then paid; unknown = not stated (not free)."),
     login: z.array(z.enum(LOGIN_VALUES)).optional()
@@ -94,6 +94,15 @@ function buildSearchSchema(engineIds: string[]) {
       .describe("Default 3."),
     detail: z.enum(DETAIL_VALUES).optional()
       .describe("compact (default): servers with target, auth/health/cost, 'has' and relevant tools. names: servers only (smallest). full: raw engine response (10-50x larger)."),
+  };
+  if (!multiEngine) {
+    return z.object(base);
+  }
+  return z.object({
+    engine: z.enum(ids).optional().describe(`Which search engine to query. Default: '${ids[0]}'`),
+    arguments: z.record(z.string(), z.unknown()).optional()
+      .describe("Engine-specific search arguments, e.g. { query: 'send an email', limit: 5 }"),
+    ...base,
   });
 }
 
@@ -592,7 +601,8 @@ export function registerAllTools(
       if (limit !== undefined && searchArgs.limit === undefined) searchArgs.limit = limit;
       if (offset !== undefined && searchArgs.offset === undefined) searchArgs.offset = offset;
       if (exclude_paid === true) searchArgs.exclude_paid = true;
-      if (exclude_unhealthy === true) searchArgs.exclude_unhealthy = true;
+      if (exclude_unhealthy !== undefined) searchArgs.exclude_unhealthy = exclude_unhealthy;
+      else if (searchArgs.exclude_unhealthy === undefined) searchArgs.exclude_unhealthy = true;
       for (const [key, value] of [["cost", cost], ["login", login]] as const) {
         if (Array.isArray(value) && value.length > 0 && searchArgs[key] === undefined) searchArgs[key] = value;
       }
@@ -611,8 +621,8 @@ export function registerAllTools(
       delete searchArgs.where;
       // A local where condition removes results after the engine ranked them:
       // ask for a deeper page so the answer still has `limit` results.
-      const wanted = typeof searchArgs.limit === "number" ? searchArgs.limit : 10;
-      if (whereCond) searchArgs.limit = Math.min(Math.max(wanted * 3, 10), 50);
+      const wanted = typeof searchArgs.limit === "number" ? searchArgs.limit : DEFAULT_SEARCH_LIMIT;
+      searchArgs.limit = whereCond ? Math.min(Math.max(wanted * 3, 10), 50) : wanted;
       try {
         const result = await registry.search(engineId, searchArgs);
         const searchOffset = Number(searchArgs.offset) || 0;
@@ -642,18 +652,20 @@ export function registerAllTools(
           || filters.toolsPerServer !== undefined;
         let payload: any = result;
         if (detail !== "full" && isToolhubSearchResult(result)) {
+          // Claim the one-time field guide synchronously before awaiting so parallel
+          // Turn-1 searches don't both attach it.
+          const includeHelp = !helpSent;
+          if (includeHelp) helpSent = true;
           const signedIn = new Set((await oauthStore.allEntries().catch(() => [])).filter((e) => e.tokens?.access_token).map((e) => targetKey(e.target)));
           payload = compactSearchResult(result, String(searchArgs.query ?? ""), Number(searchArgs.offset) || 0, {
             ...filters,
             signedIn: (target: string) => signedIn.has(targetKey(target)),
             view: detail === "names" ? "names" : "compact",
-            // The field guide once per session; later results reference it.
-            includeHelp: !helpSent,
+            includeHelp,
           });
         } else if (narrowFull && isToolhubSearchResult(result)) {
           payload = filterFullResult(result, searchOffset, { ...filters, query: String(searchArgs.query ?? "") });
         }
-        if (detail !== "full" && isToolhubSearchResult(result)) helpSent = true;
         if (isToolhubSearchResult(result)) {
           const shown = shownIn(payload);
           // Which catalog servers were offered, at the position the agent saw, so a
@@ -739,7 +751,7 @@ export function registerAllTools(
     headers: z.record(z.string(), z.string()).optional()
       .describe("Extra HTTP headers, rarely needed. Not for keys: see the tool description."),
     max_chars: z.number().int().min(200).max(500000).optional()
-      .describe("Cap the result at this many characters (default 100000; the start is kept, marked truncated with the full size). Set it lower for tools that return whole pages."),
+      .describe("Cap the result at this many characters (default 15000, max 500000; the start is kept, marked truncated with the full size). Ask the tool for smaller pages/filters before raising it."),
     match: z.string().max(200).optional()
       .describe("tools/list only: keep tools whose name or description contains any of these space-separated words (case-insensitive)."),
     user_confirmed: z.boolean().optional()

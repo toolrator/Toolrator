@@ -96,6 +96,21 @@ describe("explainServer", () => {
     const f = explainServer(d as any).findings.find((x) => x.id === "checked_call.auth_required:get_forecast")!;
     assert.equal(f.source, "observed");
     assert.equal(f.date, at);
+    assert.match(f.fact, /test call/);
+  });
+
+  test("invalid input from an empty test call is no finding for a tool that needs fields", () => {
+    const at = new Date(Date.now() - 86_400_000).toISOString();
+    const needsFields = doc();
+    const t = needsFields.capabilities.tools[1] as any;
+    t.checked_call = { outcome: "invalid_arguments", at };
+    t.inputSchema = { type: "object", required: ["city"], properties: { city: { type: "string" } } };
+    assert.equal(explainServer(needsFields as any).findings.some((x) => x.id.startsWith("checked_call.")), false);
+
+    const noFields = doc();
+    const t2 = noFields.capabilities.tools[1] as any;
+    t2.checked_call = { outcome: "invalid_arguments", at };
+    assert.ok(explainServer(noFields as any).findings.some((x) => x.id === "checked_call.invalid_arguments:get_forecast"));
   });
 });
 

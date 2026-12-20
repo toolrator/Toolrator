@@ -253,38 +253,61 @@ export class SiteChecker {
     };
     let legacySessionId: string | null | undefined = undefined;
 
+    const callTool = async (toolName: string, args: Record<string, unknown>) => {
+      let res = await executeMcpRequest(
+        checkUrl,
+        {
+          jsonrpc: "2.0",
+          id: `check-call-${Date.now()}`,
+          method: "tools/call",
+          params: { name: toolName, arguments: args, _meta: CRAWLER_META },
+        },
+        reqOpts,
+      );
+      if (rejectsModernProtocol(res) || needsLegacySession(res)) {
+        if (needsLegacySession(res) && legacySessionId === undefined) {
+          legacySessionId = await initializeLegacySession(checkUrl, reqOpts);
+        }
+        res = await executeMcpRequest(
+          checkUrl,
+          {
+            jsonrpc: "2.0",
+            id: `check-call-legacy-${Date.now()}`,
+            method: "tools/call",
+            params: { name: toolName, arguments: args },
+          },
+          legacySessionId ? { ...reqOpts, sessionId: legacySessionId } : reqOpts,
+        );
+      }
+      return res;
+    };
+
     for (const { t, name, fp } of due) {
       const schema = t.inputSchema as { required?: unknown } | undefined;
       const hasRequired = Array.isArray(schema?.required) && schema!.required.length > 0;
       let outcome = "skipped_unsafe";
       if (isSafeToProbe(t)) {
         const probeArgs = synthesizeProbeArgs(t.inputSchema, now);
-        let res = await executeMcpRequest(
-          checkUrl,
-          {
-            jsonrpc: "2.0",
-            id: `check-call-${Date.now()}`,
-            method: "tools/call",
-            params: { name, arguments: probeArgs, _meta: CRAWLER_META },
-          },
-          reqOpts,
-        );
-        if (rejectsModernProtocol(res) || needsLegacySession(res)) {
-          if (needsLegacySession(res) && legacySessionId === undefined) {
-            legacySessionId = await initializeLegacySession(checkUrl, reqOpts);
-          }
-          res = await executeMcpRequest(
-            checkUrl,
-            {
-              jsonrpc: "2.0",
-              id: `check-call-legacy-${Date.now()}`,
-              method: "tools/call",
-              params: { name, arguments: probeArgs },
-            },
-            legacySessionId ? { ...reqOpts, sessionId: legacySessionId } : reqOpts,
-          );
-        }
+        const sentArgs = Object.keys(probeArgs).length > 0;
+        const res = await callTool(name, probeArgs);
         ({ outcome } = classifyProbeResponse(res, hasRequired));
+        // A well-formed refusal we cannot read ("product unavailable", "discount
+        // code is invalid") may just be the app rejecting made-up values. When
+        // arguments were sent, ask once more with none: the basic "required
+        // field missing" answer is standard and readable, and shows the server
+        // is answering. Keep server_error only when a call really failed, or
+        // neither answer could be read (then it stays unclear).
+        if (sentArgs && (outcome === "unclear" || outcome === "server_error")) {
+          if (pauseMs > 0) await sleep(pauseMs);
+          const second = classifyProbeResponse(await callTool(name, {}), hasRequired).outcome;
+          if (second !== "unclear" && second !== "server_error" && second !== "unreachable") {
+            outcome = second;
+          } else if (outcome === "server_error" || second === "server_error") {
+            outcome = "server_error";
+          } else {
+            outcome = "unclear";
+          }
+        }
         probed++;
         if (pauseMs > 0) await sleep(pauseMs);
       }

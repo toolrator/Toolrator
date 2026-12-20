@@ -259,6 +259,7 @@ CREATE INDEX IF NOT EXISTS idx_sites_status ON sites(status);
 CREATE INDEX IF NOT EXISTS idx_sites_next_check ON sites(next_check_at);
 CREATE INDEX IF NOT EXISTS idx_sites_source ON sites(source);
 CREATE INDEX IF NOT EXISTS idx_sites_base_url ON sites(base_url);
+CREATE INDEX IF NOT EXISTS idx_sites_base_url_lower ON sites(lower(base_url));
 
 CREATE TABLE IF NOT EXISTS retired_sites (
   address TEXT PRIMARY KEY,
@@ -827,6 +828,143 @@ export class CatalogStore {
     return new Set(rows.map((r) => r.old_name));
   }
 
+  getForward(oldName: string): string | null {
+    const row = this.db
+      .prepare("SELECT new_name FROM name_forwards WHERE old_name = ?")
+      .get(oldName) as { new_name: string } | undefined;
+    return row?.new_name ?? null;
+  }
+
+  getFormerNames(names: string[]): Record<string, string[]> {
+    const out: Record<string, string[]> = {};
+    if (names.length === 0) return out;
+    const placeholders = names.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(`SELECT old_name, new_name FROM name_forwards WHERE new_name IN (${placeholders})`)
+      .all(...names) as { old_name: string; new_name: string }[];
+    for (const r of rows) {
+      (out[r.new_name] ??= []).push(r.old_name);
+    }
+    return out;
+  }
+
+  /**
+   * Look up catalog sites by exact name(s) (optionally following name forwards),
+   * hostname(s) (exact or subdomain match), and/or normalized base URL(s).
+   */
+  lookupSites(opts: {
+    names?: string[];
+    hosts?: string[];
+    baseUrls?: string[];
+    includeForwards?: boolean;
+    status?: string;
+    limit?: number;
+  }): {
+    sites: CatalogSite[];
+    forwards: Record<string, string>;
+    formerNames: Record<string, string[]>;
+  } {
+    const cap = Math.min(Math.max(opts.limit ?? 200, 1), 500);
+    const byName = new Map<string, CatalogSite>();
+    const forwards: Record<string, string> = {};
+
+    const keep = (site: CatalogSite) => {
+      if (opts.status && site.status !== opts.status) return;
+      if (!byName.has(site.name) && byName.size < cap) {
+        byName.set(site.name, site);
+      }
+    };
+
+    // 1. Names (+ optional forward resolution)
+    const rawNames = (opts.names ?? []).map((n) => n.trim().toLowerCase()).filter(Boolean).slice(0, 100);
+    if (rawNames.length > 0) {
+      const lookupNames = new Set(rawNames);
+      if (opts.includeForwards) {
+        for (const n of rawNames) {
+          const to = this.getForward(n);
+          if (to) {
+            forwards[n] = to;
+            lookupNames.add(to);
+          }
+        }
+      }
+      const list = [...lookupNames];
+      const placeholders = list.map(() => "?").join(",");
+      const rows = this.db
+        .prepare(`SELECT * FROM sites WHERE name IN (${placeholders})`)
+        .all(...list) as Record<string, unknown>[];
+      for (const r of rows) keep(rowToSite(r));
+    }
+
+    // 2. Normalized base URLs (strip trailing slashes, lowercase)
+    const rawUrls = (opts.baseUrls ?? [])
+      .map((u) => u.trim().toLowerCase().replace(/\/+$/, ""))
+      .filter(Boolean)
+      .slice(0, 200);
+    if (rawUrls.length > 0) {
+      const variants = new Set<string>();
+      for (const u of rawUrls) {
+        variants.add(u);
+        variants.add(`${u}/`);
+      }
+      const list = [...variants];
+      const placeholders = list.map(() => "?").join(",");
+      const rows = this.db
+        .prepare(`SELECT * FROM sites WHERE lower(base_url) IN (${placeholders})`)
+        .all(...list) as Record<string, unknown>[];
+      for (const r of rows) keep(rowToSite(r));
+
+      // Handle rare multi-slash URLs (e.g. `https://example.com/mcp//`) via prefix fallback.
+      const foundNorm = new Set(
+        [...byName.values()].map((s) => s.baseUrl.toLowerCase().replace(/\/+$/, "")),
+      );
+      const missing = rawUrls.filter((u) => !foundNorm.has(u));
+      if (missing.length > 0) {
+        const stmt = this.db.prepare(
+          "SELECT * FROM sites WHERE rtrim(lower(base_url), '/') = ? LIMIT 10",
+        );
+        for (const u of missing) {
+          const mRows = stmt.all(u) as Record<string, unknown>[];
+          for (const r of mRows) keep(rowToSite(r));
+        }
+      }
+    }
+
+    // 3. Hosts (matches exact host or any subdomain, e.g. `api.example.com` for `example.com`)
+    const rawHosts = (opts.hosts ?? [])
+      .map((h) => h.trim().toLowerCase().replace(/\.$/, ""))
+      .filter((h) => /^[a-z0-9.-]+$/.test(h) && h.length <= 253)
+      .slice(0, 50);
+    if (rawHosts.length > 0) {
+      const stmt = this.db.prepare(
+        `SELECT * FROM sites
+         WHERE lower(base_url) LIKE ? ESCAPE '\\'
+         ORDER BY (status = 'active') DESC, name ASC
+         LIMIT 500`,
+      );
+      for (const host of rawHosts) {
+        const escaped = host.replace(/([\\%_])/g, "\\$1");
+        const candidates = stmt.all(`%${escaped}%`) as Record<string, unknown>[];
+        for (const r of candidates) {
+          const site = rowToSite(r);
+          let h = "";
+          try {
+            h = new URL(site.baseUrl).hostname.toLowerCase();
+          } catch {
+            continue;
+          }
+          if (h === host || h.endsWith(`.${host}`)) {
+            keep(site);
+          }
+        }
+      }
+    }
+
+    const sites = [...byName.values()];
+    const formerNames = this.getFormerNames(sites.map((s) => s.name));
+    return { sites, forwards, formerNames };
+  }
+
   renameSite(
     oldName: string,
     newName: string,
@@ -911,12 +1049,16 @@ export class CatalogStore {
         this.upsertToolCheck({ ...chk, siteName: newName });
       }
       this.db
+        .prepare("UPDATE name_forwards SET new_name = ? WHERE new_name = ?")
+        .run(newName, oldName);
+      this.db
         .prepare(
           `INSERT INTO name_forwards (old_name, new_name, created_at)
            VALUES (?, ?, ?)
            ON CONFLICT(old_name) DO UPDATE SET new_name = excluded.new_name, created_at = excluded.created_at`,
         )
         .run(oldName, newName, nowIso);
+      this.db.prepare("DELETE FROM name_forwards WHERE old_name = ?").run(newName);
       this.db.exec("COMMIT");
     } catch (err) {
       this.db.exec("ROLLBACK");
@@ -1017,6 +1159,30 @@ export class CatalogStore {
       lastProbedAt: String(row.last_probed_at),
       resolveCount: Number(row.resolve_count) || 0,
     };
+  }
+
+  getDomainDiscoveries(domains: string[]): StoredDomainRecord[] {
+    const list = [...new Set(domains.map((d) => d.trim().toLowerCase()).filter(Boolean))].slice(0, 50);
+    if (list.length === 0) return [];
+    const placeholders = list.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(`SELECT * FROM domain_discoveries WHERE domain IN (${placeholders})`)
+      .all(...list) as Record<string, unknown>[];
+    const out: StoredDomainRecord[] = [];
+    for (const row of rows) {
+      const result = parseJson<DomainDiscovery | null>(row.result_json, null);
+      if (!result) continue;
+      out.push({
+        domain: String(row.domain),
+        result,
+        sources: String(row.sources ?? ""),
+        endpointCount: Number(row.endpoint_count) || 0,
+        firstSeenAt: String(row.first_seen_at),
+        lastProbedAt: String(row.last_probed_at),
+        resolveCount: Number(row.resolve_count) || 0,
+      });
+    }
+    return out;
   }
 
   putDomainDiscovery(result: DomainDiscovery, nowIso: string = new Date().toISOString()): void {
@@ -1183,6 +1349,7 @@ export class CatalogStore {
       invalidArguments: 0,
       authRequired: 0,
       serverError: 0,
+      unclear: 0,
       paymentRequired: 0,
       unreachable: 0,
     };
@@ -1196,6 +1363,7 @@ export class CatalogStore {
       else if (k === "invalid_arguments") probes.invalidArguments += c;
       else if (k === "auth_required") probes.authRequired += c;
       else if (k === "server_error") probes.serverError += c;
+      else if (k === "unclear") probes.unclear += c;
       else if (k === "payment_required") probes.paymentRequired += c;
       else probes.unreachable += c;
     }

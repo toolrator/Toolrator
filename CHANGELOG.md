@@ -45,6 +45,27 @@ Package versions are independent; each version heading identifies its package an
 - Toolhub bounds search/cache work and concurrent index mutations, improves service-name matching, and isolates custom catalogs' tool indexes and embedding metadata.
 - Contributor setup commands, branch links, and user-facing npm commands now use the current public layout and `@latest` where appropriate.
 
+## [`@toolrator/toolconnector` 0.5.11](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.5.11) - 2026-12-20
+
+Tightens default search limits, injects concise MCP server instructions so agents apply access filters upfront, and lowers the default per-call character cap.
+
+### Changed
+
+- **Toolconnector:** added `instructions` on the MCP server telling agents to start with one focused search (default limit `5`) and pass `login`, `cost`, and `exclude_paid` filters upfront; updated `CONNECTOR_SERVER_INFO` description.
+- **Toolconnector:** defaulted `exclude_unhealthy` to `true`, defaulted `limit` to `5` (previously `10`), hid `engine`/`arguments` fields when only one search engine is configured, and lowered `DEFAULT_MAX_CHARS` from `100000` to `15000`.
+- **Toolconnector:** claimed the one-time search field guide synchronously before awaiting OAuth store reads so parallel Turn-1 searches do not both attach it.
+
+## [`@toolrator/toolhub` 0.2.2](https://github.com/toolrator/Toolrator/releases/tag/toolhub-v0.2.2) - 2026-12-20
+
+Refines probe response classification, completes SQLite catalog lookup endpoints, removes `verifiedBoost` from ranking, and updates the `2c4g` perf baseline.
+
+### Changed
+
+- **Toolhub:** refined probe outcome classification in `site-checker.ts`/`lifecycle.ts` and expanded probe-argument tests.
+- **Toolhub:** added catalog lookup support (`POST /admin/catalog/lookup` and related catalog store helpers).
+- **Toolhub:** removed `verifiedBoost` from search ranking config, scoring, and explain output.
+- **Toolhub:** backported updated `2c4g` throughput floors from CI baseline commit `fe4bc76`.
+
 ## [`@toolrator/toolhub` 0.2.1](https://github.com/toolrator/Toolrator/releases/tag/toolhub-v0.2.1) - 2026-12-16
 
 Improves live tool-probe accuracy by sending schema-valid test inputs strictly to `readOnlyHint: true` tools, separating clean "not found" responses from server crashes, and adding legacy stateful MCP session fallback.

@@ -530,11 +530,12 @@ describe("Toolhub - Embedding Chunking", () => {
 });
 
 describe("Toolhub - Trust Ranking", () => {
-  test("Verified and popular servers outrank unverified copies at equal relevance", async () => {
+  test("Popular servers outrank equal copies; the verified flag changes nothing", async () => {
     const { service } = makeService();
 
-    // Identical descriptions = equal textual relevance. The unverified copy is
-    // indexed first so any stable-order tie-break favors it.
+    // Identical descriptions = equal textual relevance. The plain copy is
+    // indexed first so any stable-order tie-break favors it. The verified copy
+    // must stay behind it: the flag marked every registry import and ranks nothing.
     const docs: any[] = [
       {
         mcp_name: "toolrator-registry/copycat",
@@ -562,13 +563,13 @@ describe("Toolhub - Trust Ranking", () => {
     const result = await service.search("github", { limit: 5 });
     const names = result.hits.map((h) => h.mcp_name);
     assert.deepStrictEqual(names, [
-      "toolrator-registry/official",
       "toolrator-registry/hot",
       "toolrator-registry/copycat",
+      "toolrator-registry/official",
     ]);
   });
 
-  test("Within the same trust tier, stronger text matches still rank first", async () => {
+  test("Stronger text matches still rank first", async () => {
     const { service } = makeService();
 
     const docs: any[] = [

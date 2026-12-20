@@ -230,7 +230,8 @@ export type ProbeOutcome =
   | "invalid_arguments"
   | "tool_not_found"
   | "unreachable"
-  | "server_error";
+  | "server_error"
+  | "unclear";
 
 const PAYMENT_TEXT =
   /\b402\b|payment[ _-]?required|x402|insufficient (?:funds|balance|credits)|requires? (?:a )?payment|pay(?:ment)? (?:to|before) (?:call|use)|PAYMENT-REQUIRED|out of credits|no credits/i;
@@ -238,6 +239,10 @@ const AUTH_TEXT =
   /\b401\b|\b403\b|unauthori[sz]ed|forbidden|api[ _-]?key (?:is )?(?:required|missing|invalid|not (?:set|provided))|missing (?:api[ _-]?key|token|credentials)|needs? (?:a |an )?(?:[\w-]+\s+)?(?:api[ _-]?key|key|token)|sign up with|claim a free key|free anonymous calls are used up|free (?:tier|quota|limit) (?:exceeded|exhausted|used up)|authentication required|login required|sign[ -]?in required|invalid (?:token|credentials)|not authenticated/i;
 const VALIDATION_TEXT =
   /invalid (?:arguments?|params?|input|request)|invalid_request|validation(?: error)?|required (?:property|parameter|field|argument)|missing (?:required )?(?:property|parameter|field|argument)|is required|must (?:be|have|not be)|not a valid\b|is not valid\b|expected .* (?:received|got)|bad request|malformed|-32602/i;
+// Clear signs of a real server failure. Anything else that answers with an
+// error we cannot read is "unclear": the tool refused, but nothing says it broke.
+const SERVER_FAILURE_TEXT =
+  /internal (?:server )?error|internal_error|server error|server_error|(?:type|reference|range|syntax)error|exception|traceback|stack trace|unhandled|panic|ECONN[A-Z]+|ETIMEDOUT|connection (?:refused|reset|closed)|database error|out of memory|cannot read propert/i;
 const NOT_FOUND_TEXT =
   /not[ _-]found|no (?:results?|records?|data|match(?:es)?|items?|products?|pages?|sounds?|listings?|pieces?|templates?|entries?|such)\b|does not exist|doesn't exist|unknown (?:id|user|symbol|ticker|city|item|record)|could not find|unable to find|aucun\b.*identifiant/i;
 const ANSWERED_BADLY =
@@ -269,6 +274,7 @@ export function classifyProbeResponse(
       message: text.slice(0, 500),
     };
   }
+  if ((res.status ?? 0) >= 500) return { outcome: "server_error", message: text.slice(0, 500) || `HTTP ${res.status}` };
   const rpcError = rpcErrorOf(res);
   if (rpcError) {
     const msg = `${rpcError.code ?? ""} ${rpcError.message ?? ""} ${rpcError.data ? JSON.stringify(rpcError.data) : ""}`.slice(
@@ -283,8 +289,9 @@ export function classifyProbeResponse(
       return { outcome: "invalid_arguments", message: msg };
     }
     if (rpcError.code === -32601) return { outcome: "tool_not_found", message: msg };
+    if (rpcError.code === -32603 || SERVER_FAILURE_TEXT.test(msg)) return { outcome: "server_error", message: msg };
     if (NOT_FOUND_TEXT.test(msg)) return { outcome: "empty", message: msg };
-    return { outcome: "server_error", message: msg };
+    return { outcome: "unclear", message: msg };
   }
   const result = res.data?.result as ToolResult | undefined;
   if (!res.success || !result) {
@@ -301,7 +308,12 @@ export function classifyProbeResponse(
     if (result.isError === true && NOT_FOUND_TEXT.test(out)) {
       return { outcome: "empty", message: out.slice(0, 500) };
     }
-    return { outcome: result.isError === true ? "server_error" : "ok", message: out.slice(0, 500) };
+    if (result.isError === true) {
+      return SERVER_FAILURE_TEXT.test(out)
+        ? { outcome: "server_error", message: out.slice(0, 500) }
+        : { outcome: "unclear", message: out.slice(0, 500) };
+    }
+    return { outcome: "ok", message: out.slice(0, 500) };
   }
   return { outcome: "ok", message: out.slice(0, 500) };
 }

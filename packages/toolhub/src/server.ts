@@ -1061,6 +1061,49 @@ export function createApp(
     return c.json({ endpoints: rt.store.listActiveEndpoints() });
   });
 
+  /**
+   * POST /admin/catalog/lookup
+   * Look up catalog sites by exact name(s), hostname(s) (incl. subdomains),
+   * and/or normalized base URL(s), plus forward/former-name mappings.
+   */
+  admin.post("/catalog/lookup", async (c) => {
+    const rt = requireRuntime(c);
+    if (rt instanceof Response) return rt;
+    let body: Record<string, unknown>;
+    try {
+      body = (await c.req.json()) as Record<string, unknown>;
+    } catch {
+      return c.json({ error: "invalid JSON body" }, 400);
+    }
+    const asStrings = (v: unknown): string[] | undefined =>
+      Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : undefined;
+    const statusRaw = typeof body.status === "string" && ["active", "inactive", "draft"].includes(body.status)
+      ? body.status
+      : undefined;
+    const limitRaw = typeof body.limit === "number" && Number.isFinite(body.limit) ? body.limit : undefined;
+    const result = rt.store.lookupSites({
+      names: asStrings(body.names),
+      hosts: asStrings(body.hosts),
+      baseUrls: asStrings(body.baseUrls ?? body.base_urls),
+      includeForwards: body.includeForwards === true || body.include_forwards === true,
+      status: statusRaw,
+      limit: limitRaw,
+    });
+    return c.json(result);
+  });
+
+  /**
+   * GET /admin/catalog/discovery?domains=a.example,b.example
+   * Cache-only read of stored positive `.well-known` domain discovery records.
+   */
+  admin.get("/catalog/discovery", (c) => {
+    const rt = requireRuntime(c);
+    if (rt instanceof Response) return rt;
+    const raw = c.req.query("domains") ?? "";
+    const domains = raw.split(",").map((d) => d.trim()).filter(Boolean);
+    return c.json({ discoveries: rt.store.getDomainDiscoveries(domains) });
+  });
+
   app.route("/admin", admin);
 
   // ── Error handling ───────────────────────────────────────────────
