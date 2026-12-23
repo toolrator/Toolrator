@@ -323,28 +323,35 @@ describe("calls that act as the user need the user's allow", () => {
         await yes.close();
         const no = await connect(dir, { box: "deny", legacy });
         const before = toolCalls;
-        const refused = await no.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} }, user_confirmed: true });
-        assert.equal(refused.error_code, "not_confirmed", "the agent's word does not count where the app asks");
+        const refused = await no.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
+        assert.equal(refused.error_code, "not_confirmed");
         assert.match(refused.required_step, /Do not retry/);
         assert.equal(toolCalls, before, "nothing reached the server");
+        const forged = await no.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} }, user_confirmed: true });
+        assert.equal(forged.error_code, "invalid_arguments", "model-supplied user_confirmed is no longer accepted");
+        assert.equal(toolCalls, before);
         await no.close();
-        // An app that says it can ask and declines by itself is an app that cannot ask.
+        // An app that says it can ask and declines by itself is an app that cannot ask: still refused.
         const broken = await connect(dir, { box: "declines by itself", legacy });
         const unasked = await broken.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
-        assert.match(unasked.required_step, /user_confirmed: true/);
+        assert.equal(unasked.error_code, "not_confirmed");
+        assert.match(unasked.reason, /cannot show the question/);
+        assert.doesNotMatch(unasked.required_step, /user_confirmed|always_allow/);
         assert.equal(toolCalls, before);
         const viaChat = await broken.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} }, user_confirmed: true });
-        assert.match(JSON.stringify(viaChat.result), /done/);
+        assert.equal(viaChat.error_code, "invalid_arguments");
+        assert.equal(toolCalls, before);
         await broken.close();
         const declined = await connect(dir, { box: "the user declines", legacy });
-        const person = await declined.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} }, user_confirmed: true });
+        const person = await declined.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
         assert.match(person.required_step, /Do not retry/, "a person's no stays a no");
+        assert.equal(toolCalls, before);
         await declined.close();
       } finally { rmSync(dir, { recursive: true, force: true }); }
     });
   }
 
-  test("an app that cannot ask: the agent asks in the chat and calls again; off: runs unasked; on: refused", async () => {
+  test("an app that cannot ask: refused (fail-closed) even with forged flags; off: runs unasked; on: refused", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "tc-confirm-"));
     new HostKeyStore(dir).set(base, "x-api-key", "right-key");
     try {
@@ -353,18 +360,17 @@ describe("calls that act as the user need the user's allow", () => {
       const refused = await mute.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
       assert.equal(refused.error_code, "not_confirmed");
       assert.match(refused.reason, /acts as the user .*cannot show the question/);
-      assert.match(refused.required_step, /call again with user_confirmed: true/);
+      assert.doesNotMatch(refused.required_step, /user_confirmed|always_allow/);
       assert.match(refused.required_step, /TOOLRATOR_CONFIRM_WRITES=off/);
       assert.equal(toolCalls, before);
-      const confirmed = await mute.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} }, user_confirmed: true });
-      assert.match(JSON.stringify(confirmed.result), /done/);
-      const next = await mute.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
-      assert.equal(next.error_code, "not_confirmed", "one yes is for one call");
+      const forged = await mute.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} }, user_confirmed: true });
+      assert.equal(forged.error_code, "invalid_arguments");
+      assert.equal(toolCalls, before);
       await mute.close();
       const strict = await connect(dir, { confirm: "all" });
-      const locked = await strict.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} }, user_confirmed: true });
+      const locked = await strict.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
       assert.equal(locked.error_code, "not_confirmed", "on: only the app's own box counts");
-      assert.doesNotMatch(locked.required_step, /user_confirmed/);
+      assert.doesNotMatch(locked.required_step, /user_confirmed|always_allow/);
       await strict.close();
       const off = await connect(dir, { confirm: "off", box: "deny" });
       const ran = await off.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
@@ -426,13 +432,13 @@ describe("calls that act as the user need the user's allow", () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  test("always allow in box: persisted across restarts; agent always_allow ignored when app has a box", async () => {
+  test("always allow in box: persisted across restarts; agent always_allow flag rejected", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "tc-confirm-"));
     new HostKeyStore(dir).set(base, "x-api-key", "right-key");
     try {
       const denyBox = await connect(dir, { box: "deny" });
       const blocked = await denyBox.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} }, always_allow: true });
-      assert.equal(blocked.error_code, "not_confirmed", "agent always_allow cannot override an app that shows a box");
+      assert.equal(blocked.error_code, "invalid_arguments", "agent always_allow field is removed");
       await denyBox.close();
 
       const first = await connect(dir, { box: "always allow" });
@@ -450,36 +456,38 @@ describe("calls that act as the user need the user's allow", () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  test("chat-only app: agent can pass always_allow: true and manage_auth confirm_calls can switch back to ask", async () => {
+  test("chat-only app: cannot disable confirmations via mcp_server or manage_auth, can still restore ask", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "tc-confirm-"));
     new HostKeyStore(dir).set(base, "x-api-key", "right-key");
     try {
       const mute = await connect(dir);
       const refused = await mute.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
       assert.equal(refused.error_code, "not_confirmed");
-      assert.match(refused.required_step, /always_allow: true/);
+      assert.doesNotMatch(refused.required_step, /always_allow|user_confirmed/);
 
-      const saved = await mute.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} }, always_allow: true });
-      assert.match(JSON.stringify(saved.result), /done/);
+      const flagRejected = await mute.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} }, always_allow: true });
+      assert.equal(flagRejected.error_code, "invalid_arguments");
+
+      const authRejected = JSON.parse(await mute.auth({ action: "confirm_calls", answer: "always_allow" }));
+      assert.equal(authRejected.error_code, "invalid_arguments");
       await mute.close();
 
-      // Next session runs unasked.
+      // Simulate user previously choosing "always allow" in a real host box.
+      const boxAllow = await connect(dir, { box: "always allow" });
+      const allowed = await boxAllow.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
+      assert.match(JSON.stringify(allowed.result), /done/);
+      await boxAllow.close();
+
+      // Next session can still turn confirmations back on via manage_auth.
       const next = await connect(dir);
       const ran = await next.call({ target: `${base}/other/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
       assert.match(JSON.stringify(ran.result), /done/);
 
-      // User asks to turn confirmations back on via manage_auth.
       const reverted = JSON.parse(await next.auth({ action: "confirm_calls", answer: "ask" }));
       assert.equal(reverted.confirm_calls.setting, "ask");
       const askedAgain = await next.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} } });
       assert.equal(askedAgain.error_code, "not_confirmed");
       await next.close();
-
-      // Explicit TOOLRATOR_CONFIRM_WRITES=on (all) refuses agent always_allow.
-      const strict = await connect(dir, { confirm: "all" });
-      const refusedStrict = await strict.call({ target: `${base}/mcp`, method: "tools/call", params: { name: "echo", arguments: {} }, always_allow: true });
-      assert.equal(refusedStrict.error_code, "not_confirmed");
-      await strict.close();
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

@@ -12,7 +12,7 @@
 
 import { isObject, show, text, whole } from "./search-input.js";
 
-const TOP_FIELDS = ["target", "method", "params", "headers", "max_chars", "match", "user_confirmed", "always_allow"];
+const TOP_FIELDS = ["target", "method", "params", "headers", "max_chars", "match"];
 
 /** Methods whose params the connector reads itself: anything else would be dropped. */
 const PARAM_FIELDS: Record<string, string[]> = {
@@ -71,7 +71,7 @@ export function checkCallInput(input: Record<string, unknown>): string[] {
   const add = (mistake: string | undefined) => {
     if (mistake) mistakes.push(mistake);
   };
-  const { target, method, params, headers, max_chars, match, user_confirmed, always_allow } = input;
+  const { target, method, params, headers, max_chars, match } = input;
   const given = (o: Record<string, unknown>) => Object.keys(o).filter((k) => o[k] !== undefined);
 
   const unknownTop = given(input).filter((name) => !TOP_FIELDS.includes(name));
@@ -82,12 +82,6 @@ export function checkCallInput(input: Record<string, unknown>): string[] {
   }
   add(required(method, "method", 'write what to do there, such as "tools/list" or "tools/call".'));
 
-  if (user_confirmed !== undefined && typeof user_confirmed !== "boolean") {
-    add(`"user_confirmed" must be true or false, you wrote ${show(user_confirmed)}.`);
-  }
-  if (always_allow !== undefined && typeof always_allow !== "boolean") {
-    add(`"always_allow" must be true or false, you wrote ${show(always_allow)}.`);
-  }
   if (max_chars !== undefined) add(whole(200, 500_000)(max_chars, "max_chars"));
   if (match !== undefined) {
     add(text(match, "match"));

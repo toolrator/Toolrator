@@ -28,6 +28,7 @@ import {
   type UsageEvidence,
   type ValidEvent,
 } from "../usage.js";
+import type { CatalogOverviewStats, SiteToolStats } from "./tool-stats.js";
 
 export type SiteSource = "registry" | "manual" | "discovery" | "external";
 export type SiteStatus = "active" | "inactive" | "draft";
@@ -342,6 +343,40 @@ CREATE TABLE IF NOT EXISTS tool_usage_daily (
 );
 
 CREATE INDEX IF NOT EXISTS idx_tool_usage_daily_mcp_day ON tool_usage_daily(mcp_name, day);
+
+CREATE TABLE IF NOT EXISTS tool_stats_by_site (
+  site_name TEXT PRIMARY KEY,
+  tools_total INTEGER NOT NULL DEFAULT 0,
+  hint_read_only INTEGER NOT NULL DEFAULT 0,
+  hint_write INTEGER NOT NULL DEFAULT 0,
+  hint_destructive INTEGER NOT NULL DEFAULT 0,
+  hint_idempotent INTEGER NOT NULL DEFAULT 0,
+  hint_open_world INTEGER NOT NULL DEFAULT 0,
+  hint_unannotated INTEGER NOT NULL DEFAULT 0,
+  cost_free INTEGER NOT NULL DEFAULT 0,
+  cost_partly_paid INTEGER NOT NULL DEFAULT 0,
+  cost_paid INTEGER NOT NULL DEFAULT 0,
+  cost_unknown INTEGER NOT NULL DEFAULT 0,
+  cost_src_desc INTEGER NOT NULL DEFAULT 0,
+  cost_src_model INTEGER NOT NULL DEFAULT 0,
+  cost_src_checked INTEGER NOT NULL DEFAULT 0,
+  login_none INTEGER NOT NULL DEFAULT 0,
+  login_oauth INTEGER NOT NULL DEFAULT 0,
+  login_api_key INTEGER NOT NULL DEFAULT 0,
+  login_required INTEGER NOT NULL DEFAULT 0,
+  login_unknown INTEGER NOT NULL DEFAULT 0,
+  login_src_desc INTEGER NOT NULL DEFAULT 0,
+  login_src_schema INTEGER NOT NULL DEFAULT 0,
+  login_src_probe INTEGER NOT NULL DEFAULT 0,
+  login_src_model INTEGER NOT NULL DEFAULT 0,
+  login_src_checked INTEGER NOT NULL DEFAULT 0,
+  unlabeled_any INTEGER NOT NULL DEFAULT 0,
+  unlabeled_both INTEGER NOT NULL DEFAULT 0,
+  open_for_model INTEGER NOT NULL DEFAULT 0,
+  decided_by_model INTEGER NOT NULL DEFAULT 0,
+  unreadable_for_model INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
 `;
 
 function parseJson<T>(raw: unknown, fallback: T): T {
@@ -406,6 +441,7 @@ function rowToSite(row: Record<string, unknown>): CatalogSite {
 export class CatalogStore {
   private readonly db: DatabaseSync;
   private closed = false;
+  private statsCache: { value: CatalogOverviewStats; expiresAt: number } | null = null;
   public readonly dbPath: string;
 
   constructor(dbPath: string = ":memory:") {
@@ -720,6 +756,8 @@ export class CatalogStore {
 
   deleteSite(name: string): boolean {
     const res = this.db.prepare("DELETE FROM sites WHERE name = ?").run(name);
+    this.db.prepare("DELETE FROM tool_stats_by_site WHERE site_name = ?").run(name.toLowerCase());
+    this.statsCache = null;
     return Number(res.changes) > 0;
   }
 
@@ -1141,6 +1179,31 @@ export class CatalogStore {
         )
         .run(newName, oldName);
       this.db.prepare("DELETE FROM tool_usage_daily WHERE mcp_name = ?").run(oldName);
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO tool_stats_by_site (
+             site_name, tools_total,
+             hint_read_only, hint_write, hint_destructive, hint_idempotent, hint_open_world, hint_unannotated,
+             cost_free, cost_partly_paid, cost_paid, cost_unknown,
+             cost_src_desc, cost_src_model, cost_src_checked,
+             login_none, login_oauth, login_api_key, login_required, login_unknown,
+             login_src_desc, login_src_schema, login_src_probe, login_src_model, login_src_checked,
+             unlabeled_any, unlabeled_both, open_for_model, decided_by_model, unreadable_for_model,
+             updated_at
+           )
+           SELECT ?, tools_total,
+                  hint_read_only, hint_write, hint_destructive, hint_idempotent, hint_open_world, hint_unannotated,
+                  cost_free, cost_partly_paid, cost_paid, cost_unknown,
+                  cost_src_desc, cost_src_model, cost_src_checked,
+                  login_none, login_oauth, login_api_key, login_required, login_unknown,
+                  login_src_desc, login_src_schema, login_src_probe, login_src_model, login_src_checked,
+                  unlabeled_any, unlabeled_both, open_for_model, decided_by_model, unreadable_for_model,
+                  updated_at
+           FROM tool_stats_by_site
+           WHERE site_name = ?`,
+        )
+        .run(newName.toLowerCase(), oldName.toLowerCase());
+      this.db.prepare("DELETE FROM tool_stats_by_site WHERE site_name = ?").run(oldName.toLowerCase());
       this.db
         .prepare("UPDATE name_forwards SET new_name = ? WHERE new_name = ?")
         .run(newName, oldName);
@@ -1734,5 +1797,472 @@ export class CatalogStore {
     }
 
     return out;
+  }
+
+  // ── Incremental per-site tool statistics & catalog overview ──────────────
+
+  upsertToolStatsBatch(rows: SiteToolStats[]): void {
+    if (rows.length === 0) return;
+    const stmt = this.db.prepare(
+      `INSERT INTO tool_stats_by_site (
+         site_name, tools_total,
+         hint_read_only, hint_write, hint_destructive, hint_idempotent, hint_open_world, hint_unannotated,
+         cost_free, cost_partly_paid, cost_paid, cost_unknown,
+         cost_src_desc, cost_src_model, cost_src_checked,
+         login_none, login_oauth, login_api_key, login_required, login_unknown,
+         login_src_desc, login_src_schema, login_src_probe, login_src_model, login_src_checked,
+         unlabeled_any, unlabeled_both, open_for_model, decided_by_model, unreadable_for_model,
+         updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(site_name) DO UPDATE SET
+         tools_total = excluded.tools_total,
+         hint_read_only = excluded.hint_read_only,
+         hint_write = excluded.hint_write,
+         hint_destructive = excluded.hint_destructive,
+         hint_idempotent = excluded.hint_idempotent,
+         hint_open_world = excluded.hint_open_world,
+         hint_unannotated = excluded.hint_unannotated,
+         cost_free = excluded.cost_free,
+         cost_partly_paid = excluded.cost_partly_paid,
+         cost_paid = excluded.cost_paid,
+         cost_unknown = excluded.cost_unknown,
+         cost_src_desc = excluded.cost_src_desc,
+         cost_src_model = excluded.cost_src_model,
+         cost_src_checked = excluded.cost_src_checked,
+         login_none = excluded.login_none,
+         login_oauth = excluded.login_oauth,
+         login_api_key = excluded.login_api_key,
+         login_required = excluded.login_required,
+         login_unknown = excluded.login_unknown,
+         login_src_desc = excluded.login_src_desc,
+         login_src_schema = excluded.login_src_schema,
+         login_src_probe = excluded.login_src_probe,
+         login_src_model = excluded.login_src_model,
+         login_src_checked = excluded.login_src_checked,
+         unlabeled_any = excluded.unlabeled_any,
+         unlabeled_both = excluded.unlabeled_both,
+         open_for_model = excluded.open_for_model,
+         decided_by_model = excluded.decided_by_model,
+         unreadable_for_model = excluded.unreadable_for_model,
+         updated_at = excluded.updated_at`,
+    );
+    this.db.exec("BEGIN");
+    try {
+      for (const r of rows) {
+        stmt.run(
+          r.siteName.toLowerCase(),
+          r.toolsTotal,
+          r.hintReadOnly,
+          r.hintWrite,
+          r.hintDestructive,
+          r.hintIdempotent,
+          r.hintOpenWorld,
+          r.hintUnannotated,
+          r.costFree,
+          r.costPartlyPaid,
+          r.costPaid,
+          r.costUnknown,
+          r.costSrcDesc,
+          r.costSrcModel,
+          r.costSrcChecked,
+          r.loginNone,
+          r.loginOauth,
+          r.loginApiKey,
+          r.loginRequired,
+          r.loginUnknown,
+          r.loginSrcDesc,
+          r.loginSrcSchema,
+          r.loginSrcProbe,
+          r.loginSrcModel,
+          r.loginSrcChecked,
+          r.unlabeledAny,
+          r.unlabeledBoth,
+          r.openForModel,
+          r.decidedByModel,
+          r.unreadableForModel,
+          r.updatedAt,
+        );
+      }
+      this.db.exec("COMMIT");
+      this.statsCache = null;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  deleteToolStats(siteName: string): void {
+    this.db.prepare("DELETE FROM tool_stats_by_site WHERE site_name = ?").run(siteName.toLowerCase());
+    this.statsCache = null;
+  }
+
+  /**
+   * Read the cached catalog overview directly from SQLite rollup tables
+   * (zero Meilisearch scan). Split into `ecosystem` (safe to expose publicly
+   * later) and `internal` (admin-only feedback/popularity counts).
+   */
+  getCatalogStats(options: { bypassCache?: boolean; cacheMs?: number } = {}): CatalogOverviewStats {
+    const now = Date.now();
+    const cacheMs = options.cacheMs ?? 60_000;
+    if (!options.bypassCache && this.statsCache && now < this.statsCache.expiresAt) {
+      return this.statsCache.value;
+    }
+
+    const sRow = this.db
+      .prepare(
+        `SELECT
+           SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active,
+           SUM(CASE WHEN status != 'active' THEN 1 ELSE 0 END) AS inactive,
+           SUM(CASE WHEN status = 'active' AND health_status = 'healthy' THEN 1 ELSE 0 END) AS healthy,
+           SUM(CASE WHEN status = 'active' AND health_status = 'unhealthy' THEN 1 ELSE 0 END) AS unhealthy,
+           SUM(CASE WHEN status = 'active' AND health_status = 'empty' THEN 1 ELSE 0 END) AS empty,
+           SUM(CASE WHEN status = 'active' AND health_status = 'needs_address' THEN 1 ELSE 0 END) AS needs_address,
+           SUM(CASE WHEN status = 'active' AND health_status NOT IN ('healthy', 'unhealthy', 'empty', 'needs_address') THEN 1 ELSE 0 END) AS unknown_health,
+           SUM(CASE WHEN status = 'active' AND COALESCE(auth_detected_level, auth_level, 'unknown') IN ('open', 'none') THEN 1 ELSE 0 END) AS auth_open,
+           SUM(CASE WHEN status = 'active' AND COALESCE(auth_detected_level, auth_level, 'unknown') = 'partial' THEN 1 ELSE 0 END) AS auth_partial,
+           SUM(CASE WHEN status = 'active' AND COALESCE(auth_detected_level, auth_level, 'unknown') = 'required' THEN 1 ELSE 0 END) AS auth_required,
+           SUM(CASE WHEN status = 'active' AND COALESCE(auth_detected_level, auth_level, 'unknown') NOT IN ('open', 'none', 'partial', 'required') THEN 1 ELSE 0 END) AS auth_unknown,
+           SUM(CASE WHEN status = 'active' AND tools_crawl_status IN ('ok', 'listed') THEN 1 ELSE 0 END) AS tools_crawl_listed,
+           SUM(CASE WHEN status = 'active' AND tools_crawl_status = 'auth_required' THEN 1 ELSE 0 END) AS tools_crawl_auth_required,
+           SUM(CASE WHEN status = 'active' AND tools_crawl_status = 'payment_required' THEN 1 ELSE 0 END) AS tools_crawl_payment_required
+         FROM sites`,
+      )
+      .get() as Record<string, number | null>;
+
+    const tRow = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS indexed_sites,
+           COALESCE(SUM(t.tools_total), 0) AS total,
+           MAX(t.updated_at) AS updated_at,
+           COALESCE(SUM(t.hint_read_only), 0) AS hint_read_only,
+           COALESCE(SUM(t.hint_write), 0) AS hint_write,
+           COALESCE(SUM(t.hint_destructive), 0) AS hint_destructive,
+           COALESCE(SUM(t.hint_idempotent), 0) AS hint_idempotent,
+           COALESCE(SUM(t.hint_open_world), 0) AS hint_open_world,
+           COALESCE(SUM(t.hint_unannotated), 0) AS hint_unannotated,
+           COALESCE(SUM(t.cost_free), 0) AS cost_free,
+           COALESCE(SUM(t.cost_partly_paid), 0) AS cost_partly_paid,
+           COALESCE(SUM(t.cost_paid), 0) AS cost_paid,
+           COALESCE(SUM(t.cost_unknown), 0) AS cost_unknown,
+           COALESCE(SUM(t.cost_src_desc), 0) AS cost_src_desc,
+           COALESCE(SUM(t.cost_src_model), 0) AS cost_src_model,
+           COALESCE(SUM(t.cost_src_checked), 0) AS cost_src_checked,
+           COALESCE(SUM(t.login_none), 0) AS login_none,
+           COALESCE(SUM(t.login_oauth), 0) AS login_oauth,
+           COALESCE(SUM(t.login_api_key), 0) AS login_api_key,
+           COALESCE(SUM(t.login_required), 0) AS login_required,
+           COALESCE(SUM(t.login_unknown), 0) AS login_unknown,
+           COALESCE(SUM(t.login_src_desc), 0) AS login_src_desc,
+           COALESCE(SUM(t.login_src_schema), 0) AS login_src_schema,
+           COALESCE(SUM(t.login_src_probe), 0) AS login_src_probe,
+           COALESCE(SUM(t.login_src_model), 0) AS login_src_model,
+           COALESCE(SUM(t.login_src_checked), 0) AS login_src_checked,
+           COALESCE(SUM(t.unlabeled_any), 0) AS unlabeled_any,
+           COALESCE(SUM(t.unlabeled_both), 0) AS unlabeled_both,
+           COALESCE(SUM(t.open_for_model), 0) AS open_for_model,
+           COALESCE(SUM(t.decided_by_model), 0) AS decided_by_model,
+           COALESCE(SUM(t.unreadable_for_model), 0) AS unreadable_for_model
+         FROM tool_stats_by_site t
+         JOIN sites s ON lower(s.name) = t.site_name
+         WHERE s.status = 'active'`,
+      )
+      .get() as Record<string, number | string | null>;
+
+    const fbAll = this.db
+      .prepare(
+        `SELECT COUNT(*) AS rows, COUNT(DISTINCT day) AS days, MAX(day) AS latest_day
+         FROM tool_usage_daily`,
+      )
+      .get() as { rows: number; days: number; latest_day: string | null };
+
+    const fb30 = this.db
+      .prepare(
+        `SELECT
+           COUNT(DISTINCT install_hash) AS installs,
+           COUNT(DISTINCT mcp_name) AS servers,
+           COUNT(DISTINCT mcp_name || '|' || tool) AS tools,
+           COALESCE(SUM(ok), 0) AS ok,
+           COALESCE(SUM(empty), 0) AS empty,
+           COALESCE(SUM(auth_wall), 0) AS auth_required,
+           COALESCE(SUM(payment_wall), 0) AS payment_required,
+           COALESCE(SUM(agent_error), 0) AS invalid_arguments,
+           COALESCE(SUM(unreachable), 0) AS unreachable,
+           COALESCE(SUM(server_error), 0) AS server_error,
+           COALESCE(SUM(anon_ok), 0) AS anon_ok,
+           COALESCE(SUM(anon_pay), 0) AS anon_pay,
+           COALESCE(SUM(cred_pay), 0) AS cred_pay,
+           COALESCE(SUM(auth_oauth), 0) AS auth_oauth,
+           COALESCE(SUM(auth_api_key), 0) AS auth_api_key
+         FROM tool_usage_daily
+         WHERE day >= date('now', '-30 days')`,
+      )
+      .get() as Record<string, number | null>;
+
+    const popAgg = this.db
+      .prepare(
+        `SELECT
+           SUM(CASE WHEN popularity > 0 THEN 1 ELSE 0 END) AS with_pop,
+           COALESCE(SUM(popularity), 0) AS total_score
+         FROM sites
+         WHERE status = 'active'`,
+      )
+      .get() as { with_pop: number | null; total_score: number | null };
+
+    const topSites = this.db
+      .prepare(
+        `SELECT name, display_name, popularity, base_url
+         FROM sites
+         WHERE status = 'active' AND popularity > 0
+         ORDER BY popularity DESC, name ASC
+         LIMIT 10`,
+      )
+      .all() as Array<{ name: string; display_name: string; popularity: number; base_url: string }>;
+
+    const protoRow = this.db
+      .prepare(
+        `SELECT
+           SUM(CASE WHEN protocol_version = '2026-07-28' THEN 1 ELSE 0 END) AS v2026,
+           SUM(CASE WHEN protocol_version = '2025-11-25' THEN 1 ELSE 0 END) AS v2025,
+           SUM(CASE WHEN protocol_version IS NOT NULL AND protocol_version NOT IN ('2026-07-28', '2025-11-25') THEN 1 ELSE 0 END) AS other,
+           SUM(CASE WHEN protocol_version IS NULL OR protocol_version = '' THEN 1 ELSE 0 END) AS unknown
+         FROM sites
+         WHERE status = 'active'`,
+      )
+      .get() as Record<string, number | null>;
+
+    const discRow = this.db
+      .prepare(`SELECT COUNT(*) AS domains, COALESCE(SUM(resolve_count), 0) AS resolves FROM domain_discoveries`)
+      .get() as { domains: number | null; resolves: number | null };
+
+    const authUnkRow = this.db
+      .prepare(
+        `SELECT
+           SUM(CASE WHEN health_status = 'unhealthy' THEN 1 ELSE 0 END) AS unhealthy,
+           SUM(CASE WHEN health_status = 'needs_address' THEN 1 ELSE 0 END) AS needs_address,
+           SUM(CASE WHEN health_status NOT IN ('unhealthy', 'needs_address') THEN 1 ELSE 0 END) AS other
+         FROM sites
+         WHERE status = 'active'
+           AND COALESCE(auth_detected_level, auth_level, 'unknown') NOT IN ('open', 'none', 'partial', 'required')`,
+      )
+      .get() as Record<string, number | null>;
+
+    const protoUnkRow = this.db
+      .prepare(
+        `SELECT
+           SUM(CASE WHEN health_status = 'unhealthy' THEN 1 ELSE 0 END) AS unhealthy,
+           SUM(CASE WHEN health_status = 'needs_address' THEN 1 ELSE 0 END) AS needs_address,
+           SUM(CASE WHEN health_status NOT IN ('unhealthy', 'needs_address') THEN 1 ELSE 0 END) AS healthy_no_version
+         FROM sites
+         WHERE status = 'active'
+           AND (protocol_version IS NULL OR protocol_version = '')`,
+      )
+      .get() as Record<string, number | null>;
+
+    const costReasonRow = this.db
+      .prepare(
+        `WITH categorized AS (
+           SELECT
+             t.cost_unknown AS unk,
+             CASE
+               WHEN s.health_status IN ('unhealthy', 'needs_address') OR s.tools_crawl_status = 'failed' THEN 'down'
+               WHEN s.auth_detected_level = 'required' OR s.tools_crawl_status = 'auth_required' THEN 'login_wall'
+               WHEN s.auth_detected_level = 'partial' THEN 'partial'
+               ELSE 'open'
+             END AS reason
+           FROM tool_stats_by_site t
+           JOIN sites s ON lower(s.name) = t.site_name
+           WHERE s.status = 'active' AND t.cost_unknown > 0
+         )
+         SELECT
+           SUM(CASE WHEN reason = 'down' THEN 1 ELSE 0 END) AS down_sites,
+           COALESCE(SUM(CASE WHEN reason = 'down' THEN unk ELSE 0 END), 0) AS down_tools,
+           SUM(CASE WHEN reason = 'login_wall' THEN 1 ELSE 0 END) AS login_wall_sites,
+           COALESCE(SUM(CASE WHEN reason = 'login_wall' THEN unk ELSE 0 END), 0) AS login_wall_tools,
+           SUM(CASE WHEN reason = 'partial' THEN 1 ELSE 0 END) AS partial_sites,
+           COALESCE(SUM(CASE WHEN reason = 'partial' THEN unk ELSE 0 END), 0) AS partial_tools,
+           SUM(CASE WHEN reason = 'open' THEN 1 ELSE 0 END) AS open_sites,
+           COALESCE(SUM(CASE WHEN reason = 'open' THEN unk ELSE 0 END), 0) AS open_tools
+         FROM categorized`,
+      )
+      .get() as Record<string, number | null>;
+
+    const loginReasonRow = this.db
+      .prepare(
+        `WITH categorized AS (
+           SELECT
+             t.login_unknown AS unk,
+             CASE
+               WHEN s.health_status IN ('unhealthy', 'needs_address') OR s.tools_crawl_status = 'failed' THEN 'down'
+               WHEN s.auth_detected_level = 'partial' THEN 'partial'
+               ELSE 'other'
+             END AS reason
+           FROM tool_stats_by_site t
+           JOIN sites s ON lower(s.name) = t.site_name
+           WHERE s.status = 'active' AND t.login_unknown > 0
+         )
+         SELECT
+           SUM(CASE WHEN reason = 'down' THEN 1 ELSE 0 END) AS down_sites,
+           COALESCE(SUM(CASE WHEN reason = 'down' THEN unk ELSE 0 END), 0) AS down_tools,
+           SUM(CASE WHEN reason = 'partial' THEN 1 ELSE 0 END) AS partial_sites,
+           COALESCE(SUM(CASE WHEN reason = 'partial' THEN unk ELSE 0 END), 0) AS partial_tools,
+           SUM(CASE WHEN reason = 'other' THEN 1 ELSE 0 END) AS other_sites,
+           COALESCE(SUM(CASE WHEN reason = 'other' THEN unk ELSE 0 END), 0) AS other_tools
+         FROM categorized`,
+      )
+      .get() as Record<string, number | null>;
+
+    const active = Number(sRow.active) || 0;
+    const indexedSites = Number(tRow.indexed_sites) || 0;
+
+    const value: CatalogOverviewStats = {
+      generatedAt: new Date(now).toISOString(),
+      ecosystem: {
+        servers: {
+          active,
+          inactive: Number(sRow.inactive) || 0,
+          healthy: Number(sRow.healthy) || 0,
+          unhealthy: Number(sRow.unhealthy) || 0,
+          empty: Number(sRow.empty) || 0,
+          needsAddress: Number(sRow.needs_address) || 0,
+          unknownHealth: Number(sRow.unknown_health) || 0,
+          authOpen: Number(sRow.auth_open) || 0,
+          authPartial: Number(sRow.auth_partial) || 0,
+          authRequired: Number(sRow.auth_required) || 0,
+          authUnknown: Number(sRow.auth_unknown) || 0,
+          toolsCrawlListed: Number(sRow.tools_crawl_listed) || 0,
+          toolsCrawlAuthRequired: Number(sRow.tools_crawl_auth_required) || 0,
+          toolsCrawlPaymentRequired: Number(sRow.tools_crawl_payment_required) || 0,
+          protocols: {
+            v2026: Number(protoRow.v2026) || 0,
+            v2025: Number(protoRow.v2025) || 0,
+            other: Number(protoRow.other) || 0,
+            unknown: Number(protoRow.unknown) || 0,
+          },
+          discoveries: {
+            domains: Number(discRow.domains) || 0,
+            resolves: Number(discRow.resolves) || 0,
+          },
+        },
+        unknownReasons: {
+          siteAuth: {
+            unhealthy: Number(authUnkRow.unhealthy) || 0,
+            needsAddress: Number(authUnkRow.needs_address) || 0,
+            other: Number(authUnkRow.other) || 0,
+          },
+          protocol: {
+            unhealthy: Number(protoUnkRow.unhealthy) || 0,
+            needsAddress: Number(protoUnkRow.needs_address) || 0,
+            healthyNoVersion: Number(protoUnkRow.healthy_no_version) || 0,
+          },
+          cost: {
+            downSites: Number(costReasonRow.down_sites) || 0,
+            downToolCount: Number(costReasonRow.down_tools) || 0,
+            loginWallSites: Number(costReasonRow.login_wall_sites) || 0,
+            loginWallTools: Number(costReasonRow.login_wall_tools) || 0,
+            partialSites: Number(costReasonRow.partial_sites) || 0,
+            partialTools: Number(costReasonRow.partial_tools) || 0,
+            openSites: Number(costReasonRow.open_sites) || 0,
+            openTools: Number(costReasonRow.open_tools) || 0,
+          },
+          login: {
+            downSites: Number(loginReasonRow.down_sites) || 0,
+            downToolCount: Number(loginReasonRow.down_tools) || 0,
+            partialSites: Number(loginReasonRow.partial_sites) || 0,
+            partialTools: Number(loginReasonRow.partial_tools) || 0,
+            otherSites: Number(loginReasonRow.other_sites) || 0,
+            otherTools: Number(loginReasonRow.other_tools) || 0,
+          },
+        },
+        tools: {
+          indexedSites,
+          total: Number(tRow.total) || 0,
+          coveragePct: active > 0 ? Math.min(100, Math.round((indexedSites / active) * 1000) / 10) : 0,
+          statsUpdatedAt: typeof tRow.updated_at === "string" ? tRow.updated_at : null,
+          hints: {
+            readOnly: Number(tRow.hint_read_only) || 0,
+            write: Number(tRow.hint_write) || 0,
+            destructive: Number(tRow.hint_destructive) || 0,
+            idempotent: Number(tRow.hint_idempotent) || 0,
+            openWorld: Number(tRow.hint_open_world) || 0,
+            unannotated: Number(tRow.hint_unannotated) || 0,
+          },
+          cost: {
+            free: Number(tRow.cost_free) || 0,
+            partlyPaid: Number(tRow.cost_partly_paid) || 0,
+            paid: Number(tRow.cost_paid) || 0,
+            unknown: Number(tRow.cost_unknown) || 0,
+          },
+          costSources: {
+            description: Number(tRow.cost_src_desc) || 0,
+            decisionModel: Number(tRow.cost_src_model) || 0,
+            checkedCall: Number(tRow.cost_src_checked) || 0,
+          },
+          login: {
+            none: Number(tRow.login_none) || 0,
+            oauth: Number(tRow.login_oauth) || 0,
+            apiKey: Number(tRow.login_api_key) || 0,
+            required: Number(tRow.login_required) || 0,
+            unknown: Number(tRow.login_unknown) || 0,
+          },
+          loginSources: {
+            description: Number(tRow.login_src_desc) || 0,
+            inputSchema: Number(tRow.login_src_schema) || 0,
+            serverProbe: Number(tRow.login_src_probe) || 0,
+            decisionModel: Number(tRow.login_src_model) || 0,
+            checkedCall: Number(tRow.login_src_checked) || 0,
+          },
+          backlog: {
+            unlabeledAny: Number(tRow.unlabeled_any) || 0,
+            unlabeledBoth: Number(tRow.unlabeled_both) || 0,
+            openForModel: Number(tRow.open_for_model) || 0,
+            decidedByModel: Number(tRow.decided_by_model) || 0,
+            unreadableForModel: Number(tRow.unreadable_for_model) || 0,
+          },
+        },
+      },
+      internal: {
+        feedback: {
+          allTimeRows: Number(fbAll.rows) || 0,
+          daysTracked: Number(fbAll.days) || 0,
+          latestDay: fbAll.latest_day ?? null,
+          last30d: {
+            installs: Number(fb30.installs) || 0,
+            servers: Number(fb30.servers) || 0,
+            tools: Number(fb30.tools) || 0,
+            outcomes: {
+              ok: Number(fb30.ok) || 0,
+              empty: Number(fb30.empty) || 0,
+              authRequired: Number(fb30.auth_required) || 0,
+              paymentRequired: Number(fb30.payment_required) || 0,
+              invalidArguments: Number(fb30.invalid_arguments) || 0,
+              toolNotFound: 0,
+              unreachable: Number(fb30.unreachable) || 0,
+              serverError: Number(fb30.server_error) || 0,
+            },
+            details: {
+              anonOk: Number(fb30.anon_ok) || 0,
+              anonPay: Number(fb30.anon_pay) || 0,
+              credPay: Number(fb30.cred_pay) || 0,
+              authOauth: Number(fb30.auth_oauth) || 0,
+              authApiKey: Number(fb30.auth_api_key) || 0,
+            },
+          },
+        },
+        popularity: {
+          sitesWithPopularity: Number(popAgg.with_pop) || 0,
+          totalScore: Number(popAgg.total_score) || 0,
+          topSites: topSites.map((r) => ({
+            name: r.name,
+            displayName: r.display_name,
+            popularity: Number(r.popularity) || 0,
+            baseUrl: r.base_url,
+          })),
+        },
+      },
+    };
+
+    this.statsCache = { value, expiresAt: now + cacheMs };
+    return value;
   }
 }

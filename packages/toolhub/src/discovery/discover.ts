@@ -14,7 +14,7 @@ import {
   type ParsedUcpProfile,
 } from "./parse.js";
 
-export type DiscoverySource = "ai-catalog" | "server-card-well-known" | "ucp";
+export type DiscoverySource = "ard" | "ai-catalog" | "server-card-well-known" | "ucp";
 export type Fetcher = (url: string, init?: RequestInit) => Promise<Response>;
 
 export interface DiscoveredEndpoint {
@@ -36,7 +36,7 @@ export interface DiscoveredEndpoint {
 }
 
 export interface DiscoveryCheck {
-  source: DiscoverySource | "ai-catalog-entry";
+  source: DiscoverySource | "ard-entry" | "ai-catalog-entry";
   url: string;
   outcome: "found" | "not_found" | "invalid" | "error";
   detail?: string;
@@ -224,11 +224,13 @@ async function probeHost(
   maxCards: number,
 ): Promise<HostProbe> {
   const base = `https://${host}`;
+  const ardUrl = `${base}/.well-known/ard.json`;
   const catalogUrl = `${base}/.well-known/ai-catalog.json`;
   const legacyCardUrl = `${base}/.well-known/mcp/server-card.json`;
   const ucpUrl = `${base}/.well-known/ucp`;
 
-  const [catalogDoc, legacyDoc, ucpDoc] = await Promise.all([
+  const [ardDoc, catalogDoc, legacyDoc, ucpDoc] = await Promise.all([
+    fetchDoc(fetcher, ardUrl, "application/json", timeoutMs),
     fetchDoc(fetcher, catalogUrl, "application/ai-catalog+json, application/json;q=0.8", timeoutMs),
     fetchDoc(fetcher, legacyCardUrl, `${MCP_SERVER_CARD_TYPE}, application/json;q=0.8`, timeoutMs),
     fetchDoc(fetcher, ucpUrl, "application/json", timeoutMs),
@@ -237,81 +239,104 @@ async function probeHost(
   const checks: DiscoveryCheck[] = [];
   const endpoints: DiscoveredEndpoint[] = [];
   const otherArtifacts: OtherArtifact[] = [];
+  const seenArtifacts = new Set<string>();
   let ucp: ParsedUcpProfile | null = null;
   const redirectHosts = new Set<string>();
-  for (const d of [catalogDoc, legacyDoc, ucpDoc]) {
+  for (const d of [ardDoc, catalogDoc, legacyDoc, ucpDoc]) {
     if (d.redirectHost !== undefined) redirectHosts.add(d.redirectHost);
   }
   let anyDocument = false;
 
-  if (catalogDoc.outcome === "found") {
-    const catalog = parseAiCatalog(catalogDoc.json);
+  const processCatalogDoc = async (
+    doc: DocResult,
+    docUrl: string,
+    source: "ard" | "ai-catalog",
+    entrySource: "ard-entry" | "ai-catalog-entry",
+  ): Promise<void> => {
+    if (doc.outcome !== "found") {
+      checks.push({ source, url: docUrl, outcome: doc.outcome, detail: doc.detail });
+      return;
+    }
+    const catalog = parseAiCatalog(doc.json);
     if (!catalog) {
-      checks.push({ source: "ai-catalog", url: catalogUrl, outcome: "invalid", detail: "no entries array" });
-    } else {
-      anyDocument = true;
-      checks.push({
-        source: "ai-catalog",
-        url: catalogUrl,
-        outcome: "found",
-        detail: `${catalog.entries.length} entries`,
-      });
-      const cardEntries = catalog.entries.filter((e) => e.type === MCP_SERVER_CARD_TYPE);
-      for (const e of catalog.entries) {
-        if (e.type !== MCP_SERVER_CARD_TYPE) {
+      checks.push({ source, url: docUrl, outcome: "invalid", detail: "no entries array" });
+      return;
+    }
+    anyDocument = true;
+    checks.push({
+      source,
+      url: docUrl,
+      outcome: "found",
+      detail: `${catalog.entries.length} entries`,
+    });
+    const cardEntries = catalog.entries.filter((e) => e.type === MCP_SERVER_CARD_TYPE);
+    for (const e of catalog.entries) {
+      if (e.type !== MCP_SERVER_CARD_TYPE) {
+        const key = `${e.type}|${e.url ?? ""}|${e.identifier ?? ""}`;
+        if (!seenArtifacts.has(key)) {
+          seenArtifacts.add(key);
           otherArtifacts.push({ identifier: e.identifier, type: e.type, url: e.url });
         }
       }
-      const slice = cardEntries.slice(0, maxCards);
-      const cardResults = await Promise.all(
-        slice.map(async (entry) => {
-          if (entry.data) {
-            return { entry, doc: { outcome: "found" as const, json: entry.data }, declaredBy: catalogUrl };
-          }
-          if (!entry.url) {
-            return {
-              entry,
-              doc: { outcome: "invalid" as const, detail: "entry has neither url nor data" },
-              declaredBy: catalogUrl,
-            };
-          }
-          const doc = await fetchDoc(
-            fetcher,
-            entry.url,
-            `${MCP_SERVER_CARD_TYPE}, application/json;q=0.8`,
-            timeoutMs,
-          );
-          return { entry, doc, declaredBy: entry.url };
-        }),
-      );
-      for (const { entry, doc, declaredBy } of cardResults) {
-        const where = entry.url ?? catalogUrl;
-        if (doc.outcome !== "found") {
-          checks.push({ source: "ai-catalog-entry", url: where, outcome: doc.outcome, detail: doc.detail });
-          continue;
-        }
-        const card = parseServerCard(doc.json);
-        if (!card || card.remotes.length === 0) {
-          checks.push({
-            source: "ai-catalog-entry",
-            url: where,
-            outcome: "invalid",
-            detail: card ? "card has no usable https remotes" : "not a Server Card",
-          });
-          continue;
-        }
-        checks.push({
-          source: "ai-catalog-entry",
-          url: where,
-          outcome: "found",
-          detail: `${card.remotes.length} remotes`,
-        });
-        endpoints.push(...endpointFromCard(card, "ai-catalog", declaredBy, entry));
-      }
     }
-  } else {
-    checks.push({ source: "ai-catalog", url: catalogUrl, outcome: catalogDoc.outcome, detail: catalogDoc.detail });
-  }
+    const slice = cardEntries.slice(0, maxCards);
+    const cardResults = await Promise.all(
+      slice.map(async (entry) => {
+        if (entry.data) {
+          return { entry, doc: { outcome: "found" as const, json: entry.data }, declaredBy: docUrl };
+        }
+        if (!entry.url) {
+          return {
+            entry,
+            doc: { outcome: "invalid" as const, detail: "entry has neither url nor data" },
+            declaredBy: docUrl,
+          };
+        }
+        const entryDoc = await fetchDoc(
+          fetcher,
+          entry.url,
+          `${MCP_SERVER_CARD_TYPE}, application/json;q=0.8`,
+          timeoutMs,
+        );
+        return { entry, doc: entryDoc, declaredBy: entry.url };
+      }),
+    );
+    for (const { entry, doc: entryDoc, declaredBy } of cardResults) {
+      const where = entry.url ?? docUrl;
+      if (entryDoc.outcome !== "found") {
+        checks.push({ source: entrySource, url: where, outcome: entryDoc.outcome, detail: entryDoc.detail });
+        continue;
+      }
+      const card = parseServerCard(entryDoc.json);
+      if (!card || card.remotes.length === 0) {
+        checks.push({
+          source: entrySource,
+          url: where,
+          outcome: "invalid",
+          detail: card ? "card has no usable https remotes" : "not a Server Card",
+        });
+        continue;
+      }
+      checks.push({
+        source: entrySource,
+        url: where,
+        outcome: "found",
+        detail: `${card.remotes.length} remotes`,
+      });
+      endpoints.push(...endpointFromCard(card, source, declaredBy, entry));
+    }
+    if (cardEntries.length > slice.length) {
+      checks.push({
+        source,
+        url: docUrl,
+        outcome: "found",
+        detail: `${cardEntries.length - slice.length} further Server Card entries not fetched (limit ${maxCards})`,
+      });
+    }
+  };
+
+  await processCatalogDoc(ardDoc, ardUrl, "ard", "ard-entry");
+  await processCatalogDoc(catalogDoc, catalogUrl, "ai-catalog", "ai-catalog-entry");
 
   if (legacyDoc.outcome === "found") {
     const card = parseServerCard(legacyDoc.json);

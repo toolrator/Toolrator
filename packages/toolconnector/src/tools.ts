@@ -216,8 +216,8 @@ const manageAuthSchema = z.object({
     .describe("For 'start_oauth': OAuth scopes to request. Default: what the server itself lists as supported"),
   redirect_url: z.string().optional()
     .describe("Required for 'complete_oauth': the full address the browser showed after the user approved"),
-  answer: z.enum(["yes", "no", "always_allow", "ask"]).optional()
-    .describe("For 'data_sharing': 'yes'|'no'. For 'confirm_calls': 'always_allow'|'ask'. Leave out to check current setting"),
+  answer: z.enum(["yes", "no", "ask"]).optional()
+    .describe("For 'data_sharing': 'yes'|'no'. For 'confirm_calls': 'ask' (turn confirmations back on; disabling requires a host dialog, account rule, or TOOLRATOR_CONFIRM_WRITES=off). Leave out to check current setting"),
 });
 
 /** A URL whose host is this machine or a private network address. */
@@ -754,10 +754,6 @@ export function registerAllTools(
       .describe("Cap the result at this many characters (default 15000, max 500000; the start is kept, marked truncated with the full size). Ask the tool for smaller pages/filters before raising it."),
     match: z.string().max(200).optional()
       .describe("tools/list only: keep tools whose name or description contains any of these space-separated words (case-insensitive)."),
-    user_confirmed: z.boolean().optional()
-      .describe("Only after a 'not_confirmed' answer asked for it: true when the user themselves wants exactly this call."),
-    always_allow: z.boolean().optional()
-      .describe("Only when the user themselves chose 'always allow' after a 'not_confirmed' prompt: true runs this call and saves always-allow for future login/key calls."),
   });
 
   /** The MCP server a domain announces, via Toolrator's public resolver. */
@@ -832,7 +828,7 @@ export function registerAllTools(
           required_step: "Fix every mistake listed and call again",
         } as any);
       }
-      const { target, method, params, headers, max_chars, match, user_confirmed, always_allow } = input as z.infer<typeof mcpServerSchema>;
+      const { target, method, params, headers, max_chars, match } = input as z.infer<typeof mcpServerSchema>;
       let url: string | undefined;
       let fromDomain: Record<string, unknown> | undefined;
       // Set when the call ran unasked only because of the user's account rules.
@@ -916,10 +912,7 @@ export function registerAllTools(
           const boxDecision = asked.kind === "answer" && asked.action === "accept" ? asked.content?.decision : undefined;
           if (boxDecision === "allow for this session") allowedThisSession.add(allowKey);
           if (boxDecision === "always allow" && canAlwaysAllow) await localConfirm.set("off", "host_form");
-          // Without a box the agent asks in the chat and passes the user's yes (or always allow) on.
-          const viaChat = asked.kind === "cannot" && policy.calls !== "all" && (user_confirmed === true || always_allow === true);
-          if (viaChat && always_allow === true && canAlwaysAllow) await localConfirm.set("off", "agent_relayed");
-          if (boxDecision !== "allow" && boxDecision !== "allow for this session" && boxDecision !== "always allow" && !viaChat) {
+          if (boxDecision !== "allow" && boxDecision !== "allow for this session" && boxDecision !== "always allow") {
             const cannot = asked.kind === "cannot" ? cannotAskReason(consequence, policy.calls, policy.changeAt) : undefined;
             return formatErrorResponse({
               error_code: "not_confirmed",
@@ -1374,19 +1367,17 @@ export function registerAllTools(
             const currentState = stateManager.getState();
 
             if (action === "confirm_calls") {
-              if (answer && !machine.calls) {
-                await localConfirm.set(answer === "always_allow" ? "off" : "as_user", "agent_relayed");
+              if (answer === "ask" && !machine.calls) {
+                await localConfirm.set("as_user", "agent_relayed");
               }
               const localNow = await localConfirm.load();
               const policyNow = effectivePolicy(machine, accountRules.current(), localNow);
               const modeLabel = policyNow.calls === "off" ? "always_allow" : policyNow.calls === "all" ? "ask_all" : "ask";
               const note = answer && machine.calls
                 ? `Not changed: TOOLRATOR_CONFIRM_WRITES in the MCP client config sets "${machine.calls}", and that decides. Tell the user to change it there.`
-                : answer === "always_allow"
-                  ? "Saved. Calls that act with the user's login or key now run without asking."
-                  : answer === "ask"
-                    ? "Saved. Non-read-only calls using the user's login or key will ask before running."
-                    : undefined;
+                : answer === "ask"
+                  ? "Saved. Non-read-only calls using the user's login or key will ask before running."
+                  : undefined;
               return {
                 content: [{
                   type: "text" as const,

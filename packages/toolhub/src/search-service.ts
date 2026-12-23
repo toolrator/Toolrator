@@ -85,6 +85,10 @@ export class SearchService {
     this.usageProvider = provider;
   }
 
+  setStatsSink(sink: { onSitesIndexed?: (docs: SearchDocument[]) => void; onSiteRemoved?: (mcpName: string) => void } | null): void {
+    this.indexer.setStatsSink(sink);
+  }
+
   private readonly resultCache: LRUCache<string, SearchResult>;
 
   /**
@@ -740,15 +744,59 @@ export class SearchService {
     const toolHits = sanitizedOptions.view === "summary" ? annotatedToolHits.map(slimToolHit) : annotatedToolHits;
 
     const poolBoundTotal = filtering && useToolIndex && !(serverResult.accessFiltered && !toolLevelFiltering);
-    const usedPoolCount = poolBoundTotal
+    const lexicalCount = serverResult.lexicalTotal;
+
+    // When a per-tool filter (exclude_paid, cost, login) is combined with a
+    // keyword query that has real lexical matches, count passing servers over
+    // the exact lexical match set (capped at 500) instead of the offset-sized
+    // hybrid window. That keeps `total` identical across pages and monotonic
+    // when adding server filters (e.g. exclude_unhealthy can no longer raise it).
+    let exactToolFilteredTotal: { total: number; lowerBound: boolean } | null = null;
+    if (toolLevelFiltering && useToolIndex && typeof lexicalCount === "number" && lexicalCount > 0) {
+      try {
+        const countCap = 500;
+        const countLimit = Math.min(lexicalCount, countCap);
+        const lexRes = await this.adapter.search(keywordQuery, {
+          ...sanitizedOptions,
+          vector: undefined,
+          semanticQuery: undefined,
+          offset: 0,
+          limit: countLimit,
+        });
+        const lexPassing = lexRes.hits
+          .map((hit) => this.annotated(hit))
+          .filter((hit) => passesFilters(hit, filters));
+        const lexDeduped = mergeSameEndpoint(lexPassing);
+        exactToolFilteredTotal = {
+          total: lexDeduped.hits.length,
+          lowerBound: lexicalCount > countCap,
+        };
+      } catch (err) {
+        this.logger.warn?.(`[search] exactToolFilteredTotal failed: ${err instanceof Error ? err.message : String(err)}`);
+        exactToolFilteredTotal = null;
+      }
+    }
+
+    const shownFloor = page.length > 0 ? offset + page.length : 0;
+    const zeroLexicalHybrid = useToolIndex && lexicalCount === 0 && merged.length > 0;
+    const usedPoolCount = !exactToolFilteredTotal && (
+      poolBoundTotal
       || (useToolIndex && merged.length > 0 && (
         serverResult.total === 0
-        || (serverResult.total < offset + page.length && merged.length > serverResult.total)
-      ));
-    const total = usedPoolCount
-      ? merged.length
-      : Math.max(serverResult.total, offset + page.length);
-    const totalIsLowerBound = usedPoolCount && pool.poolTruncated;
+        || lexicalCount === 0
+        || (serverResult.total < shownFloor && merged.length > serverResult.total)
+      ))
+    );
+    const total = exactToolFilteredTotal
+      ? Math.max(exactToolFilteredTotal.total, shownFloor)
+      : zeroLexicalHybrid
+        ? Math.max(merged.length, shownFloor)
+        : usedPoolCount
+          ? merged.length
+          : Math.max(serverResult.total, shownFloor);
+    const totalIsLowerBound = exactToolFilteredTotal
+      ? (exactToolFilteredTotal.lowerBound || shownFloor > exactToolFilteredTotal.total)
+      : zeroLexicalHybrid || (usedPoolCount && pool.poolTruncated);
 
     const includeFacets = sanitizedOptions.view !== "summary" || sanitizedOptions.includeFacets === true;
     const result: SearchResult = {

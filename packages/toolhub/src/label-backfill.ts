@@ -82,6 +82,8 @@ export interface BackfillOptions {
   force?: boolean;
   /** The clock for the lease (tests). */
   now?: () => number;
+  /** Called with the servers whose labels were written so incremental stats stay fresh. */
+  onServersLabeled?: (docs: SearchDocument[]) => void;
   logger?: Pick<Console, "info" | "warn">;
 }
 
@@ -362,6 +364,21 @@ export async function runLabelBackfill(store: LabelStore, labeler: ToolLabeler |
           report.serverCardsWritten += r.written;
           report.serversSkippedChanged += r.skipped;
           report.writeFailures += r.failed;
+        }
+        if (options.onServersLabeled && (toolPatches.length > 0 || cardPatches.length > 0)) {
+          try {
+            const changedNames = new Set<string>(cardPatches.map((p) => p.mcp_name.toLowerCase()));
+            for (const tp of toolPatches) {
+              const owner = docs.find((_, idx) =>
+                (byServer.get(servers[idx].mcp_name.toLowerCase()) ?? []).some((td) => td.id === tp.id),
+              );
+              if (owner) changedNames.add(owner.mcp_name.toLowerCase());
+            }
+            const changedDocs = docs.filter((d) => changedNames.has(d.mcp_name.toLowerCase()));
+            if (changedDocs.length > 0) options.onServersLabeled(changedDocs);
+          } catch (err) {
+            log.warn(`[backfill] stats update failed: ${(err as Error)?.message ?? err}`);
+          }
         }
         if (stats.stopped) { report.stopped = stats.stopped; }
       }

@@ -17,7 +17,7 @@
 // on one index do not pay twice.
 // ---------------------------------------------------------------------------
 
-import type { LabelStore } from "./adapters/types.js";
+import type { LabelStore, SearchDocument } from "./adapters/types.js";
 import { runLabelBackfill, type BackfillReport } from "./label-backfill.js";
 import { ToolLabeler, type DecisionConfig } from "./labeling/index.js";
 
@@ -63,7 +63,9 @@ export function scheduleDailyLabels(
   config: DecisionConfig,
   plan: DailyLabelPlan,
   logger: Pick<Console, "info" | "warn">,
-  run: (store: LabelStore, labeler: ToolLabeler, usd: number) => Promise<BackfillReport> = (s, l, usd) => runLabelBackfill(s, l, { maxUsd: usd, logger }),
+  run: (store: LabelStore, labeler: ToolLabeler, usd: number) => Promise<BackfillReport> = (s, l, usd) =>
+    runLabelBackfill(s, l, { maxUsd: usd, logger, onServersLabeled: options?.onServersLabeled }),
+  options?: { onServersLabeled?: (docs: SearchDocument[]) => void },
 ): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;

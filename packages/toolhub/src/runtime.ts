@@ -6,10 +6,13 @@
 // can wire a complete autonomous Toolhub instance in one call.
 // ---------------------------------------------------------------------------
 
+import type { LabelStore } from "./adapters/types.js";
 import type { SearchEngineConfig } from "./config.js";
 import type { SearchService } from "./search-service.js";
 import { CatalogStore } from "./catalog/store.js";
 import { CatalogSyncer } from "./catalog/sync-to-index.js";
+import { StatsRebuilder } from "./catalog/stats-rebuild.js";
+import { computeSiteToolStats } from "./catalog/tool-stats.js";
 import { RegistryCrawler } from "./crawl/registry-crawler.js";
 import { SiteChecker } from "./crawl/site-checker.js";
 import { CrawlScheduler } from "./crawl/scheduler.js";
@@ -19,6 +22,7 @@ import { discoverDomain, type DomainDiscovery } from "./discovery/discover.js";
 export interface ToolhubRuntime {
   store: CatalogStore;
   syncer: CatalogSyncer;
+  statsRebuilder: StatsRebuilder | null;
   registryCrawler: RegistryCrawler;
   siteChecker: SiteChecker;
   resolver: DomainResolver;
@@ -29,6 +33,7 @@ export interface ToolhubRuntime {
 export interface RuntimeOverrides {
   dbPath?: string;
   allowLoopback?: boolean;
+  labelStore?: LabelStore;
   isBusy?: () => boolean;
   discoveryProbe?: (domain: string) => Promise<DomainDiscovery>;
   logger?: Pick<Console, "info" | "warn" | "error">;
@@ -42,6 +47,18 @@ export function createToolhubRuntime(
   const logger = overrides.logger ?? console;
   const store = new CatalogStore(overrides.dbPath ?? config.stateDbPath);
   const syncer = new CatalogSyncer(store, service, logger);
+  const statsRebuilder = overrides.labelStore
+    ? new StatsRebuilder(store, overrides.labelStore, logger)
+    : null;
+  service.setStatsSink({
+    onSitesIndexed: (docs) => {
+      const nowIso = new Date().toISOString();
+      store.upsertToolStatsBatch(docs.map((doc) => computeSiteToolStats(doc, undefined, nowIso)));
+    },
+    onSiteRemoved: (name) => {
+      store.deleteToolStats(name);
+    },
+  });
   const registryCrawler = new RegistryCrawler(store, syncer, config.registryUrls, logger);
   const siteChecker = new SiteChecker(
     store,
@@ -82,6 +99,7 @@ export function createToolhubRuntime(
   return {
     store,
     syncer,
+    statsRebuilder,
     registryCrawler,
     siteChecker,
     resolver,
@@ -89,6 +107,7 @@ export function createToolhubRuntime(
     close() {
       if (closed) return;
       closed = true;
+      service.setStatsSink(null);
       scheduler.stop();
       store.close();
     },

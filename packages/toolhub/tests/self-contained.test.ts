@@ -711,4 +711,44 @@ describe("DomainResolver & self-contained Toolhub HTTP API", () => {
       store.close();
     }
   });
+
+  it("discovers MCP endpoints from /.well-known/ard.json and merges duplicates with ai-catalog.json", async () => {
+    const manifest = {
+      specVersion: "1.0",
+      entries: [
+        {
+          identifier: "urn:air:ard.acme.org:mcp:shop",
+          type: "application/mcp-server-card+json",
+          url: "https://mcp.ard.acme.org/server-card",
+        },
+        {
+          identifier: "urn:air:ard.acme.org:a2a:agent",
+          type: "application/a2a-agent-card+json",
+          url: "https://ard.acme.org/agent.json",
+        },
+      ],
+    };
+    const card = {
+      name: "org.acme/shop",
+      title: "Acme Shop",
+      remotes: [{ type: "streamable-http", url: "https://mcp.ard.acme.org/mcp" }],
+    };
+    const result = await discoverDomain("ard.acme.org", {
+      fetcher: async (url) => {
+        if (url === "https://ard.acme.org/.well-known/ard.json" || url === "https://ard.acme.org/.well-known/ai-catalog.json") {
+          return new Response(JSON.stringify(manifest), { status: 200 });
+        }
+        if (url === "https://mcp.ard.acme.org/server-card") {
+          return new Response(JSON.stringify(card), { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    assert.equal(result.found, true);
+    assert.equal(result.endpoints.length, 1);
+    assert.deepEqual(result.endpoints[0].sources.sort(), ["ai-catalog", "ard"]);
+    assert.equal(result.otherArtifacts.length, 1);
+    assert.ok(result.checks.some((c) => c.source === "ard" && c.outcome === "found"));
+    assert.ok(result.checks.some((c) => c.source === "ard-entry" && c.outcome === "found"));
+  });
 });

@@ -575,7 +575,7 @@ export interface ToolHintsSummary {
   annotated: number;
 }
 
-function readBoolHint(tool: Record<string, unknown>, key: "readOnlyHint" | "destructiveHint" | "idempotentHint" | "openWorldHint"): boolean | undefined {
+export function readBoolHint(tool: Record<string, unknown>, key: "readOnlyHint" | "destructiveHint" | "idempotentHint" | "openWorldHint"): boolean | undefined {
   const ann = tool.annotations;
   if (ann && typeof ann === "object" && !Array.isArray(ann)) {
     const v = (ann as Record<string, unknown>)[key];

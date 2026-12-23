@@ -4,7 +4,7 @@ Toolrator lets your agent search the agent web, resolve websites by domain, and 
 
 ## What it runs
 
-The plugin starts the connector with `npx -y @toolrator/toolconnector@latest`. npx downloads the newest
+The plugin starts the connector with `npx -y @toolrator/toolconnector@0.5.13`. npx downloads that pinned
 release from the public npm registry and runs it on your machine (Node.js 20 or newer). Source code:
 [packages/toolconnector](https://github.com/toolrator/Toolrator/tree/main/packages/toolconnector),
 Apache-2.0.

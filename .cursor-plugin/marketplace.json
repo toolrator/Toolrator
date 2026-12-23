@@ -6,7 +6,7 @@
   },
   "metadata": {
     "description": "Toolrator agent-web connector plugin for Cursor.",
-    "version": "0.5.12"
+    "version": "0.5.13"
   },
   "plugins": [
     {

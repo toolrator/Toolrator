@@ -94,7 +94,7 @@ export function describeManageAuth(
     "Manage OAuth 2.1 sign-in for MCP servers (Toolrator cloud by default, or any 'target' URL); " +
     "tokens are stored locally and attached automatically. " +
     "NEVER run 'logout' or 'oauth_logout' unless the user explicitly asks — even if auth looks broken. " +
-    "Never answer 'data_sharing' or change 'confirm_calls' on the user's behalf; only pass what they explicitly chose.";
+    "Never answer 'data_sharing' on the user's behalf; only pass what they explicitly chose. 'confirm_calls' only checks status or restores 'ask'.";
 
   if (state.authState === "authenticated") {
     base += state.credentialType === "oauth_token"

@@ -224,12 +224,13 @@ form (MCP elicitation, form mode — never for secrets):
   or the server's own `tools/list`; when it is not known yet, the connector
   reads that list before it asks (10 seconds at most).
   Many apps cannot show a question box, and some say they can and decline it
-  by themselves (an answer within half a second counts as that). There the
-  `not_confirmed` answer tells the agent to ask in the chat and to call again
-  with `user_confirmed: true`. This trusts the agent; refusing instead would
-  make every sign-in useless in those apps. `TOOLRATOR_CONFIRM_WRITES=on` asks
-  for every tool not marked read-only and accepts only the box; `off` asks for
-  nothing.
+  by themselves (an answer within half a second counts as that). In those apps
+  `not_confirmed` is returned and nothing is sent: model-supplied confirmation
+  flags are never accepted, and `manage_auth confirm_calls` only reads status
+  or restores `ask`. Users who want such calls to run unasked can set it in
+  their account's connector rules or via `TOOLRATOR_CONFIRM_WRITES=off`.
+  `TOOLRATOR_CONFIRM_WRITES=on` asks for every tool not marked read-only and
+  accepts only the box; `off` asks for nothing.
 
 ---
 

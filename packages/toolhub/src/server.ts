@@ -25,6 +25,7 @@ import { embeddingDimensions } from "./embedder.js";
 import { ToolLabeler } from "./labeling/index.js";
 import type { LabelStore, SearchAdapter, SearchOptions } from "./adapters/types.js";
 import { dailyLabelPlanFromEnv, scheduleDailyLabels } from "./label-schedule.js";
+import { computeSiteToolStats } from "./catalog/tool-stats.js";
 import { createToolhubRuntime, type ToolhubRuntime } from "./runtime.js";
 import { SITE_NAME_REGEXP } from "./crawl/registry-rules.js";
 import { normalizeDomain } from "./discovery/domain.js";
@@ -1120,6 +1121,50 @@ export function createApp(
   });
 
   /**
+   * GET /admin/catalog/stats
+   * Fast SQLite rollup of server counts, tool hints, labels, backlog, and
+   * admin-only feedback/popularity counts. Zero Meilisearch scan.
+   */
+  admin.get("/catalog/stats", (c) => {
+    const rt = requireRuntime(c);
+    if (rt instanceof Response) return rt;
+    const bypassCache = c.req.query("fresh") === "1" || c.req.query("fresh") === "true";
+    const stats = rt.store.getCatalogStats({ bypassCache });
+    return c.json({
+      ...stats,
+      rebuild: rt.statsRebuilder ? rt.statsRebuilder.getStatus() : null,
+    });
+  });
+
+  /**
+   * POST /admin/catalog/stats/rebuild
+   * One-time / manual chunked rebuild of `tool_stats_by_site` from the live
+   * index. Yields between pages so search stays responsive.
+   */
+  admin.post("/catalog/stats/rebuild", async (c) => {
+    const rt = requireRuntime(c);
+    if (rt instanceof Response) return rt;
+    if (!rt.statsRebuilder) {
+      return c.json({ error: "stats_rebuilder_unavailable" }, 503);
+    }
+    if (rt.statsRebuilder.isRunning()) {
+      return c.json({ error: "stats_rebuild_running", rebuild: rt.statsRebuilder.getStatus() }, 409);
+    }
+    let body: Record<string, unknown> = {};
+    try {
+      body = (await c.req.json()) as Record<string, unknown>;
+    } catch {
+      /* empty body allowed */
+    }
+    const promise = rt.statsRebuilder.start();
+    if (body.wait === true) {
+      const rebuild = await promise;
+      return c.json({ success: !rebuild.error, rebuild });
+    }
+    return c.json({ started: true, rebuild: rt.statsRebuilder.getStatus() }, 202);
+  });
+
+  /**
    * GET /admin/catalog/endpoints
    * Active endpoint URLs and health states for aggregate domain/adoption tracking.
    */
@@ -1272,6 +1317,7 @@ async function main(): Promise<void> {
     serviceLogger,
   );
   const runtime = createToolhubRuntime(service, config, {
+    labelStore: adapter,
     isBusy: () => adminWriteActive || searchesRunning() > 0,
     logger: serviceLogger,
   });
@@ -1292,7 +1338,12 @@ async function main(): Promise<void> {
   const dailyLabels = dailyLabelPlanFromEnv();
   let stopDailyLabels: (() => void) | null = null;
   if (dailyLabels && labeler) {
-    stopDailyLabels = scheduleDailyLabels(adapter, labeler.config, dailyLabels, serviceLogger);
+    stopDailyLabels = scheduleDailyLabels(adapter, labeler.config, dailyLabels, serviceLogger, undefined, {
+      onServersLabeled: (docs) => {
+        const nowIso = new Date().toISOString();
+        runtime.store.upsertToolStatsBatch(docs.map((doc) => computeSiteToolStats(doc, undefined, nowIso)));
+      },
+    });
     console.log(`[search] Daily label run at ${String(dailyLabels.hourUtc).padStart(2, "0")}:00 UTC, budget $${dailyLabels.usd} (TOOLHUB_LABEL_DAILY_USD).`);
   } else if (dailyLabels) {
     console.warn("[search] TOOLHUB_LABEL_DAILY_USD is set but TOOLHUB_DECISION_API_KEY is not: no daily label run.");

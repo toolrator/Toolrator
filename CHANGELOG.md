@@ -45,6 +45,15 @@ Package versions are independent; each version heading identifies its package an
 - Toolhub bounds search/cache work and concurrent index mutations, improves service-name matching, and isolates custom catalogs' tool indexes and embedding metadata.
 - Contributor setup commands, branch links, and user-facing npm commands now use the current public layout and `@latest` where appropriate.
 
+## [`@toolrator/toolconnector` 0.5.13](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.5.13) - 2026-12-23
+
+Hardens write-call confirmations to fail closed without a host dialog, declares Hermes `untrusted` server posture in the plugin manifest, and pins plugin MCP configs to `0.5.13`.
+
+### Security
+
+- **Toolconnector:** removed the model-supplied `user_confirmed` and `always_allow` flags from `mcp_server` and refused `answer: "always_allow"` on `manage_auth confirm_calls` (only status and restoring `"ask"` remain). Calls that require confirmation now fail closed with `not_confirmed` when no host dialog is available. Users can still allow such calls explicitly in their account rules or with `TOOLRATOR_CONFIRM_WRITES=off`.
+- **Plugins:** declared `extensions["com.nousresearch.hermes"].servers.toolrator.trust = "untrusted"` in `plugins/toolrator/plugin.json` and pinned both `plugins/toolrator/mcp.json` and `plugins/toolrator/.mcp.json` to `@toolrator/toolconnector@0.5.13`.
+
 ## [`@toolrator/toolconnector` 0.5.12](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.5.12) - 2026-12-23
 
 Requests full search responses explicitly so compact REST defaults do not drop schemas, skips reporting HTTP 429 rate limits as unreachable, improves call-outcome classification, and adds anonymous-vs-credentialed and `oauth`/`api_key` reporting metadata.

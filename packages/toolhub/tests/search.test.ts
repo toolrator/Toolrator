@@ -1964,6 +1964,86 @@ describe("count parity across pages and filter modes", () => {
     assert.strictEqual(exact.diagnostics?.totalIsLowerBound, undefined, "untruncated pool is exact");
   });
 
+  test("tool-level filtered total stays stable across pages and monotonic when adding filters", async () => {
+    const { adapter, service } = makeService({
+      TOOLHUB_TOOL_INDEX_ENABLED: "true",
+      TOOLHUB_SEARCH_SERVER_TOP_K: "20",
+      TOOLHUB_SEARCH_TOOL_TOP_K: "50",
+      SEARCH_MAX_LIMIT: "20",
+    });
+    await service.indexer.indexBatch(
+      Array.from({ length: 70 }, (_, i) => ({
+        mcp_name: `stable/flights-${i}`,
+        display_name: `Flights ${i}`,
+        description: i < 10 ? "Cheap flights paid $1 per call" : "Cheap flights search service",
+        tags: ["travel"],
+        auth_status: "open",
+        health_status: i < 15 ? "unhealthy" : "healthy",
+        capabilities: {
+          tools: [
+            {
+              name: `f_${i}`,
+              description: i < 10 ? "Search cheap flights. Costs $1 per call." : "Search cheap flights",
+            },
+          ],
+        },
+      })),
+      true,
+    );
+
+    const origSearch = adapter.search.bind(adapter);
+    adapter.search = async (q, opts) => {
+      const res = await origSearch(q, opts);
+      // Mirror Meilisearch hybrid behavior returning exact lexicalTotal alongside limited candidates.
+      const lexicalTotal = opts?.excludeUnhealthy ? 55 : 70;
+      return { ...res, lexicalTotal, accessFiltered: !!opts?.noLogin || !!opts?.excludeUnhealthy };
+    };
+
+    const p0 = await service.search("cheap flights", { limit: 5, offset: 0, noLogin: true, excludePaid: true });
+    const p50 = await service.search("cheap flights", { limit: 5, offset: 50, noLogin: true, excludePaid: true });
+    const pAll = await service.search("cheap flights", { limit: 5, offset: 0, noLogin: true, excludePaid: true, excludeUnhealthy: true });
+
+    assert.strictEqual(p0.total, 60, "70 lexical open - 10 paid = 60 exact");
+    assert.strictEqual(p50.total, 60, "paging past PAGE_WINDOW=50 must not jump total");
+    assert.strictEqual(p0.diagnostics?.totalIsLowerBound, undefined);
+    assert.strictEqual(pAll.total, 55, "adding exclude_unhealthy must lower total (55 <= 60)");
+  });
+
+  test("zero-lexical hybrid queries mark totalIsLowerBound on page 1", async () => {
+    const { adapter, service } = makeService({
+      TOOLHUB_TOOL_INDEX_ENABLED: "true",
+      TOOLHUB_SEARCH_SERVER_TOP_K: "20",
+      TOOLHUB_SEARCH_TOOL_TOP_K: "50",
+      SEARCH_MAX_LIMIT: "20",
+    });
+    await service.indexer.indexBatch(
+      Array.from({ length: 6 }, (_, i) => ({
+        mcp_name: `sem/srv-${i}`,
+        display_name: `Server ${i}`,
+        description: "Flights tool",
+        tags: [],
+        auth_status: "open",
+        health_status: "healthy",
+        capabilities: { tools: [{ name: `t_${i}`, description: "Flights" }] },
+      })),
+      true,
+    );
+    const origSearch = adapter.search.bind(adapter);
+    adapter.search = async (q, opts) => ({ ...(await origSearch(q, opts)), lexicalTotal: 0 });
+    const res = await service.search("flights", { limit: 5, offset: 0 });
+    assert.strictEqual(res.diagnostics?.totalIsLowerBound, true);
+  });
+
+  test("empty deep page with zero matches reports total 0 instead of offset", async () => {
+    const { service } = makeService({
+      TOOLHUB_TOOL_INDEX_ENABLED: "true",
+      SEARCH_MAX_LIMIT: "20",
+    });
+    const res = await service.search("xqzv blorpt", { limit: 5, offset: 50 });
+    assert.strictEqual(res.hits.length, 0);
+    assert.strictEqual(res.total, 0);
+  });
+
   test("pure tool-only matches (server total 0) still report merged length so pagination works", async () => {
     const { service } = makeService({ TOOLHUB_TOOL_INDEX_ENABLED: "true", SEARCH_MAX_LIMIT: "20" });
     await service.indexer.indexBatch(

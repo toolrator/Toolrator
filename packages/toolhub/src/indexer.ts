@@ -243,11 +243,21 @@ function envPositiveInt(name: string, fallback: number): number {
   return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : fallback;
 }
 
+export interface IndexerStatsSink {
+  onSitesIndexed?: (docs: SearchDocument[]) => void;
+  onSiteRemoved?: (mcpName: string) => void;
+}
+
 export class Indexer {
   readonly adapter: SearchAdapter;
   private readonly vectorCache: LRUCache<string, number[]>;
   /** Servers of a running push that wait for its last request, by mcp_name (IndexBatchOptions.more). */
   private readonly held = new Map<string, PreparedServer>();
+  private statsSink: IndexerStatsSink | null = null;
+
+  setStatsSink(sink: IndexerStatsSink | null): void {
+    this.statsSink = sink;
+  }
 
   constructor(
     adapter: SearchAdapter,
@@ -420,6 +430,13 @@ export class Indexer {
     const stale = servers.flatMap((server) => server.staleTools);
     if (stale.length > 0) await this.adapter.deleteTools(stale);
     await this.writeDocuments("servers", servers);
+    if (this.statsSink?.onSitesIndexed && servers.length > 0) {
+      try {
+        this.statsSink.onSitesIndexed(servers.map((server) => server.doc));
+      } catch (err) {
+        this.logger.warn(`[indexer] Stats update failed: ${(err as Error)?.message ?? err}`);
+      }
+    }
   }
 
   private async writeDocuments(kind: "servers" | "tools", items: Array<{ doc: SearchDocument | ToolDocument; plan: WritePlan }>): Promise<void> {
@@ -526,6 +543,13 @@ export class Indexer {
       await this.adapter.removeToolsByServer(normalized);
     }
     await this.adapter.remove(normalized);
+    if (this.statsSink?.onSiteRemoved) {
+      try {
+        this.statsSink.onSiteRemoved(normalized);
+      } catch (err) {
+        this.logger.warn(`[indexer] Stats removal failed: ${(err as Error)?.message ?? err}`);
+      }
+    }
     this.logger.info(`[indexer] Removed document: ${normalized}`);
   }
 
@@ -599,6 +623,13 @@ export class Indexer {
 
     this.held.clear();
     await this.adapter.replaceAll(valid.map((doc) => this.withBoundedCapabilities(doc)), docs);
+    if (this.statsSink?.onSitesIndexed && valid.length > 0) {
+      try {
+        this.statsSink.onSitesIndexed(valid);
+      } catch (err) {
+        this.logger.warn(`[indexer] Stats update after reindex failed: ${(err as Error)?.message ?? err}`);
+      }
+    }
 
     this.logger.info(
       `[indexer] Indexed ${valid.length} documents (${skipped} skipped, ${indexedWithoutVector} without vector, ${toolsIndexed} tools)`

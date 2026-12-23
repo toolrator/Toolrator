@@ -498,6 +498,7 @@ export class MeiliSearchAdapter implements SearchAdapter, LabelStore {
     // limit-0 lexical query: no ranking work, ~1 ms) and never report fewer
     // than the results actually returned.
     let total = response.estimatedTotalHits ?? response.hits.length;
+    let lexicalTotal: number | undefined;
     if (searchParams.hybrid) {
       try {
         const lexical = await this.searchWithRetry(index, query || null, {
@@ -505,10 +506,15 @@ export class MeiliSearchAdapter implements SearchAdapter, LabelStore {
           ...(searchParams.filter ? { filter: searchParams.filter } : {}),
           ...(searchParams.attributesToSearchOn ? { attributesToSearchOn: searchParams.attributesToSearchOn } : {}),
         });
-        total = Math.max(lexical.estimatedTotalHits ?? 0, offset + hits.length);
+        lexicalTotal = lexical.estimatedTotalHits ?? 0;
+        total = Math.max(lexicalTotal, offset + hits.length);
       } catch {
         // Keep Meili's estimate.
       }
+    } else {
+      // Non-hybrid (lexical-only or semantic fallback): Meili's estimate IS
+      // the lexical count, independent of candidate limit/offset.
+      lexicalTotal = response.estimatedTotalHits ?? response.hits.length;
     }
 
     // Transform facet distribution
@@ -526,6 +532,7 @@ export class MeiliSearchAdapter implements SearchAdapter, LabelStore {
       limit,
       processingTimeMs: response.processingTimeMs ?? 0,
       facets,
+      ...(lexicalTotal !== undefined ? { lexicalTotal } : {}),
       ...(accessFiltered ? { accessFiltered } : {}),
     };
   }

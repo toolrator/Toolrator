@@ -2,6 +2,7 @@
 // toolhub — Parsers for .well-known agent discovery documents (pure)
 // ---------------------------------------------------------------------------
 // Supports:
+//  - ARD manifest        /.well-known/ard.json (same entry schema as AI Catalog)
 //  - AI Catalog          /.well-known/ai-catalog.json
 //  - MCP Server Card     /.well-known/mcp/server-card.json (SEP-2127)
 //  - UCP profile         /.well-known/ucp

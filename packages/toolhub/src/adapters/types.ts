@@ -392,6 +392,13 @@ export interface SearchResult {
   facets?: Record<string, Record<string, number>>;
 
   /**
+   * Exact engine-side keyword match count (before hybrid semantic union and
+   * independent of the candidate `limit` requested internally). Present when
+   * an adapter runs hybrid search.
+   */
+  lexicalTotal?: number;
+
+  /**
    * Set by an adapter when it applied the server-level access filters
    * (excludeUnhealthy, noLogin, auth) itself, so `total` already counts only
    * servers that pass them.
