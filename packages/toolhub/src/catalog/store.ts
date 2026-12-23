@@ -17,6 +17,17 @@ import { DatabaseSync } from "node:sqlite";
 import type { UrlVariable } from "../adapters/types.js";
 import type { DomainDiscovery } from "../discovery/discover.js";
 import { addressKey, LEAVE_SEARCH_AFTER_MS } from "../crawl/lifecycle.js";
+import {
+  classifyObservedCost,
+  classifyObservedLogin,
+  classifyObservedServerAuth,
+  flagsFor,
+  isObservedWall,
+  type ObservedCost,
+  type ObservedLogin,
+  type UsageEvidence,
+  type ValidEvent,
+} from "../usage.js";
 
 export type SiteSource = "registry" | "manual" | "discovery" | "external";
 export type SiteStatus = "active" | "inactive" | "draft";
@@ -307,6 +318,30 @@ CREATE TABLE IF NOT EXISTS name_forwards (
   new_name TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS tool_usage_daily (
+  day TEXT NOT NULL,
+  install_hash TEXT NOT NULL,
+  mcp_name TEXT NOT NULL,
+  tool TEXT NOT NULL,
+  query TEXT NOT NULL,
+  best_rank INTEGER,
+  ok INTEGER NOT NULL DEFAULT 0,
+  empty INTEGER NOT NULL DEFAULT 0,
+  agent_error INTEGER NOT NULL DEFAULT 0,
+  auth_wall INTEGER NOT NULL DEFAULT 0,
+  payment_wall INTEGER NOT NULL DEFAULT 0,
+  unreachable INTEGER NOT NULL DEFAULT 0,
+  server_error INTEGER NOT NULL DEFAULT 0,
+  anon_ok INTEGER NOT NULL DEFAULT 0,
+  anon_pay INTEGER NOT NULL DEFAULT 0,
+  cred_pay INTEGER NOT NULL DEFAULT 0,
+  auth_oauth INTEGER NOT NULL DEFAULT 0,
+  auth_api_key INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, install_hash, mcp_name, tool, query)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tool_usage_daily_mcp_day ON tool_usage_daily(mcp_name, day);
 `;
 
 function parseJson<T>(raw: unknown, fallback: T): T {
@@ -397,6 +432,14 @@ export class CatalogStore {
     );
     if (!cols.has("last_tools_check_at")) {
       this.db.exec("ALTER TABLE sites ADD COLUMN last_tools_check_at TEXT");
+    }
+    const usageCols = new Set(
+      (this.db.prepare("PRAGMA table_info(tool_usage_daily)").all() as Array<{ name: string }>).map((r) => r.name),
+    );
+    for (const col of ["anon_ok", "anon_pay", "cred_pay", "auth_oauth", "auth_api_key"]) {
+      if (!usageCols.has(col)) {
+        this.db.exec(`ALTER TABLE tool_usage_daily ADD COLUMN ${col} INTEGER NOT NULL DEFAULT 0`);
+      }
     }
   }
 
@@ -863,13 +906,16 @@ export class CatalogStore {
     sites: CatalogSite[];
     forwards: Record<string, string>;
     formerNames: Record<string, string[]>;
+    totalMatched: number;
   } {
     const cap = Math.min(Math.max(opts.limit ?? 200, 1), 500);
     const byName = new Map<string, CatalogSite>();
+    const matchedNames = new Set<string>();
     const forwards: Record<string, string> = {};
 
     const keep = (site: CatalogSite) => {
       if (opts.status && site.status !== opts.status) return;
+      matchedNames.add(site.name);
       if (!byName.has(site.name) && byName.size < cap) {
         byName.set(site.name, site);
       }
@@ -930,7 +976,9 @@ export class CatalogStore {
       }
     }
 
-    // 3. Hosts (matches exact host or any subdomain, e.g. `api.example.com` for `example.com`)
+    // 3. Hosts (matches exact host or any subdomain, e.g. `api.example.com` for `example.com`).
+    // Scan beyond `cap` and order active + shallowest subdomain + shallowest path first
+    // before capping so deep third-party subdomains cannot crowd out root/official endpoints.
     const rawHosts = (opts.hosts ?? [])
       .map((h) => h.trim().toLowerCase().replace(/\.$/, ""))
       .filter((h) => /^[a-z0-9.-]+$/.test(h) && h.length <= 253)
@@ -939,30 +987,42 @@ export class CatalogStore {
       const stmt = this.db.prepare(
         `SELECT * FROM sites
          WHERE lower(base_url) LIKE ? ESCAPE '\\'
-         ORDER BY (status = 'active') DESC, name ASC
-         LIMIT 500`,
+         ORDER BY (status = 'active') DESC, (instr(lower(base_url), '://' || ?) > 0) DESC, name ASC
+         LIMIT 5000`,
       );
+      const hostMatches: Array<{ site: CatalogSite; active: number; subDepth: number; pathDepth: number }> = [];
       for (const host of rawHosts) {
         const escaped = host.replace(/([\\%_])/g, "\\$1");
-        const candidates = stmt.all(`%${escaped}%`) as Record<string, unknown>[];
+        const candidates = stmt.all(`%${escaped}%`, host) as Record<string, unknown>[];
         for (const r of candidates) {
           const site = rowToSite(r);
-          let h = "";
+          let u: URL;
           try {
-            h = new URL(site.baseUrl).hostname.toLowerCase();
+            u = new URL(site.baseUrl);
           } catch {
             continue;
           }
+          const h = u.hostname.toLowerCase().replace(/\.$/, "");
           if (h === host || h.endsWith(`.${host}`)) {
-            keep(site);
+            const subDepth = h === host ? 0 : h.slice(0, -(host.length + 1)).split(".").filter(Boolean).length;
+            const pathDepth = u.pathname.split("/").filter(Boolean).length;
+            hostMatches.push({ site, active: site.status === "active" ? 0 : 1, subDepth, pathDepth });
           }
         }
       }
+      hostMatches.sort(
+        (a, b) =>
+          a.active - b.active ||
+          a.subDepth - b.subDepth ||
+          a.pathDepth - b.pathDepth ||
+          a.site.name.localeCompare(b.site.name),
+      );
+      for (const m of hostMatches) keep(m.site);
     }
 
     const sites = [...byName.values()];
     const formerNames = this.getFormerNames(sites.map((s) => s.name));
-    return { sites, forwards, formerNames };
+    return { sites, forwards, formerNames, totalMatched: matchedNames.size };
   }
 
   renameSite(
@@ -1048,6 +1108,39 @@ export class CatalogStore {
       for (const chk of checks) {
         this.upsertToolCheck({ ...chk, siteName: newName });
       }
+      this.db
+        .prepare(
+          `INSERT INTO tool_usage_daily (
+             day, install_hash, mcp_name, tool, query, best_rank,
+             ok, empty, agent_error, auth_wall, payment_wall, unreachable, server_error,
+             anon_ok, anon_pay, cred_pay, auth_oauth, auth_api_key
+           )
+           SELECT day, install_hash, ?, tool, query, best_rank,
+                  ok, empty, agent_error, auth_wall, payment_wall, unreachable, server_error,
+                  anon_ok, anon_pay, cred_pay, auth_oauth, auth_api_key
+           FROM tool_usage_daily
+           WHERE mcp_name = ?
+           ON CONFLICT (day, install_hash, mcp_name, tool, query) DO UPDATE SET
+             best_rank = CASE
+               WHEN tool_usage_daily.best_rank IS NULL THEN excluded.best_rank
+               WHEN excluded.best_rank IS NULL THEN tool_usage_daily.best_rank
+               ELSE MIN(tool_usage_daily.best_rank, excluded.best_rank)
+             END,
+             ok = MAX(tool_usage_daily.ok, excluded.ok),
+             empty = MAX(tool_usage_daily.empty, excluded.empty),
+             agent_error = MAX(tool_usage_daily.agent_error, excluded.agent_error),
+             auth_wall = MAX(tool_usage_daily.auth_wall, excluded.auth_wall),
+             payment_wall = MAX(tool_usage_daily.payment_wall, excluded.payment_wall),
+             unreachable = MAX(tool_usage_daily.unreachable, excluded.unreachable),
+             server_error = MAX(tool_usage_daily.server_error, excluded.server_error),
+             anon_ok = MAX(tool_usage_daily.anon_ok, excluded.anon_ok),
+             anon_pay = MAX(tool_usage_daily.anon_pay, excluded.anon_pay),
+             cred_pay = MAX(tool_usage_daily.cred_pay, excluded.cred_pay),
+             auth_oauth = MAX(tool_usage_daily.auth_oauth, excluded.auth_oauth),
+             auth_api_key = MAX(tool_usage_daily.auth_api_key, excluded.auth_api_key)`,
+        )
+        .run(newName, oldName);
+      this.db.prepare("DELETE FROM tool_usage_daily WHERE mcp_name = ?").run(oldName);
       this.db
         .prepare("UPDATE name_forwards SET new_name = ? WHERE new_name = ?")
         .run(newName, oldName);
@@ -1379,5 +1472,267 @@ export class CatalogStore {
       otherHostsCount,
       otherHostsAvg,
     };
+  }
+
+  /** Map normalized lowercase base URLs (no trailing slashes) to active catalog site names. */
+  lookupActiveNamesByBaseUrls(targets: string[]): Map<string, string> {
+    const out = new Map<string, string>();
+    const normalized = [...new Set(targets.map((t) => t.toLowerCase().replace(/\/+$/, "")).filter(Boolean))];
+    if (normalized.length === 0) return out;
+    const placeholders = normalized.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT name, lower(rtrim(base_url, '/')) AS url
+         FROM sites
+         WHERE status = 'active' AND lower(rtrim(base_url, '/')) IN (${placeholders})`,
+      )
+      .all(...normalized) as Array<{ name: string; url: string }>;
+    for (const r of rows) out.set(r.url, r.name);
+    return out;
+  }
+
+  /** Record daily per-install agent call outcome flags (one row per day/install/site/tool/query). */
+  recordUsageOutcomes(installHash: string, events: Array<ValidEvent & { mcpName: string }>, day?: string): number {
+    if (events.length === 0) return 0;
+    const useDay = day ?? new Date().toISOString().slice(0, 10);
+    const stmt = this.db.prepare(
+      `INSERT INTO tool_usage_daily (
+         day, install_hash, mcp_name, tool, query, best_rank,
+         ok, empty, agent_error, auth_wall, payment_wall, unreachable, server_error,
+         anon_ok, anon_pay, cred_pay, auth_oauth, auth_api_key
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (day, install_hash, mcp_name, tool, query) DO UPDATE SET
+         best_rank = CASE
+           WHEN tool_usage_daily.best_rank IS NULL THEN excluded.best_rank
+           WHEN excluded.best_rank IS NULL THEN tool_usage_daily.best_rank
+           ELSE MIN(tool_usage_daily.best_rank, excluded.best_rank)
+         END,
+         ok = MAX(tool_usage_daily.ok, excluded.ok),
+         empty = MAX(tool_usage_daily.empty, excluded.empty),
+         agent_error = MAX(tool_usage_daily.agent_error, excluded.agent_error),
+         auth_wall = MAX(tool_usage_daily.auth_wall, excluded.auth_wall),
+         payment_wall = MAX(tool_usage_daily.payment_wall, excluded.payment_wall),
+         unreachable = MAX(tool_usage_daily.unreachable, excluded.unreachable),
+         server_error = MAX(tool_usage_daily.server_error, excluded.server_error),
+         anon_ok = MAX(tool_usage_daily.anon_ok, excluded.anon_ok),
+         anon_pay = MAX(tool_usage_daily.anon_pay, excluded.anon_pay),
+         cred_pay = MAX(tool_usage_daily.cred_pay, excluded.cred_pay),
+         auth_oauth = MAX(tool_usage_daily.auth_oauth, excluded.auth_oauth),
+         auth_api_key = MAX(tool_usage_daily.auth_api_key, excluded.auth_api_key)`,
+    );
+    let stored = 0;
+    for (const e of events) {
+      const f = flagsFor(e.outcome, e.auth_kind, e.credentialed);
+      stmt.run(
+        useDay,
+        installHash,
+        e.mcpName,
+        e.tool,
+        e.query,
+        e.rank,
+        f.ok ? 1 : 0,
+        f.empty ? 1 : 0,
+        f.agentError ? 1 : 0,
+        f.authWall ? 1 : 0,
+        f.paymentWall ? 1 : 0,
+        f.unreachable ? 1 : 0,
+        f.serverError ? 1 : 0,
+        f.anonOk ? 1 : 0,
+        f.anonPay ? 1 : 0,
+        f.credPay ? 1 : 0,
+        f.authOauth ? 1 : 0,
+        f.authApiKey ? 1 : 0,
+      );
+      stored++;
+    }
+    return stored;
+  }
+
+  /** Idempotent bulk import for migrating existing tool_usage_daily rows from Postgres. */
+  importUsageRows(
+    rows: Array<{
+      day: string;
+      install_hash: string;
+      mcp_name: string;
+      tool: string;
+      query: string;
+      best_rank: number | null;
+      ok: boolean | number;
+      empty: boolean | number;
+      agent_error: boolean | number;
+      auth_wall: boolean | number;
+      payment_wall: boolean | number;
+      unreachable: boolean | number;
+      server_error: boolean | number;
+    }>,
+  ): number {
+    if (rows.length === 0) return 0;
+    const stmt = this.db.prepare(
+      `INSERT INTO tool_usage_daily (
+         day, install_hash, mcp_name, tool, query, best_rank,
+         ok, empty, agent_error, auth_wall, payment_wall, unreachable, server_error
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (day, install_hash, mcp_name, tool, query) DO UPDATE SET
+         best_rank = CASE
+           WHEN tool_usage_daily.best_rank IS NULL THEN excluded.best_rank
+           WHEN excluded.best_rank IS NULL THEN tool_usage_daily.best_rank
+           ELSE MIN(tool_usage_daily.best_rank, excluded.best_rank)
+         END,
+         ok = MAX(tool_usage_daily.ok, excluded.ok),
+         empty = MAX(tool_usage_daily.empty, excluded.empty),
+         agent_error = MAX(tool_usage_daily.agent_error, excluded.agent_error),
+         auth_wall = MAX(tool_usage_daily.auth_wall, excluded.auth_wall),
+         payment_wall = MAX(tool_usage_daily.payment_wall, excluded.payment_wall),
+         unreachable = MAX(tool_usage_daily.unreachable, excluded.unreachable),
+         server_error = MAX(tool_usage_daily.server_error, excluded.server_error)`,
+    );
+    let imported = 0;
+    this.db.exec("BEGIN");
+    try {
+      for (const r of rows) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(r.day) || !r.install_hash || !r.mcp_name || !r.tool) continue;
+        stmt.run(
+          r.day,
+          String(r.install_hash),
+          String(r.mcp_name),
+          String(r.tool),
+          String(r.query ?? ""),
+          typeof r.best_rank === "number" && Number.isInteger(r.best_rank) ? r.best_rank : null,
+          r.ok ? 1 : 0,
+          r.empty ? 1 : 0,
+          r.agent_error ? 1 : 0,
+          r.auth_wall ? 1 : 0,
+          r.payment_wall ? 1 : 0,
+          r.unreachable ? 1 : 0,
+          r.server_error ? 1 : 0,
+        );
+        imported++;
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+    return imported;
+  }
+
+  /** Drop agent outcome rows older than 35 days. */
+  deleteExpiredUsageOutcomes(): number {
+    const res = this.db
+      .prepare("DELETE FROM tool_usage_daily WHERE day < date('now', '-35 days')")
+      .run();
+    return Number(res.changes ?? 0);
+  }
+
+  /** Aggregate 30-day distinct-install outcome counts, walls, and observed login/cost/server-auth labels. */
+  getUsageEvidence(names: string[]): UsageEvidence {
+    const toolLogin = new Map<string, Map<string, ObservedLogin>>();
+    const toolCost = new Map<string, Map<string, ObservedCost>>();
+    const serverAuth = new Map<string, "open" | "partial" | "required">();
+    const out: UsageEvidence = {
+      servers: new Map(),
+      paymentWalls: new Map(),
+      loginWalls: new Map(),
+      toolLogin,
+      toolCost,
+      serverAuth,
+    };
+    const unique = [...new Set(names.filter(Boolean))].slice(0, 200);
+    if (unique.length === 0) return out;
+    const placeholders = unique.map(() => "?").join(", ");
+
+    const serverRows = this.db
+      .prepare(
+        `SELECT mcp_name,
+           COUNT(DISTINCT CASE WHEN ok = 1 THEN install_hash END) AS ok,
+           COUNT(DISTINCT CASE WHEN ok = 1 OR empty = 1 OR unreachable = 1 OR server_error = 1 THEN install_hash END) AS tried,
+           COUNT(DISTINCT CASE WHEN auth_wall = 1 THEN install_hash END) AS login_walls,
+           COUNT(DISTINCT CASE WHEN payment_wall = 1 THEN install_hash END) AS payment_walls
+         FROM tool_usage_daily
+         WHERE mcp_name IN (${placeholders}) AND day >= date('now', '-30 days')
+         GROUP BY mcp_name`,
+      )
+      .all(...unique) as Array<{ mcp_name: string; ok: number; tried: number; login_walls: number; payment_walls: number }>;
+
+    for (const r of serverRows) {
+      out.servers.set(r.mcp_name, {
+        agents_ok_30d: Number(r.ok) || 0,
+        agents_tried_30d: Number(r.tried) || 0,
+        login_walls_30d: Number(r.login_walls) || 0,
+        payment_walls_30d: Number(r.payment_walls) || 0,
+      });
+    }
+
+    const toolRows = this.db
+      .prepare(
+        `SELECT mcp_name, tool,
+           COUNT(DISTINCT CASE WHEN payment_wall = 1 THEN install_hash END) AS pay,
+           COUNT(DISTINCT CASE WHEN auth_wall = 1 THEN install_hash END) AS login,
+           COUNT(DISTINCT CASE WHEN auth_oauth = 1 THEN install_hash END) AS auth_oauth,
+           COUNT(DISTINCT CASE WHEN auth_api_key = 1 THEN install_hash END) AS auth_api_key,
+           COUNT(DISTINCT CASE WHEN anon_ok = 1 THEN install_hash END) AS anon_ok,
+           COUNT(DISTINCT CASE WHEN anon_pay = 1 OR cred_pay = 1 THEN install_hash END) AS pay_typed,
+           COUNT(DISTINCT CASE WHEN day >= date('now', '-7 days') AND anon_ok = 1 THEN install_hash END) AS recent_anon_ok,
+           COUNT(DISTINCT CASE WHEN day >= date('now', '-7 days') AND (anon_pay = 1 OR cred_pay = 1) THEN install_hash END) AS recent_pay_typed,
+           COUNT(DISTINCT CASE WHEN ok = 1 OR empty = 1 OR unreachable = 1 OR server_error = 1 OR payment_wall = 1 OR auth_wall = 1 THEN install_hash END) AS total
+         FROM tool_usage_daily
+         WHERE mcp_name IN (${placeholders}) AND day >= date('now', '-30 days')
+         GROUP BY mcp_name, tool`,
+      )
+      .all(...unique) as Array<{
+        mcp_name: string;
+        tool: string;
+        pay: number;
+        login: number;
+        auth_oauth: number;
+        auth_api_key: number;
+        anon_ok: number;
+        pay_typed: number;
+        recent_anon_ok: number;
+        recent_pay_typed: number;
+        total: number;
+      }>;
+
+    for (const r of toolRows) {
+      const pay = Number(r.pay) || 0;
+      const login = Number(r.login) || 0;
+      const authOauth = Number(r.auth_oauth) || 0;
+      const authApiKey = Number(r.auth_api_key) || 0;
+      const anonOk = Number(r.anon_ok) || 0;
+      const payTotal = Math.max(Number(r.pay_typed) || 0, pay);
+      const recentAnonOk = Number(r.recent_anon_ok) || 0;
+      const recentPayTotal = Number(r.recent_pay_typed) || 0;
+      const total = Number(r.total) || 0;
+
+      if (isObservedWall(pay, total)) {
+        let set = out.paymentWalls.get(r.mcp_name);
+        if (!set) out.paymentWalls.set(r.mcp_name, (set = new Set()));
+        set.add(r.tool);
+      }
+      if (isObservedWall(login, total)) {
+        let set = out.loginWalls.get(r.mcp_name);
+        if (!set) out.loginWalls.set(r.mcp_name, (set = new Set()));
+        set.add(r.tool);
+      }
+      const obsLogin = classifyObservedLogin({ authWall: login, authOauth, authApiKey, anonOk });
+      if (obsLogin) {
+        let map = toolLogin.get(r.mcp_name);
+        if (!map) toolLogin.set(r.mcp_name, (map = new Map()));
+        map.set(r.tool, obsLogin);
+      }
+      const obsCost = classifyObservedCost({ anonOk, payTotal, recentAnonOk, recentPayTotal });
+      if (obsCost) {
+        let map = toolCost.get(r.mcp_name);
+        if (!map) toolCost.set(r.mcp_name, (map = new Map()));
+        map.set(r.tool, obsCost);
+      }
+    }
+
+    for (const [site, map] of toolLogin) {
+      const rolled = classifyObservedServerAuth(map.values());
+      if (rolled) serverAuth.set(site, rolled);
+    }
+
+    return out;
   }
 }

@@ -87,6 +87,7 @@ export interface SingleSiteCheckResult {
   outcome:
     | "reachable"
     | "login_required"
+    | "payment_required"
     | "empty"
     | "needs_address"
     | "failed"
@@ -290,6 +291,11 @@ export class SiteChecker {
         const probeArgs = synthesizeProbeArgs(t.inputSchema, now);
         const sentArgs = Object.keys(probeArgs).length > 0;
         const res = await callTool(name, probeArgs);
+        // HTTP 429 means we probed too fast — never record a live tool as broken.
+        if (res.status === 429) {
+          if (pauseMs > 0) await sleep(pauseMs);
+          continue;
+        }
         ({ outcome } = classifyProbeResponse(res, hasRequired));
         // A well-formed refusal we cannot read ("product unavailable", "discount
         // code is invalid") may just be the app rejecting made-up values. When
@@ -299,7 +305,12 @@ export class SiteChecker {
         // neither answer could be read (then it stays unclear).
         if (sentArgs && (outcome === "unclear" || outcome === "server_error")) {
           if (pauseMs > 0) await sleep(pauseMs);
-          const second = classifyProbeResponse(await callTool(name, {}), hasRequired).outcome;
+          const secondRes = await callTool(name, {});
+          if (secondRes.status === 429) {
+            if (pauseMs > 0) await sleep(pauseMs);
+            continue;
+          }
+          const second = classifyProbeResponse(secondRes, hasRequired).outcome;
           if (second !== "unclear" && second !== "server_error" && second !== "unreachable") {
             outcome = second;
           } else if (outcome === "server_error" || second === "server_error") {
@@ -476,6 +487,22 @@ export class SiteChecker {
         changed,
       );
       return { site: updated, outcome: "login_required", toolsProbed: 0 };
+    }
+
+    // 4b. Payment wall on tools/list (reachable + paid, NOT unhealthy!)
+    if (outcome.kind === "payment_required") {
+      if (stats) stats.reachable++;
+      const updated = recordLifecycle(
+        { usable: true },
+        {
+          toolsCrawlStatus: "payment_required",
+          toolsCrawlError: null,
+          lastToolsCheckAt: nowIso,
+          ...(protocolVersion ? { protocolVersion } : {}),
+        },
+        site.toolsCrawlStatus !== "payment_required" || site.healthStatus !== "healthy",
+      );
+      return { site: updated, outcome: "payment_required", toolsProbed: 0 };
     }
 
     // 5. Listed tools successfully!

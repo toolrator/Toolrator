@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CallOutcomeStore, classifyFailure, targetKey } from "../src/call-outcomes.js";
+import { CallOutcomeStore, classifyAuthKind, classifyFailedResult, classifyFailure, hasCredentialArgument, targetKey } from "../src/call-outcomes.js";
 import { compactSearchResult } from "../src/agent-output.js";
 
 describe("classifyFailure", () => {
@@ -15,6 +15,16 @@ describe("classifyFailure", () => {
     assert.equal(classifyFailure(402, ""), "payment_required");
     assert.equal(classifyFailure(undefined, '{"error":"Payment Required","x402Version":1,"accepts":[{"maxAmountRequired":"10000"}]}'), "payment_required");
     assert.equal(classifyFailure(401, "unauthorized: x402 payment required"), "payment_required");
+    assert.equal(classifyFailure(undefined, "Error: out of credits, please top up"), "payment_required");
+    assert.equal(classifyFailure(undefined, "insufficient credits for this action"), "payment_required");
+    assert.equal(classifyFailure(undefined, "credit score lookup failed"), "failed");
+  });
+  test("classifyFailedResult does not mislabel server failures with generic words as invalid_arguments", () => {
+    assert.equal(classifyFailedResult("Required upstream database is offline"), "server_error");
+    assert.equal(classifyFailedResult("Error: missing server config for region eu"), "server_error");
+    assert.equal(classifyFailedResult("Missing required parameter 'city'"), "invalid_arguments");
+    assert.equal(classifyFailedResult("Invalid argument: limit must be an integer"), "invalid_arguments");
+    assert.equal(classifyFailedResult("out of credits"), "payment_required");
   });
   test("logins and keys", () => {
     assert.equal(classifyFailure(401, ""), "auth_required");
@@ -128,5 +138,22 @@ describe("search results reflect what this machine observed", () => {
     }
     const any = compactSearchResult(raw as any, "product lookup", 0, { observations, login: ["none", "api_key"] } as any) as any;
     assert.equal(any.results.some((r: any) => r.id === "r/locked"), true, "a filter that allows keys keeps it");
+  });
+});
+
+describe("classifyAuthKind and hasCredentialArgument", () => {
+  test("distinguishes oauth vs api_key and returns undefined when ambiguous", () => {
+    assert.equal(classifyAuthKind("OAuth token expired; please sign in again"), "oauth");
+    assert.equal(classifyAuthKind("Missing API key header x-api-key"), "api_key");
+    assert.equal(classifyAuthKind("Unauthorized"), undefined);
+    assert.equal(classifyAuthKind("Sign in via OAuth or supply an API key"), undefined);
+  });
+
+  test("detects non-empty credential input arguments without tripping on crypto token fields", () => {
+    assert.equal(hasCredentialArgument({ api_key: "secret-val" }), true);
+    assert.equal(hasCredentialArgument({ access_token: "abc" }), true);
+    assert.equal(hasCredentialArgument({ api_key: "   " }), false);
+    assert.equal(hasCredentialArgument({ token_symbol: "BTC", token_address: "0x123", token_id: "42" }), false);
+    assert.equal(hasCredentialArgument(null), false);
   });
 });

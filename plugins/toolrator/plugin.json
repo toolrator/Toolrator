@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "toolrator",
-  "version": "0.5.11",
+  "version": "0.5.12",
   "description": "Your agent searches the agent web and connects directly to MCP-enabled sites, without configuring each one first.",
   "author": {
     "name": "Toolrator",

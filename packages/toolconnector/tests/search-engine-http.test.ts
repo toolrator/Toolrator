@@ -16,12 +16,14 @@ describe("HttpSearchEngine", () => {
     // GET endpoint for the implicit default engine (legacy `/api/search` contract)
     app.get("/api/search", (c) => {
       const q = c.req.query("q") ?? "";
+      const view = c.req.query("view") ?? "";
       const status = /^busy-(once|always)-(503|400)$/.exec(q);
       if (status && (asked.push(q), status[1] === "always" || asked.filter((a) => a === q).length === 1)) {
         return c.json({ error: "search_busy" }, Number(status[2]) as 503, { "Retry-After": "0.1" });
       }
       return c.json({
-        hits: [{ name: "legacy-tool", description: `Legacy for query ${q}` }]
+        hits: [{ name: "legacy-tool", description: `Legacy for query ${q}` }],
+        requestedView: view,
       });
     });
 
@@ -67,6 +69,7 @@ describe("HttpSearchEngine", () => {
     assert.ok(result.hits);
     assert.strictEqual(result.hits[0].name, "legacy-tool");
     assert.strictEqual(result.hits[0].description, "Legacy for query my-query");
+    assert.strictEqual(result.requestedView, "full");
   });
 
   test("a busy search service is asked once more; a refused request is not", async () => {

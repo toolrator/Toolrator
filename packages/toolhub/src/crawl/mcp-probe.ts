@@ -95,6 +95,7 @@ export async function executeMcpRequest(
       signal: controller.signal,
       allowLoopback: opts.allowLoopback,
       timeoutMs,
+      maxRedirects: 3,
     });
 
     const sessionId = postRes.headers.get("mcp-session-id");

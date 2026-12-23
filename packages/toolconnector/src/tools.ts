@@ -16,7 +16,7 @@ import {
 import type { SearchRegistry } from "./search-engines.js";
 
 import { resolveTargetAsync, normalizeTargetUrl } from "./mcp-client.js";
-import { CallOutcomeStore, asksForKey, classifyFailure, classifyFailedResult, endedUnclear, inputRejected, looksLikeErrorAnswer, retryAfterSeconds, resultText, targetKey, type CallOutcome, type ResultClass } from "./call-outcomes.js";
+import { CallOutcomeStore, asksForKey, classifyAuthKind, classifyFailure, classifyFailedResult, endedUnclear, hasCredentialArgument, inputRejected, looksLikeErrorAnswer, retryAfterSeconds, resultText, targetKey, type CallOutcome, type ResultClass } from "./call-outcomes.js";
 import { looksEmpty, type UsageOutcome, type UsageReporter } from "./usage-reporter.js";
 import { validateWhere, type WhereCondition } from "./where.js";
 import { checkSearchInput, COST_VALUES, DETAIL_VALUES, LOGIN_VALUES } from "./search-input.js";
@@ -370,7 +370,7 @@ export function registerAllTools(
   onOAuthLogin?: (accessToken: string) => Promise<boolean>,
   /** Anonymous usage telemetry (name/action/ok only — see telemetry.ts). */
   telemetry?: import("./telemetry.js").TelemetryClient,
-  /** Call outcomes for search ranking (opt-out; see usage-reporter.ts). */
+  /** Call outcomes for search ranking (opt-in: only after the user says yes; see data-sharing.ts, usage-reporter.ts). */
   usage?: UsageReporter,
   sharing?: DataSharing,
   /**
@@ -837,6 +837,7 @@ export function registerAllTools(
       let fromDomain: Record<string, unknown> | undefined;
       // Set when the call ran unasked only because of the user's account rules.
       let allowedByAccount: string | undefined;
+      let callCredentialed: boolean | undefined;
       try {
         if (MCP_PLUMBING_BLOCKLIST.includes(method) || method.startsWith("notifications/")) {
           return formatErrorResponse(createStructuredError("execution_failed", {
@@ -883,6 +884,7 @@ export function registerAllTools(
         const credential: Credential | undefined = savedKey ? "saved_key"
           : authHeaderIn(headers) ? "agent_header"
             : (!headers || Object.keys(headers).length === 0) && await externalClient.hasLoginFor(url) ? "login" : undefined;
+        callCredentialed = Boolean(credential) || (method === "tools/call" && hasCredentialArgument(params?.arguments));
         // Read-only is known from a search or from the server's own tool list. Not known
         // yet: read that list first, so a tool that only reads never costs a question.
         const readOnly = () => method === "tools/call" && readOnlyTools.get(allowKey) === true;
@@ -1003,16 +1005,17 @@ export function registerAllTools(
         const userInputNeeded = method === "tools/call" && result?.resultType === "input_required"
           ? describeInputRequest(result)
           : undefined;
+        let failureTextForReport = "";
         if (method === "tools/call" && typeof params?.name === "string" && !userInputNeeded) {
           const answerText = resultText(result);
           errorInAnswer = !toolFailed && looksLikeErrorAnswer(answerText);
           if (!toolFailed && !errorInAnswer) {
             callOutcomes.record(url, params.name, "ok");
             emptyAnswer = looksEmpty(result);
-            usage?.report(url, params.name, emptyAnswer ? "empty" : "ok");
+            usage?.report(url, params.name, emptyAnswer ? "empty" : "ok", { credentialed: callCredentialed });
           } else {
-            const failureText = toolFailed && !Array.isArray(result?.content) ? JSON.stringify(result ?? "") : answerText;
-            failureClass = classifyFailedResult(failureText);
+            failureTextForReport = toolFailed && !Array.isArray(result?.content) ? JSON.stringify(result ?? "") : answerText;
+            failureClass = classifyFailedResult(failureTextForReport);
             // Local memory: a wall is a wall; "nothing found" means the tool did answer;
             // the rest counts as failed. A rejected argument is the agent's mistake
             // and the usage report says so.
@@ -1020,7 +1023,9 @@ export function registerAllTools(
               : failureClass === "empty" ? "ok" : "failed";
             callOutcomes.record(url, params.name, local);
             if (failureClass === "payment_required") paymentWall = true;
-            usage?.report(url, params.name, failureClass);
+            if (failureClass !== "auth_required") {
+              usage?.report(url, params.name, failureClass, { credentialed: callCredentialed });
+            }
           }
         }
         const callFailed = toolFailed || errorInAnswer;
@@ -1033,6 +1038,8 @@ export function registerAllTools(
           const keyInput = Object.keys((schema as { properties?: object } | undefined)?.properties ?? {})
             .find((name) => /api[_-]?key|token|secret/i.test(name));
           if (keyInput) expectedInput = describeInputSchema(schema);
+          const authKind = savedKey || keyInput ? "api_key" : classifyAuthKind(failureTextForReport);
+          usage?.report(url, params.name, "auth_required", { auth_kind: authKind, credentialed: callCredentialed });
           const host = new URL(url).host;
           loginNeeded = {
             next_step: savedKey
@@ -1152,7 +1159,7 @@ export function registerAllTools(
           const outcome = classifyFailure(statusCode, errMsg);
           callOutcomes.record(url, params.name, outcome);
           if (outcome === "payment_required") {
-            usage?.report(url, params.name, "payment_required");
+            usage?.report(url, params.name, "payment_required", { credentialed: callCredentialed });
             return formatErrorResponse({
               error_code: "payment_required",
               reason: `'${params.name}' requires payment per call`,
@@ -1167,6 +1174,7 @@ export function registerAllTools(
         const problem = connectionProblem(statusCode === 429 ? `HTTP 429 ${errDiag}` : errDiag, url);
         const wait = retryAfterSeconds(retryHeader, errMsg);
         const rateLimited = !!problem?.includes("rate limiting");
+        let oauthLookupFailed = false;
         if (rateLimited) {
           structErr.reason = `${new URL(url).host} is rate limiting requests${/\b429\b/.test(errDiag) || statusCode === 429 ? " (HTTP 429)" : ""}`;
           if (wait !== undefined) structErr.retry_after_seconds = wait;
@@ -1178,7 +1186,7 @@ export function registerAllTools(
         } else if (structErr.error_code === "auth_required") {
           // Recommend an OAuth login only where the server publishes one.
           const savedKey = externalClient.savedKeyFor(url);
-          const oauth = savedKey ? null : await discoverAsForTarget(url, logger).catch(() => null);
+          const oauth = savedKey ? null : await discoverAsForTarget(url, logger).catch(() => { oauthLookupFailed = true; return null; });
           if (savedKey) {
             structErr.login = "api_key";
             structErr.reason = `The key the user saved for ${savedKey.host} was refused`;
@@ -1261,14 +1269,19 @@ export function registerAllTools(
             }
           }
         }
-        if (method === "tools/call" && typeof params?.name === "string") {
+        // Rate limiting (HTTP 429) means we called too fast, not that the server is unreachable.
+        if (method === "tools/call" && typeof params?.name === "string" && !rateLimited) {
           const usageOutcome: UsageOutcome =
             structErr.error_code === "auth_required" ? "auth_required"
             : structErr.error_code === "tool_not_found" ? "tool_not_found"
             : structErr.error_code === "invalid_arguments" ? "invalid_arguments"
             : connectionProblem(errDiag, url) ? "unreachable"
             : "server_error";
-          usage?.report(url, params.name, usageOutcome);
+          const authKind = usageOutcome === "auth_required" && !oauthLookupFailed
+            && (structErr.login === "oauth" || structErr.login === "api_key")
+            ? structErr.login
+            : undefined;
+          usage?.report(url, params.name, usageOutcome, { auth_kind: authKind, credentialed: callCredentialed });
         }
         if (fromDomain) structErr.from_domain = fromDomain;
         if (allowedByAccount) structErr.allowed_by_account_rule = allowedByAccount;

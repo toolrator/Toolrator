@@ -28,6 +28,15 @@ import { dailyLabelPlanFromEnv, scheduleDailyLabels } from "./label-schedule.js"
 import { createToolhubRuntime, type ToolhubRuntime } from "./runtime.js";
 import { SITE_NAME_REGEXP } from "./crawl/registry-rules.js";
 import { normalizeDomain } from "./discovery/domain.js";
+import {
+  INSTALL_ID,
+  MAX_EVENTS_PER_BATCH,
+  UsageLimiter,
+  hashInstall,
+  resolveUsageHashSecret,
+  serializeUsageEvidence,
+  validateEvent,
+} from "./usage.js";
 
 // ---------------------------------------------------------------------------
 // Adapter factory
@@ -60,24 +69,20 @@ async function createAdapter(config: SearchEngineConfig): Promise<SearchAdapter 
 // Auth middleware for admin endpoints
 // ---------------------------------------------------------------------------
 
+function isAuthorizedAdmin(c: Context, config: SearchEngineConfig): boolean {
+  const authHeader = c.req.header("Authorization") ?? "";
+  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  // Constant-time compare on equal-length hashes so timing does not leak token bytes or length.
+  const provided = createHash("sha256").update(token).digest();
+  const expected = createHash("sha256").update(config.adminToken).digest();
+  return token.length > 0 && timingSafeEqual(provided, expected);
+}
+
 function adminAuth(config: SearchEngineConfig) {
   return async (c: Context, next: () => Promise<void>): Promise<Response | void> => {
-    const authHeader = c.req.header("Authorization") ?? "";
-    const token = authHeader.startsWith("Bearer ")
-      ? authHeader.slice(7).trim()
-      : "";
-
-    // Constant-time compare so response timing does not leak token bytes.
-    // Both sides are hashed to equal length first (a bare length check would
-    // itself leak length information).
-    const provided = createHash("sha256").update(token).digest();
-    const expected = createHash("sha256").update(config.adminToken).digest();
-    const authorized = token.length > 0 && timingSafeEqual(provided, expected);
-
-    if (!authorized) {
+    if (!isAuthorizedAdmin(c, config)) {
       return c.json({ error: "unauthorized" }, 401);
     }
-
     await next();
   };
 }
@@ -94,7 +99,14 @@ export function createApp(
   runtime?: ToolhubRuntime | null,
 ): Hono {
   const app = new Hono();
+  const usageLimiter = new UsageLimiter();
+  const usageHashSecret = resolveUsageHashSecret(config.adminToken);
+  let lastUsageCleanup = 0;
+  if (runtime) {
+    service.setUsageProvider((names) => runtime.store.getUsageEvidence(names));
+  }
   app.use("/search", bodyLimit({ maxSize: 64 * 1024 }));
+  app.use("/usage/outcomes", bodyLimit({ maxSize: 64 * 1024 }));
   app.onError((error, c) => {
     if (error instanceof HTTPException) return error.getResponse();
     if (error instanceof RangeError) return c.json({ error: "invalid_search", message: error.message }, 400);
@@ -175,7 +187,7 @@ export function createApp(
    */
   app.get("/search", async (c) => {
     const url = new URL(c.req.url);
-    const query = url.searchParams.get("q") ?? "";
+    const query = url.searchParams.get("q") ?? url.searchParams.get("query") ?? "";
     const options = parseSearchParams(url.searchParams);
 
     const result = await service.search(query, options);
@@ -233,6 +245,7 @@ export function createApp(
       login: listBody(record.login) as SearchOptions["login"],
       auth: listBody(record.auth),
       view: record.view === "summary" ? "summary" : undefined,
+      includeFacets: flag(record.include_facets ?? record.includeFacets),
     };
 
     const result = await service.search(query, options);
@@ -296,6 +309,61 @@ export function createApp(
       return c.json({ error: "discovery_disabled" }, 503);
     }
     return c.json(runtime.resolver.getStats());
+  });
+
+  /**
+   * POST /usage/outcomes
+   * Opt-in agent call-outcome reporting from toolconnector (or proxied by a
+   * frontend such as toolrator.org with Authorization: Bearer <adminToken> and
+   * X-Toolrator-Client-Ip). Always responds 204 so probes learn nothing.
+   */
+  app.post("/usage/outcomes", async (c) => {
+    const done = () => c.body(null, 204);
+    if (!runtime) return done();
+    try {
+      const trustedProxy = isAuthorizedAdmin(c, config);
+      const proxiedIp = trustedProxy ? c.req.header("x-toolrator-client-ip")?.trim() : undefined;
+      const ip = proxiedIp || c.req.header("x-forwarded-for")?.split(",").at(-1)?.trim() || "unknown";
+      if (!usageLimiter.allowBatch(ip)) return done();
+
+      const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+      const install = typeof body?.install === "string" ? body.install : "";
+      const rawEvents = Array.isArray(body?.events) ? body.events : [];
+      if (!INSTALL_ID.test(install) || rawEvents.length === 0 || rawEvents.length > MAX_EVENTS_PER_BATCH) return done();
+
+      const installHash = hashInstall(install, usageHashSecret);
+      if (!usageLimiter.allowInstall(ip, installHash)) return done();
+
+      const events = rawEvents.map(validateEvent).filter((e): e is NonNullable<typeof e> => e !== null);
+      if (events.length === 0) return done();
+
+      const names = runtime.store.lookupActiveNamesByBaseUrls([...new Set(events.map((e) => e.target))]);
+      const known = events
+        .map((e) => ({ ...e, mcpName: names.get(e.target.toLowerCase()) }))
+        .filter((e): e is typeof e & { mcpName: string } => typeof e.mcpName === "string");
+      if (known.length > 0) {
+        runtime.store.recordUsageOutcomes(installHash, known);
+      }
+
+      const toRecheck = new Set<string>();
+      for (const e of known) {
+        if ((e.outcome === "payment_required" || e.outcome === "auth_required") && usageLimiter.allowWallRecheck(e.mcpName)) {
+          toRecheck.add(e.mcpName);
+        }
+      }
+      for (const name of toRecheck) {
+        void runtime.siteChecker.checkSiteByName(name, { syncAfter: true }).catch(() => {});
+      }
+
+      const now = Date.now();
+      if (now - lastUsageCleanup > 60 * 60 * 1000) {
+        lastUsageCleanup = now;
+        try { runtime.store.deleteExpiredUsageOutcomes(); } catch { /* best effort */ }
+      }
+    } catch {
+      // Never leak internals or fail the 204 response.
+    }
+    return done();
   });
 
   /**
@@ -1104,6 +1172,42 @@ export function createApp(
     return c.json({ discoveries: rt.store.getDomainDiscoveries(domains) });
   });
 
+  /**
+   * POST /admin/usage/summary
+   * Aggregate 30-day distinct-install usage counts and observed walls for site reports.
+   */
+  admin.post("/usage/summary", async (c) => {
+    const rt = requireRuntime(c);
+    if (rt instanceof Response) return rt;
+    let body: Record<string, unknown>;
+    try {
+      body = (await c.req.json()) as Record<string, unknown>;
+    } catch {
+      return c.json({ error: "invalid JSON body" }, 400);
+    }
+    const names = Array.isArray(body.names) ? body.names.filter((x): x is string => typeof x === "string") : [];
+    return c.json(serializeUsageEvidence(rt.store.getUsageEvidence(names)));
+  });
+
+  /**
+   * POST /admin/usage/import
+   * Idempotent one-shot import for migrating existing tool_usage_daily rows from Postgres.
+   */
+  admin.post("/usage/import", async (c) => {
+    const rt = requireRuntime(c);
+    if (rt instanceof Response) return rt;
+    let body: Record<string, unknown>;
+    try {
+      body = (await c.req.json()) as Record<string, unknown>;
+    } catch {
+      return c.json({ error: "invalid JSON body" }, 400);
+    }
+    const rows = Array.isArray(body.rows) ? body.rows : [];
+    if (rows.length > 5000) return c.json({ error: "too_many_rows" }, 400);
+    const imported = rt.store.importUsageRows(rows as Parameters<typeof rt.store.importUsageRows>[0]);
+    return c.json({ success: true, imported });
+  });
+
   app.route("/admin", admin);
 
   // ── Error handling ───────────────────────────────────────────────
@@ -1271,14 +1375,15 @@ function parseSearchParams(params: URLSearchParams): SearchOptions {
     tags: tagsRaw ? tagsRaw.split(",").map((t) => t.trim()).filter(Boolean) : undefined,
     provider,
     maxTools: maxToolsRaw ? Number(maxToolsRaw) : undefined,
-    excludePaid: flag(params.get("exclude_paid")),
-    noLogin: flag(params.get("no_login")),
-    excludeUnhealthy: flag(params.get("exclude_unhealthy")),
+    excludePaid: flag(params.get("exclude_paid") ?? params.get("excludePaid")),
+    noLogin: flag(params.get("no_login") ?? params.get("noLogin")),
+    excludeUnhealthy: flag(params.get("exclude_unhealthy") ?? params.get("excludeUnhealthy")),
     // Lists: ?cost=free,partly_paid&login=none&auth=open,partial (unknown words are ignored)
     cost: listParam(params, "cost") as SearchOptions["cost"],
     login: listParam(params, "login") as SearchOptions["login"],
     auth: listParam(params, "auth"),
     view: params.get("view") === "summary" ? "summary" : undefined,
+    includeFacets: flag(params.get("include_facets") ?? params.get("includeFacets")),
   };
 }
 

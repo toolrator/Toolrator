@@ -14,6 +14,7 @@
 // ---------------------------------------------------------------------------
 
 import { toolSignals } from "./signals.js";
+import { mergeUsage, type UsageEvidence } from "./usage.js";
 import { validCheckedCall, withCheckedCall } from "./checked-call.js";
 import type { SearchEngineConfig } from "./config.js";
 import { computeEmbeddingFingerprint } from "./fingerprint.js";
@@ -77,6 +78,12 @@ export class SearchService {
   private cacheGeneration = 0;
   private activeFingerprint: string | null = null;
   private fingerprintCheckedAt = 0;
+  private usageProvider: ((names: string[]) => UsageEvidence) | null = null;
+
+  /** Wire a dynamic 30-day usage evidence reader (applied after cache so counts stay fresh). */
+  setUsageProvider(provider: ((names: string[]) => UsageEvidence) | null): void {
+    this.usageProvider = provider;
+  }
 
   private readonly resultCache: LRUCache<string, SearchResult>;
 
@@ -274,7 +281,15 @@ export class SearchService {
   async search(queryRaw: string, options?: SearchOptions): Promise<SearchResult> {
     const ended = searchStarted();
     try {
-      return await this.runSearch(queryRaw, options);
+      const result = await this.runSearch(queryRaw, options);
+      if (!this.usageProvider || result.hits.length === 0) return result;
+      try {
+        const names = [...new Set(result.hits.map((h) => h.mcp_name).filter((n): n is string => typeof n === "string"))].slice(0, 200);
+        if (names.length === 0) return result;
+        return mergeUsage(result, this.usageProvider(names));
+      } catch {
+        return result;
+      }
     } finally {
       ended();
     }
@@ -304,6 +319,7 @@ export class SearchService {
       login: parseLabelList(options?.login, LOGIN_STATUSES),
       auth: parseLabelList(options?.auth, AUTH_STATUSES),
       view: options?.view === "summary" ? "summary" : undefined,
+      includeFacets: options?.includeFacets === true || undefined,
     };
 
     // Construct cache key based on query and filters
@@ -568,6 +584,7 @@ export class SearchService {
       filteredOut: number;
       hidden: Set<string>;
       familyOf: Map<string, string>;
+      poolTruncated: boolean;
     };
     // `depth`: how many candidates are retrieved for the window of `w` places.
     // It grows only when one clone family filled the candidates (below).
@@ -638,7 +655,8 @@ export class SearchService {
       // One host must not fill a page (a publisher with dozens of near-identical
       // listings on one hostname crowded out every other answer).
       const ordered = query ? diversifyByHost(passing, query, this.config.maxResultsPerHost) : passing;
-      const own: RankedPool = { ordered, ranked, isRelevant, merged: deduped.merged, filteredOut: annotated.length - passingRaw.length, hidden: grouped.hidden, familyOf: grouped.keyOf };
+      const poolTruncated = source.backend.length >= serverPool(depth) || source.tools.length >= toolPool(depth);
+      const own: RankedPool = { ordered, ranked, isRelevant, merged: deduped.merged, filteredOut: annotated.length - passingRaw.length, hidden: grouped.hidden, familyOf: grouped.keyOf, poolTruncated };
       // One family filled the candidates ("utc time": 46 of 50 from one host),
       // so the window would show almost nothing else. Look 4x deeper (at most
       // twice: "utc time" still had one family in 190 of 200) and append what
@@ -669,6 +687,7 @@ export class SearchService {
         ranked: [...first.ranked, ...more.ranked.filter((h) => !seen.has(h.mcp_name))],
         hidden: new Set([...first.hidden, ...[...more.hidden].filter((n) => !ordered.some((h) => h.mcp_name === n))]),
         familyOf,
+        poolTruncated: first.poolTruncated || more.poolTruncated,
       };
     };
 
@@ -720,19 +739,31 @@ export class SearchService {
     const annotatedToolHits = annotateToolHits(rawToolHits.filter((t) => !hidden.has(t.server_mcp_name)), ranked, merged, filters);
     const toolHits = sanitizedOptions.view === "summary" ? annotatedToolHits.map(slimToolHit) : annotatedToolHits;
 
+    const poolBoundTotal = filtering && useToolIndex && !(serverResult.accessFiltered && !toolLevelFiltering);
+    const usedPoolCount = poolBoundTotal
+      || (useToolIndex && merged.length > 0 && (
+        serverResult.total === 0
+        || (serverResult.total < offset + page.length && merged.length > serverResult.total)
+      ));
+    const total = usedPoolCount
+      ? merged.length
+      : Math.max(serverResult.total, offset + page.length);
+    const totalIsLowerBound = usedPoolCount && pool.poolTruncated;
+
+    const includeFacets = sanitizedOptions.view !== "summary" || sanitizedOptions.includeFacets === true;
     const result: SearchResult = {
       hits: page,
       toolHits,
-      // Server-level filters the engine applied are already in its count.
-      // Per-tool filters (cost, login) are not: then count what passed in
-      // the candidate pool (a lower bound that grows with the window).
-      total: filtering && useToolIndex && !(serverResult.accessFiltered && !toolLevelFiltering)
-        ? merged.length
-        : Math.max(serverResult.total, useToolIndex ? merged.length : 0),
+      // Server-level filters the engine applied are already in its lexical
+      // count — do not inflate it with the merged window count across pages
+      // (that jumped e.g. 104 → 206 at offset=50). Per-tool filters (cost,
+      // login) are not engine-filtered, so count what passed in the candidate
+      // pool and mark `diagnostics.totalIsLowerBound` when the pool hit its cap.
+      total,
       offset,
       limit,
       processingTimeMs: Math.max(serverResult.processingTimeMs, toolResult?.processingTimeMs ?? 0),
-      facets: serverResult.facets,
+      ...(includeFacets ? { facets: serverResult.facets } : {}),
       intent: intent.intent,
       intentConfidence: intent.confidence,
       diagnostics: {
@@ -744,6 +775,7 @@ export class SearchService {
         ...(hidden.size > 0 ? { familyListingsGrouped: hidden.size } : {}),
         ...(named.length > 0 ? { namedFirst: named.length } : {}),
         ...(filteredOut > 0 ? { filteredOut } : {}),
+        ...(totalIsLowerBound ? { totalIsLowerBound: true } : {}),
       },
     };
 
@@ -1454,8 +1486,13 @@ function shapeHit<T extends SearchHit>(hit: T, view: SearchOptions["view"]): T {
   if (view !== "summary") return visible as T;
   const tools = Array.isArray(hit.capabilities?.tools) ? hit.capabilities!.tools!.length : 0;
   const { capabilities: _drop, ...rest } = visible;
-  return { ...rest, tool_count: tools + (hit.tools_hidden ?? 0) } as T;
+  const description = typeof rest.description === "string" && rest.description.length > SUMMARY_MAX_DESC_CHARS
+    ? `${rest.description.slice(0, SUMMARY_MAX_DESC_CHARS - 1)}…`
+    : rest.description;
+  return { ...rest, ...(description !== undefined ? { description } : {}), tool_count: tools + (hit.tools_hidden ?? 0) } as T;
 }
+
+const SUMMARY_MAX_DESC_CHARS = 400;
 
 /** Filtered results list the tools the query is about first. */
 function relevantFirst<T extends SearchHit>(hit: T, isRelevant: ((server: string, tool: { name?: unknown; description?: unknown }) => boolean) | null): T {

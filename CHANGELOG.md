@@ -45,6 +45,34 @@ Package versions are independent; each version heading identifies its package an
 - Toolhub bounds search/cache work and concurrent index mutations, improves service-name matching, and isolates custom catalogs' tool indexes and embedding metadata.
 - Contributor setup commands, branch links, and user-facing npm commands now use the current public layout and `@latest` where appropriate.
 
+## [`@toolrator/toolconnector` 0.5.12](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.5.12) - 2026-12-23
+
+Requests full search responses explicitly so compact REST defaults do not drop schemas, skips reporting HTTP 429 rate limits as unreachable, improves call-outcome classification, and adds anonymous-vs-credentialed and `oauth`/`api_key` reporting metadata.
+
+### Changed
+
+- **Toolconnector:** requests `view=full` from REST search engines so local tool filtering keeps full schemas when servers default to `view=summary`.
+- **Toolconnector:** skips call-outcome reporting on HTTP 429 rate limits; refines payment (`out of credits`, `billing required`) and input-problem classification without misclassifying generic errors or crypto token fields (`Invalid token symbol`).
+- **Toolconnector:** includes optional `auth_kind` (`oauth` | `api_key`) on `auth_required` outcomes and `credentialed` boolean (`saved_key`, auth header, OAuth login, or non-empty credential input arg) without ever sending credential values.
+- **Toolconnector:** renders compact `tool_hints` when a server exposes annotations (omitted when unannotated) and auto-resolves bare domain queries inline.
+
+## [`@toolrator/toolhub` 0.2.3](https://github.com/toolrator/Toolrator/releases/tag/toolhub-v0.2.3) - 2026-12-23
+
+Moves open-source agent call-outcome reporting into Toolhub, adds compact summary defaults and slim `tool_hints`, improves domain lookup ordering, and fixes crawler redirect, HTTP 402, auth-wording, and rate-limit classification bugs.
+
+### Added
+
+- **Toolhub:** self-contained `POST /usage/outcomes`, `POST /admin/usage/summary`, and idempotent `POST /admin/usage/import` endpoints backed by SQLite `tool_usage_daily` (with `renameSite` transfer, 35-day retention, 30-day aggregation, dynamic post-cache `mergeUsage`, and automatic column upgrades).
+- **Toolhub:** anonymous-vs-credentialed outcome accounting (`anon_ok`, `anon_pay`, `cred_pay`, `auth_oauth`, `auth_api_key`), 80/20 `partly_paid` classification with 7-day flip guard (`>= 10` vs `0`), behind-login payment detection, and safe server-level `auth_status` roll-up.
+- **Toolhub:** slim `tool_hints` annotation summary (omitted when unannotated), `totalIsLowerBound` pagination diagnostics, and `totalMatched` + `(active, subdomain depth, path depth, name)` ordering in `lookupSites`.
+
+### Fixed
+
+- **Toolhub:** follows up to 3 SSRF-validated HTTPS redirects on MCP probes (`maxRedirects: 3`, blocking HTTPS→HTTP downgrades and stripping auth headers cross-origin; default stays `0` for discovery).
+- **Toolhub:** treats HTTP/RPC `402 Payment required` on `tools/list` as `healthy` + `payment_required` instead of `unhealthy`.
+- **Toolhub:** recognizes `No agent key` / `authentication_required` as `auth_required` in probes, skips recording HTTP `429` tool probes as errors, and avoids labelling unreadable 4xx responses (other than endpoint `404`) as `server_error`.
+- **Toolhub:** compacts `view=summary` responses by capping descriptions at 400 chars and omitting `facets` unless `includeFacets` is requested.
+
 ## [`@toolrator/toolconnector` 0.5.11](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.5.11) - 2026-12-20
 
 Tightens default search limits, injects concise MCP server instructions so agents apply access filters upfront, and lowers the default per-call character cap.

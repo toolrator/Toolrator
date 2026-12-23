@@ -142,6 +142,8 @@ interface RawHit {
   more_like_this?: { count?: unknown; ids?: unknown };
   /** Warning signs per kind: how many tools carry each (search service, 5.9). */
   signals?: unknown;
+  /** Self-declared MCP annotation counts across the server's full tool list (omitted when none annotated). */
+  tool_hints?: unknown;
 }
 
 interface RawToolHit extends RawTool {
@@ -606,8 +608,48 @@ export function oauthLoginNote(hit: RawHit, tools: RawTool[], signedIn: boolean)
   return "This server's login accepts only apps registered with it in advance, so start_oauth works only if the user saved their own app for it (it then says how). Use a key or token for this server if it offers one, or another result.";
 }
 
+function compactDomainResolution(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  if (r.found !== true && (typeof r.redirects_to !== "string" || !r.redirects_to)) return undefined;
+  const endpoints = Array.isArray(r.endpoints)
+    ? r.endpoints
+        .filter((e): e is Record<string, unknown> => !!e && typeof e === "object" && typeof (e as Record<string, unknown>).url === "string")
+        .map((e) => ({
+          url: e.url,
+          ...(typeof e.transport === "string" ? { transport: e.transport } : {}),
+          ...(Array.isArray(e.discovered_via) ? { discovered_via: e.discovered_via } : {}),
+          ...(typeof e.declared_by === "string" ? { declared_by: e.declared_by } : {}),
+          ...(typeof e.title === "string" && e.title ? { title: clip(e.title, 120) } : {}),
+          ...(Array.isArray(e.required_headers) && e.required_headers.length > 0 ? { required_headers: e.required_headers } : {}),
+          ...(Array.isArray(e.requires) && e.requires.length > 0 ? { requires: e.requires } : {}),
+        }))
+    : [];
+  return {
+    domain: r.domain,
+    found: r.found === true,
+    ...(typeof r.redirects_to === "string" && r.redirects_to ? { redirects_to: r.redirects_to } : {}),
+    ...(typeof r.probed_at === "string" ? { probed_at: r.probed_at } : {}),
+    ...(typeof r.cached === "boolean" ? { cached: r.cached } : {}),
+    ...(typeof r.untrusted_content_notice === "string" ? { untrusted_content_notice: r.untrusted_content_notice } : {}),
+    endpoints,
+  };
+}
+
+function formatToolHints(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const h = raw as Record<string, unknown>;
+  const annotated = typeof h.annotated === "number" && h.annotated > 0 ? h.annotated : 0;
+  if (annotated === 0) return undefined;
+  const parts: string[] = [];
+  if (typeof h.read_only === "number" && h.read_only > 0) parts.push(`${h.read_only} read-only`);
+  if (typeof h.destructive === "number" && h.destructive > 0) parts.push(`${h.destructive} destructive`);
+  if (typeof h.idempotent === "number" && h.idempotent > 0) parts.push(`${h.idempotent} idempotent`);
+  return parts.length > 0 ? `${parts.join(" · ")} (${annotated} annotated)` : `${annotated} annotated`;
+}
+
 export function compactSearchResult(
-  raw: { hits: RawHit[]; toolHits?: RawToolHit[]; total?: unknown; diagnostics?: { fallbackReason?: unknown } },
+  raw: { hits: RawHit[]; toolHits?: RawToolHit[]; total?: unknown; diagnostics?: { fallbackReason?: unknown }; domain_resolution?: unknown },
   query: string,
   offset: number,
   opts: CompactOptions = {},
@@ -675,6 +717,8 @@ export function compactSearchResult(
     const signCounts = hit.signals && typeof hit.signals === "object" ? Object.entries(hit.signals as Record<string, unknown>)
       .filter(([kind, n]) => SIGN_TEXT[kind] && typeof n === "number" && n > 0).map(([kind, n]) => `${kind.replace(/_/g, " ")}: ${n} tool${n === 1 ? "" : "s"}`) : [];
     if (signCounts.length && opts.view !== "names") entry.warning_signs = signCounts.join(" · ");
+    const hintsLine = formatToolHints(hit.tool_hints);
+    if (hintsLine && opts.view !== "names") entry.tool_hints = hintsLine;
     if (Array.isArray(hit.also_listed_as) && hit.also_listed_as.length) entry.also_listed_as = hit.also_listed_as;
     // One place per clone family: the others are not on the page; search an id to see one.
     const more = hit.more_like_this;
@@ -723,7 +767,12 @@ export function compactSearchResult(
 
   const total = typeof raw.total === "number" ? raw.total : undefined;
   const shown = typeof opts.limit === "number" && opts.limit > 0 ? results.slice(0, opts.limit) : results;
-  const out: Record<string, unknown> = { query, results: shown };
+  const domainResolution = offset === 0 ? compactDomainResolution(raw.domain_resolution) : undefined;
+  const out: Record<string, unknown> = {
+    query,
+    ...(domainResolution ? { domain_resolution: domainResolution } : {}),
+    results: shown,
+  };
   if (shown.length > 0 && costFilterOn(opts)) out.cost_filter_note = COST_FILTER_NOTE;
   // The engine's tool matches are per query, not per page: page 1 shows them.
   if (otherTools.length > 0 && offset === 0) out.other_matching_tools = otherTools;

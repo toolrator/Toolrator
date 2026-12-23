@@ -56,7 +56,7 @@ export class HttpSearchEngine implements SearchEngine {
       const query = String(args.query || "");
       const limit = typeof args.limit === "number" ? args.limit : 10;
       const offset = typeof args.offset === "number" ? args.offset : 0;
-      const params = new URLSearchParams({ q: query, limit: String(limit), offset: String(offset) });
+      const params = new URLSearchParams({ q: query, limit: String(limit), offset: String(offset), view: "full" });
       // Access filters the upstream understands (unknown cost is kept, never treated as free).
       for (const flag of ["exclude_paid", "no_login", "exclude_unhealthy"]) {
         if (args[flag] === true) params.set(flag, "1");

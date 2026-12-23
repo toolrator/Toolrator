@@ -118,6 +118,7 @@ export function registryEntryFingerprint(entry: {
 export type ListOutcome =
   | { kind: "listed"; tools: Record<string, unknown>[] }
   | { kind: "login_required"; challenge: string | null }
+  | { kind: "payment_required" }
   | { kind: "throttled" }
   | { kind: "failed"; error: string };
 
@@ -137,10 +138,14 @@ export function classifyListResponse(res: McpRpcResult): ListOutcome {
         : null;
     return { kind: "login_required", challenge };
   }
+  if (res.status === 402) return { kind: "payment_required" };
   if (res.status === 429) return { kind: "throttled" };
   const rpcError = rpcErrorOf(res);
   if (rpcError) {
     const message = String(rpcError.message ?? "");
+    if (rpcError.code === 402 || PAYMENT_TEXT.test(message)) {
+      return { kind: "payment_required" };
+    }
     if (
       rpcError.code === -32001 ||
       /unauthor|authenticat|forbidden|login required|api[ _-]?key/i.test(message)
@@ -236,7 +241,7 @@ export type ProbeOutcome =
 const PAYMENT_TEXT =
   /\b402\b|payment[ _-]?required|x402|insufficient (?:funds|balance|credits)|requires? (?:a )?payment|pay(?:ment)? (?:to|before) (?:call|use)|PAYMENT-REQUIRED|out of credits|no credits/i;
 const AUTH_TEXT =
-  /\b401\b|\b403\b|unauthori[sz]ed|forbidden|api[ _-]?key (?:is )?(?:required|missing|invalid|not (?:set|provided))|missing (?:api[ _-]?key|token|credentials)|needs? (?:a |an )?(?:[\w-]+\s+)?(?:api[ _-]?key|key|token)|sign up with|claim a free key|free anonymous calls are used up|free (?:tier|quota|limit) (?:exceeded|exhausted|used up)|authentication required|login required|sign[ -]?in required|invalid (?:token|credentials)|not authenticated/i;
+  /\b401\b|\b403\b|unauthori[sz]ed|forbidden|authentication_required|api[ _-]?key (?:is )?(?:required|missing|invalid|not (?:set|provided))|no (?:[\w-]+\s+)?(?:api[ _-]?key|agent key|bearer token|access token|token)|missing (?:api[ _-]?key|agent key|auth|token|credentials)|needs? (?:a |an )?(?:[\w-]+\s+)?(?:api[ _-]?key|key|token)|sign up with|claim a free key|free anonymous calls are used up|free (?:tier|quota|limit) (?:exceeded|exhausted|used up)|authentication required|login required|sign[ -]?in required|invalid (?:token|credentials)|not authenticated/i;
 const VALIDATION_TEXT =
   /invalid (?:arguments?|params?|input|request)|invalid_request|validation(?: error)?|required (?:property|parameter|field|argument)|missing (?:required )?(?:property|parameter|field|argument)|is required|must (?:be|have|not be)|not a valid\b|is not valid\b|expected .* (?:received|got)|bad request|malformed|-32602/i;
 // Clear signs of a real server failure. Anything else that answers with an
@@ -274,6 +279,7 @@ export function classifyProbeResponse(
       message: text.slice(0, 500),
     };
   }
+  if (res.status === 429) return { outcome: "unclear", message: text.slice(0, 500) || "HTTP 429" };
   if ((res.status ?? 0) >= 500) return { outcome: "server_error", message: text.slice(0, 500) || `HTTP ${res.status}` };
   const rpcError = rpcErrorOf(res);
   if (rpcError) {
@@ -295,6 +301,9 @@ export function classifyProbeResponse(
   }
   const result = res.data?.result as ToolResult | undefined;
   if (!res.success || !result) {
+    if (res.status && res.status >= 400 && res.status < 500 && res.status !== 404) {
+      return { outcome: "unclear", message: text.slice(0, 500) || `HTTP ${res.status}` };
+    }
     const answered = !!res.status || !!res.data || ANSWERED_BADLY.test(res.error ?? "");
     return { outcome: answered ? "server_error" : "unreachable", message: text.slice(0, 500) };
   }

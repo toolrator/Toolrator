@@ -105,7 +105,7 @@ export class CallOutcomeStore {
   }
 }
 
-const PAYMENT_TEXT = /\b402\b|payment[ _-]?required|x402|insufficient (?:funds|balance)|requires? (?:a )?payment|pay(?:ment)? (?:to|before) (?:call|use)|PAYMENT-REQUIRED/i;
+const PAYMENT_TEXT = /\b402\b|payment[ _-]?required|x402|insufficient (?:funds|balance|credits?)|out of credits|no credits (?:left|remaining)|credits? exhausted|billing required|requires? (?:a )?payment|pay(?:ment)? (?:to|before) (?:call|use)|PAYMENT-REQUIRED/i;
 // The ways servers ask for a key or a login.
 const AUTH_TEXT = new RegExp([
   "\\b401\\b|\\b403\\b|unauthori[sz]ed|forbidden",
@@ -152,7 +152,7 @@ export type ResultClass =
 
 const TOOL_NOT_FOUND_TEXT = /unknown tool|tool not found|no such tool|tool .{0,40} (?:does not exist|not found)/i;
 // The caller's input was rejected: its mistake, not the server's.
-const INPUT_PROBLEM_TEXT = /valid|argument|param|required|expected|missing|must (?:be|have|contain|not)|unrecogni[sz]ed|unexpected|malformed/i;
+const INPUT_PROBLEM_TEXT = /\binvalid (?:args?|arguments?|params?|parameters?|inputs?|fields?|format|date|email|url|value|type|symbol|address|id|token[ _-](?:symbol|address|id|name|pair|ticker|contract|mint)|[\w-]+ field)\b|\bmissing (?:required )?(?:args?|arguments?|params?|parameters?|inputs?|fields?|values?)\b|\brequired (?:args?|arguments?|params?|parameters?|inputs?|fields?)\b|\bmust be (?:a|an|one of|at least|at most|between|non-empty|valid)\b|\bexpected (?:string|number|boolean|object|array|integer|value|type)\b|\b(?:unrecogni[sz]ed|unexpected|unknown) (?:key|field|param|parameter|arg|argument|property)\b|\b(?:schema )?validation (?:error|failed)\b|\bmalformed (?:input|request|json|args?|arguments?|params?|parameters?)\b/i;
 // The call worked and found nothing (or the thing asked for does not exist).
 const NO_DATA_TEXT = /\bno (?:[\w-]+ ){0,3}(?:results?|matches|records?|data|entries|items|rows|hits)\b|\bnothing (?:was )?found\b|\b0 (?:results|matches)\b|\bnot found\b|\b404\b|\bdoes not exist\b|\bcould(?: not|n't) find\b/i;
 
@@ -224,6 +224,31 @@ export const inputRejected = (text: string): boolean => INPUT_REJECTED.test(text
 // Words that name a missing key or login (narrower than AUTH_TEXT: a CDN's "403 Forbidden" page is not one).
 const KEY_WANTED = /api[ _-]?key|(?:authentication|auth|login|sign[ _-]?in)[ _-]required|missing[ _-](?:token|credentials)|not[ _-](?:logged|signed)[ _-]in|requires? authentication|please (?:log|sign)[ _-]?in/i;
 export const asksForKey = (text: string): boolean => KEY_WANTED.test(text) && classifyFailure(undefined, text) === "auth_required";
+
+const OAUTH_KIND_TEXT = /\boauth\b|\binteractive authorization\b|\b(?:sign|log)[ _-]?in\b|\bconnect (?:an|your) account\b|\bbrowser (?:login|sign[ _-]?in|auth)\b/i;
+const API_KEY_KIND_TEXT = /\b(?:x-)?api[ _-]?key\b|\bsecret[ _-]?key\b|\baccess[ _-]?token\b|\bbearer[ _-]?token\b|\bpersonal access token\b/i;
+
+/** Infer whether an auth_required error text specifically names OAuth or an API key. Returns undefined when ambiguous. */
+export function classifyAuthKind(text: string): "oauth" | "api_key" | undefined {
+  const oauth = OAUTH_KIND_TEXT.test(text);
+  const apiKey = API_KEY_KIND_TEXT.test(text);
+  if (oauth && !apiKey) return "oauth";
+  if (apiKey && !oauth) return "api_key";
+  return undefined;
+}
+
+// Strict credential input names: avoids matching crypto fields like token_symbol, token_address, or token_id.
+const CREDENTIAL_ARG_NAME = /(?:^|[_-])(?:api[_-]?key|access[_-]?token|auth[_-]?token|bearer[_-]?token|secret(?:[_-]?key)?|password|passwd)$/i;
+
+/** True when a tool call includes a non-empty credential input parameter (values are never inspected or sent). */
+export function hasCredentialArgument(args: unknown): boolean {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return false;
+  for (const [key, value] of Object.entries(args as Record<string, unknown>)) {
+    if (!CREDENTIAL_ARG_NAME.test(key)) continue;
+    if (typeof value === "string" && value.trim().length > 0) return true;
+  }
+  return false;
+}
 
 /** The wait a server asked for, in seconds, from a Retry-After value or its message. */
 export function retryAfterSeconds(header: string | null | undefined, text: string): number | undefined {

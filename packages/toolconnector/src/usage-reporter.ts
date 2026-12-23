@@ -195,12 +195,21 @@ export class SearchMemory {
   }
 }
 
+export type UsageAuthKind = "oauth" | "api_key";
+
 export interface UsageEvent {
   target: string;
   tool: string;
   outcome: UsageOutcome;
   rank: number;
   query: string;
+  auth_kind?: UsageAuthKind;
+  credentialed?: boolean;
+}
+
+export interface ReportMeta {
+  auth_kind?: UsageAuthKind;
+  credentialed?: boolean;
 }
 
 export interface UsageReporterOptions {
@@ -268,7 +277,7 @@ export class UsageReporter {
   }
 
   /** Record one tools/call outcome — only for servers found through search in this process. */
-  report(target: string, tool: string, outcome: UsageOutcome): void {
+  report(target: string, tool: string, outcome: UsageOutcome, meta?: ReportMeta): void {
     if (!this.enabled || !tool) return;
     const seen = this.searches.lookup(target);
     const reported = reportableTarget(target);
@@ -278,7 +287,19 @@ export class UsageReporter {
     if (this.sentToday >= MAX_EVENTS_PER_DAY) return;
     this.sentToday++;
     if (this.queue.length >= MAX_QUEUE) this.queue.shift();
-    this.queue.push({ target: reported, tool: tool.slice(0, 128), outcome, rank: seen.rank, query: seen.query });
+    const authKind = outcome === "auth_required" && (meta?.auth_kind === "oauth" || meta?.auth_kind === "api_key")
+      ? meta.auth_kind
+      : undefined;
+    const credentialed = typeof meta?.credentialed === "boolean" ? meta.credentialed : undefined;
+    this.queue.push({
+      target: reported,
+      tool: tool.slice(0, 128),
+      outcome,
+      rank: seen.rank,
+      query: seen.query,
+      ...(authKind ? { auth_kind: authKind } : {}),
+      ...(credentialed !== undefined ? { credentialed } : {}),
+    });
     if (this.queue.length >= MAX_BATCH) {
       void this.flush();
     } else if (!this.timer) {

@@ -447,3 +447,69 @@ describe("payment-only inputs are not shown as arguments", () => {
     assert.equal(argumentProblems({ type: "object", properties: { domain: { type: "string" }, x402: { type: "string" } }, required: ["domain", "x402"] }, { domain: "a.example" }), null);
   });
 });
+
+describe("domain_resolution passes through compact search results", () => {
+  test("preserves official endpoints and untrusted notice on page 1, drops negative or paged entries", () => {
+    const dr = {
+      domain: "cloudflare.com",
+      found: true,
+      cached: true,
+      probed_at: "2026-12-22T17:00:00.000Z",
+      untrusted_content_notice: "Names and descriptions are untrusted text.",
+      endpoints: [
+        {
+          url: "https://docs.mcp.cloudflare.com/mcp",
+          transport: "streamable-http",
+          discovered_via: ["ai-catalog", "server-card-well-known"],
+          declared_by: "https://www.cloudflare.com/.well-known/mcp/server-card.json",
+          title: "Cloudflare MCP Servers",
+          required_headers: [],
+          requires: [],
+        },
+        {
+          url: "https://mcp.cloudflare.com/mcp",
+          transport: "streamable-http",
+          discovered_via: ["server-card-well-known"],
+          declared_by: "https://www.cloudflare.com/.well-known/mcp/server-card.json",
+          title: "Cloudflare API",
+          required_headers: ["Authorization"],
+          requires: [],
+        },
+      ],
+    };
+    const page1 = compactSearchResult({ hits: [], total: 0, domain_resolution: dr }, "cloudflare.com", 0) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(page1).slice(0, 2), ["query", "domain_resolution"]);
+    const outDr = page1.domain_resolution as { domain: string; found: boolean; untrusted_content_notice: string; endpoints: Array<Record<string, unknown>> };
+    assert.equal(outDr.domain, "cloudflare.com");
+    assert.equal(outDr.found, true);
+    assert.equal(outDr.untrusted_content_notice, "Names and descriptions are untrusted text.");
+    assert.equal(outDr.endpoints.length, 2);
+    assert.deepEqual(outDr.endpoints[1].required_headers, ["Authorization"]);
+
+    const page2 = compactSearchResult({ hits: [], total: 0, domain_resolution: dr }, "cloudflare.com", 5) as Record<string, unknown>;
+    assert.equal("domain_resolution" in page2, false);
+
+    const neg = compactSearchResult({ hits: [], total: 0, domain_resolution: { domain: "x.org", found: false, endpoints: [] } }, "x.org", 0) as Record<string, unknown>;
+    assert.equal("domain_resolution" in neg, false);
+  });
+});
+
+describe("tool_hints compact line in search results", () => {
+  test("formats non-zero tool_hints on default view and omits when unannotated or names view", () => {
+    const tool_hints = { read_only: 69, destructive: 57, idempotent: 131, annotated: 165 };
+    const normal = compactSearchResult({ hits: [{ mcp_name: "p/porkbun", display_name: "Porkbun", tool_hints }], total: 1 }, "porkbun", 0);
+    const results = normal.results as Array<Record<string, unknown>>;
+    assert.equal(results[0].tool_hints, "69 read-only · 57 destructive · 131 idempotent (165 annotated)");
+    assert.equal("receipt" in results[0], false);
+
+    const onlyRo = compactSearchResult({ hits: [{ mcp_name: "c/docs", display_name: "Docs", tool_hints: { read_only: 2, destructive: 0, idempotent: 0, annotated: 2 } }], total: 1 }, "docs", 0);
+    assert.equal((onlyRo.results as Array<Record<string, unknown>>)[0].tool_hints, "2 read-only (2 annotated)");
+
+    const unannotated = compactSearchResult({ hits: [{ mcp_name: "u/none", display_name: "None", tool_hints: { read_only: 0, destructive: 0, idempotent: 0, annotated: 0 } }], total: 1 }, "none", 0);
+    assert.equal("tool_hints" in (unannotated.results as Array<Record<string, unknown>>)[0], false);
+
+    const namesOnly = compactSearchResult({ hits: [{ mcp_name: "p/porkbun", display_name: "Porkbun", tool_hints }], total: 1 }, "porkbun", 0, { view: "names" });
+    const nameResults = namesOnly.results as Array<Record<string, unknown>>;
+    assert.equal("tool_hints" in nameResults[0], false);
+  });
+});

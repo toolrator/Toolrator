@@ -93,4 +93,47 @@ describe("CatalogStore lookupSites, forwards, and discovery batch reads", () => 
       store.close();
     }
   });
+
+  test("host lookup prioritizes shallow subdomain and path depth before capping and reports totalMatched", () => {
+    const store = new CatalogStore(":memory:");
+    try {
+      store.upsertSite({
+        name: "a-third-party/deep",
+        displayName: "Deep Third Party",
+        baseUrl: "https://uuid.search.ai.example.com/mcp",
+        source: "registry",
+        status: "active",
+      });
+      store.upsertSite({
+        name: "b-root/long-path",
+        displayName: "Root Long Path",
+        baseUrl: "https://example.com/api/v2/mcp",
+        source: "registry",
+        status: "active",
+      });
+      store.upsertSite({
+        name: "z-root/main",
+        displayName: "Root Main",
+        baseUrl: "https://example.com/mcp",
+        source: "registry",
+        status: "active",
+      });
+      store.upsertSite({
+        name: "c-sub/api",
+        displayName: "Sub API",
+        baseUrl: "https://api.example.com/mcp",
+        source: "registry",
+        status: "active",
+      });
+
+      const capped = store.lookupSites({ hosts: ["example.com"], limit: 2 });
+      assert.equal(capped.totalMatched, 4);
+      assert.deepEqual(
+        capped.sites.map((s) => s.name),
+        ["z-root/main", "b-root/long-path"],
+      );
+    } finally {
+      store.close();
+    }
+  });
 });

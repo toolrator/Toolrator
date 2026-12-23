@@ -123,3 +123,35 @@ describe("success answers without data", () => {
     assert.equal(looksEmpty({ structuredContent: { data: { lat: 52.5, lon: 13.4 } }, content: [{ type: "text", text: "x" }] }), false);
   });
 });
+
+describe("auth_kind and credentialed reporting", () => {
+  test("reports auth_kind only on auth_required and preserves credentialed flag", async () => {
+    const sent: Array<{ events: Array<Record<string, unknown>> }> = [];
+    const dir = mkdtempSync(join(tmpdir(), "tc-usage-meta-"));
+    try {
+      const r = new UsageReporter({
+        endpoint: "https://usage.example/events",
+        enabled: true,
+        version: "0.5.12",
+        configDir: dir,
+        persist: false,
+        fetchImpl: async (_url, init) => {
+          sent.push(JSON.parse(String(init?.body)));
+          return new Response(null, { status: 204 });
+        },
+      });
+      r.searches.remember("weather", [{ target: "https://a.example/mcp", rank: 1 }]);
+      r.report("https://a.example/mcp", "get_weather", "auth_required", { auth_kind: "oauth", credentialed: false });
+      r.report("https://a.example/mcp", "get_weather", "ok", { auth_kind: "oauth", credentialed: true });
+      await r.flush();
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].events[0].auth_kind, "oauth");
+      assert.equal(sent[0].events[0].credentialed, false);
+      assert.equal("auth_kind" in sent[0].events[1], false);
+      assert.equal(sent[0].events[1].credentialed, true);
+      r.stop();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

@@ -20,6 +20,8 @@ export interface PublicFetchOptions extends RequestInit {
   timeoutMs?: number;
   /** Override max response body bytes (default 2 MiB). */
   maxBodyBytes?: number;
+  /** Optional redirect limit (default 0). Each hop is re-validated through publicDestination(). */
+  maxRedirects?: number;
 }
 
 export function publicAddress(address: string): boolean {
@@ -147,92 +149,116 @@ export function readableToWeb(
   });
 }
 
-/** Connect to the validated literal IP to prevent DNS rebinding; never follow redirects. */
+/** Connect to the validated literal IP to prevent DNS rebinding; follows redirects only when maxRedirects > 0. */
 export async function publicFetch(raw: string, init: PublicFetchOptions = {}): Promise<Response> {
-  const { url, host, address } = await publicDestination(raw, { allowLoopback: init.allowLoopback });
-  if (init.signal?.aborted) throw new Error("Request aborted");
-  if (init.body != null && typeof init.body !== "string") {
-    throw new Error("Unsupported request body");
-  }
-  const headers = Object.fromEntries(new Headers(init.headers).entries());
-  headers.host = url.host;
-  headers["accept-encoding"] = "identity";
-  if (typeof init.body === "string") {
-    headers["content-length"] = String(Buffer.byteLength(init.body));
-  }
-  const maxBodyBytes = init.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
-  const timeoutMs = init.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const maxRedirects = Math.max(0, Math.min(5, init.maxRedirects ?? 0));
+  const deadline = Date.now() + (init.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const originalOrigin = new URL(raw).origin;
+  let current = raw;
+  let currentHeaders = Object.fromEntries(new Headers(init.headers).entries());
 
-  return new Promise((resolve, reject) => {
-    const client = url.protocol === "https:" ? https : http;
-    const outgoing = client.request(
-      {
-        hostname: address,
-        servername: isIP(host) ? undefined : host,
-        port: url.port || (url.protocol === "https:" ? 443 : 80),
-        path: url.pathname + url.search,
-        method: init.method || "GET",
-        headers,
-      },
-      (incoming) => {
-        const status = incoming.statusCode || 502;
-        if (status >= 300 && status < 400) {
-          const location = incoming.headers.location;
-          incoming.destroy();
-          outgoing.destroy();
-          clearTimeout(timer);
-          init.signal?.removeEventListener("abort", abort);
-          reject(
-            Object.assign(new Error("Upstream redirects are not allowed"), {
-              redirectLocation: typeof location === "string" ? location : undefined,
-            }),
-          );
-          return;
-        }
-        const responseHeaders = new Headers();
-        for (const [key, value] of Object.entries(incoming.headers)) {
-          if (value !== undefined) {
-            responseHeaders.set(key, Array.isArray(value) ? value.join(", ") : value);
+  for (let hop = 0; ; hop++) {
+    const { url, host, address } = await publicDestination(current, { allowLoopback: init.allowLoopback });
+    if (init.signal?.aborted) throw new Error("Request aborted");
+    if (init.body != null && typeof init.body !== "string") {
+      throw new Error("Unsupported request body");
+    }
+    const headers: Record<string, string> = { ...currentHeaders };
+    if (url.origin !== originalOrigin) {
+      delete headers.authorization;
+      delete headers.cookie;
+    }
+    headers.host = url.host;
+    headers["accept-encoding"] = "identity";
+    if (typeof init.body === "string") {
+      headers["content-length"] = String(Buffer.byteLength(init.body));
+    }
+    const maxBodyBytes = init.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+    const timeoutMs = Math.max(250, deadline - Date.now());
+
+    const step = await new Promise<{ response?: Response; redirect?: string }>((resolve, reject) => {
+      const client = url.protocol === "https:" ? https : http;
+      const outgoing = client.request(
+        {
+          hostname: address,
+          servername: isIP(host) ? undefined : host,
+          port: url.port || (url.protocol === "https:" ? 443 : 80),
+          path: url.pathname + url.search,
+          method: init.method || "GET",
+          headers,
+        },
+        (incoming) => {
+          const status = incoming.statusCode || 502;
+          if (status >= 300 && status < 400) {
+            const location = incoming.headers.location;
+            incoming.destroy();
+            outgoing.destroy();
+            clearTimeout(timer);
+            init.signal?.removeEventListener("abort", abort);
+            if (hop < maxRedirects && typeof location === "string" && location.trim()) {
+              resolve({ redirect: location.trim() });
+              return;
+            }
+            reject(
+              Object.assign(new Error("Upstream redirects are not allowed"), {
+                redirectLocation: typeof location === "string" ? location : undefined,
+              }),
+            );
+            return;
           }
-        }
-        const encoding = incoming.headers["content-encoding"];
-        const source =
-          encoding === "gzip"
-            ? incoming.pipe(createGunzip())
-            : encoding === "deflate"
-              ? incoming.pipe(createInflate())
-              : encoding === "br"
-                ? incoming.pipe(createBrotliDecompress())
-                : incoming;
-        responseHeaders.delete("content-encoding");
-        responseHeaders.delete("content-length");
-        const cleanup = () => {
-          init.signal?.removeEventListener("abort", abort);
-          clearTimeout(timer);
-        };
-        const body = readableToWeb(source, {
-          limit: maxBodyBytes,
-          settle: cleanup,
-          destroyUpstream: () => outgoing.destroy(),
-        });
-        incoming.on("aborted", () => source.destroy(new Error("Upstream stream aborted")));
-        resolve(
-          new Response([204, 205, 304].includes(status) ? null : body, {
-            status,
-            headers: responseHeaders,
-          }),
-        );
-      },
-    );
-    const abort = () => outgoing.destroy(new Error("Request aborted"));
-    const timer = setTimeout(() => outgoing.destroy(new Error("Upstream timeout")), timeoutMs);
-    init.signal?.addEventListener("abort", abort, { once: true });
-    outgoing.on("error", (err) => {
-      init.signal?.removeEventListener("abort", abort);
-      clearTimeout(timer);
-      reject(err);
+          const responseHeaders = new Headers();
+          for (const [key, value] of Object.entries(incoming.headers)) {
+            if (value !== undefined) {
+              responseHeaders.set(key, Array.isArray(value) ? value.join(", ") : value);
+            }
+          }
+          const encoding = incoming.headers["content-encoding"];
+          const source =
+            encoding === "gzip"
+              ? incoming.pipe(createGunzip())
+              : encoding === "deflate"
+                ? incoming.pipe(createInflate())
+                : encoding === "br"
+                  ? incoming.pipe(createBrotliDecompress())
+                  : incoming;
+          responseHeaders.delete("content-encoding");
+          responseHeaders.delete("content-length");
+          const cleanup = () => {
+            init.signal?.removeEventListener("abort", abort);
+            clearTimeout(timer);
+          };
+          const body = readableToWeb(source, {
+            limit: maxBodyBytes,
+            settle: cleanup,
+            destroyUpstream: () => outgoing.destroy(),
+          });
+          incoming.on("aborted", () => source.destroy(new Error("Upstream stream aborted")));
+          resolve({
+            response: new Response([204, 205, 304].includes(status) ? null : body, {
+              status,
+              headers: responseHeaders,
+            }),
+          });
+        },
+      );
+      const abort = () => outgoing.destroy(new Error("Request aborted"));
+      const timer = setTimeout(() => outgoing.destroy(new Error("Upstream timeout")), timeoutMs);
+      init.signal?.addEventListener("abort", abort, { once: true });
+      outgoing.on("error", (err) => {
+        init.signal?.removeEventListener("abort", abort);
+        clearTimeout(timer);
+        reject(err);
+      });
+      if (typeof init.body === "string") outgoing.write(init.body);
+      outgoing.end();
     });
-    if (typeof init.body === "string") outgoing.write(init.body);
-    outgoing.end();
-  });
+
+    if (step.response) return step.response;
+    const nextUrl = new URL(step.redirect!, url);
+    if (url.protocol === "https:" && nextUrl.protocol === "http:") {
+      throw new Error("Upstream redirect downgraded HTTPS to HTTP");
+    }
+    current = nextUrl.toString();
+    currentHeaders = headers;
+  }
 }

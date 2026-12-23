@@ -269,11 +269,14 @@ export interface SearchOptions {
   auth?: string[];
 
   /**
-   * Response shape. "full" (default): every hit carries its tool list.
-   * "summary": hits drop capabilities and carry tool_count + access instead
-   * (a fraction of the size; fetch a server's tools with GET /mcp/:name).
+   * Response shape. "full" (default on toolhub directly): every hit carries its tool list.
+   * "summary": hits drop capabilities, cap description length, omit facets (unless
+   * includeFacets is true), and carry tool_count + access instead.
    */
   view?: "full" | "summary";
+
+  /** Include facet counts even in summary view (default: omitted in summary, included in full). */
+  includeFacets?: boolean;
 }
 
 /**
@@ -311,6 +314,15 @@ export interface SearchHit extends SearchDocument {
 
   /** Warning signs per kind: how many of the server's tools carry each (signals.ts; never used to rank). */
   signals?: Partial<Record<import("../signals.js").SignalKind, number>>;
+
+  /** Self-declared MCP annotation counts across the server's full tool list (omitted when none annotated). */
+  tool_hints?: import("../access.js").ToolHintsSummary;
+
+  /** Distinct-install call outcome counts over the last 30 days (when usage data exists). */
+  usage?: import("../usage.js").ServerUsage;
+
+  /** Tools and labels observed across >= MIN_INSTALLS independent installs in the last 30 days. */
+  observed?: import("../usage.js").ObservedInfo;
 
   /** Tools removed from capabilities.tools by a cost/login filter. */
   /** Set when the server meets the cost/login filter only with tools unrelated to the query. */
@@ -404,6 +416,8 @@ export interface SearchResult {
     familyListingsGrouped?: number;
     /** Candidates removed by the access filters after retrieval (filters the engine applied are not counted). */
     filteredOut?: number;
+    /** True when `total` counts only the retrieved candidate window (so deeper pages or stricter pool filters can shift it). */
+    totalIsLowerBound?: boolean;
   };
 }
 

@@ -407,3 +407,14 @@ test("public search rejects oversized JSON and deep pagination", async () => {
   assert.equal((await app.request("/search", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ q: "x".repeat(70_000) }) })).status, 413);
   assert.equal((await app.request("/search?q=github&offset=1000000")).status, 400);
 });
+
+test("GET and POST /search accept identical aliases and return matching totals", async () => {
+  const g1 = (await (await get("/search?q=github&limit=5&no_login=yes&exclude_paid=1&exclude_unhealthy=true")).json()) as { total: number; hits: Array<{ mcp_name: string }> };
+  const g2 = (await (await get("/search?query=github&limit=5&noLogin=true&excludePaid=yes&excludeUnhealthy=1")).json()) as { total: number; hits: Array<{ mcp_name: string }> };
+  const p1 = (await (await post("/search", { q: "github", limit: 5, no_login: true, exclude_paid: "1", exclude_unhealthy: "yes" })).json()) as { total: number; hits: Array<{ mcp_name: string }> };
+  const p2 = (await (await post("/search", { query: "github", limit: 5, noLogin: true, excludePaid: true, excludeUnhealthy: true })).json()) as { total: number; hits: Array<{ mcp_name: string }> };
+  assert.equal(g1.total, g2.total);
+  assert.equal(g1.total, p1.total);
+  assert.equal(g1.total, p2.total);
+  assert.deepEqual(g1.hits.map((h) => h.mcp_name), p2.hits.map((h) => h.mcp_name));
+});

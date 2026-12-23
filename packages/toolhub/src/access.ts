@@ -563,6 +563,47 @@ export interface ServerAccess {
   tags: AccessTag[];
 }
 
+/**
+ * Counts of self-declared MCP tool annotations on a server's full tool list.
+ * Omitted when no tool declares any annotation. Neutral counts only: nothing
+ * is hidden or ranked down based on these hints.
+ */
+export interface ToolHintsSummary {
+  read_only: number;
+  destructive: number;
+  idempotent: number;
+  annotated: number;
+}
+
+function readBoolHint(tool: Record<string, unknown>, key: "readOnlyHint" | "destructiveHint" | "idempotentHint" | "openWorldHint"): boolean | undefined {
+  const ann = tool.annotations;
+  if (ann && typeof ann === "object" && !Array.isArray(ann)) {
+    const v = (ann as Record<string, unknown>)[key];
+    if (typeof v === "boolean") return v;
+  }
+  return typeof tool[key] === "boolean" ? (tool[key] as boolean) : undefined;
+}
+
+export function summarizeToolHints(tools: Array<Record<string, unknown>>): ToolHintsSummary | undefined {
+  if (tools.length === 0) return undefined;
+  let read_only = 0;
+  let destructive = 0;
+  let idempotent = 0;
+  let annotated = 0;
+  for (const t of tools) {
+    const ro = readBoolHint(t, "readOnlyHint");
+    const dest = readBoolHint(t, "destructiveHint");
+    const idem = readBoolHint(t, "idempotentHint");
+    const open = readBoolHint(t, "openWorldHint");
+    if (ro === true) read_only++;
+    if (dest === true) destructive++;
+    if (idem === true) idempotent++;
+    if (ro !== undefined || dest !== undefined || idem !== undefined || open !== undefined) annotated++;
+  }
+  if (annotated === 0) return undefined;
+  return { read_only, destructive, idempotent, annotated };
+}
+
 const TAG_ORDER: AccessTag[] = ["free", "partly_paid", "paid", "no_login", "oauth", "api_key", "login_required"];
 
 export function summarizeAccess(tools: Array<{ cost?: unknown; login?: unknown }>, fallback?: { cost?: CostStatus; login?: LoginStatus | null }): ServerAccess {
@@ -662,7 +703,7 @@ interface LooseHit {
  * roll-up and an `access` summary (counts + tags of the kinds of tools it
  * has). Never mutates the input (adapter results may be cached).
  */
-export function annotateHit<T extends LooseHit>(hit: T): T & { cost: ServerCost; access: ServerAccess } {
+export function annotateHit<T extends LooseHit>(hit: T): T & { cost: ServerCost; access: ServerAccess; tool_hints?: ToolHintsSummary } {
   const info = serverCostInfo(hit.description);
   const rawTools = Array.isArray(hit.capabilities?.tools) ? (hit.capabilities!.tools as LooseTool[]) : [];
   const tools = rawTools.map((t) => {
@@ -675,6 +716,7 @@ export function annotateHit<T extends LooseHit>(hit: T): T & { cost: ServerCost;
     return { ...shown, ...labels.cost, ...labels.login, ...(signals.length ? { signals } : {}) };
   });
   const signalCounts = summarizeSignals(tools);
+  const toolHints = summarizeToolHints(tools);
   // A server-wide statement with no tool list still tells the agent something.
   const summary = tools.length > 0
     ? summarizeCost(tools, info.mixed, info.cost?.payment)
@@ -682,7 +724,14 @@ export function annotateHit<T extends LooseHit>(hit: T): T & { cost: ServerCost;
   const serverLogin = tools.length === 0 ? toolLogin({}, hit).login : undefined;
   const access = summarizeAccess(tools, { cost: summary.cost, login: serverLogin });
   const capabilities = hit.capabilities ? { ...hit.capabilities, ...(rawTools.length ? { tools } : {}) } : hit.capabilities;
-  return { ...hit, capabilities, cost: summary, access, ...(Object.keys(signalCounts).length ? { signals: signalCounts } : {}) };
+  return {
+    ...hit,
+    capabilities,
+    cost: summary,
+    access,
+    ...(toolHints ? { tool_hints: toolHints } : {}),
+    ...(Object.keys(signalCounts).length ? { signals: signalCounts } : {}),
+  };
 }
 
 /**
