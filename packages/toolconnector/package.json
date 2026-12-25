@@ -21,7 +21,7 @@
   "homepage": "https://toolrator.org",
   "repository": {
     "type": "git",
-    "url": "https://github.com/toolrator/Toolrator.git",
+    "url": "git+https://github.com/toolrator/Toolrator.git",
     "directory": "packages/toolconnector"
   },
   "publishConfig": {

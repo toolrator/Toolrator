@@ -2,6 +2,8 @@
 
 A self-contained open-source search engine and crawler for the agent web. Discovers remote MCP sites via `.well-known` documents and registry feeds, probes endpoints for live health, tools, and auth gating, and serves fast typo-tolerant + hybrid semantic search.
 
+Part of [**Toolrator**](https://github.com/toolrator/Toolrator) ([toolrator.org](https://toolrator.org)).
+
 ## Features
 
 - **Self-contained catalog & crawlers (embedded SQLite)** — stores known sites, crawled tool lists, health history, retired dead addresses, and `.well-known` discoveries in a single local SQLite file (`node:sqlite`, zero external database required).

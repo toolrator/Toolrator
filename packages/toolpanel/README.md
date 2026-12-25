@@ -1,6 +1,6 @@
 # Toolpanel
 
-A small, open-source, self-hostable **control panel** for [toolconnector](../toolconnector) and [Toolhub](../toolhub). Point your toolconnector's `TOOLPANEL_URL` at Toolpanel, and your local AI agent reads its discovery configuration from here instead of a remote service.
+A small, open-source, self-hostable **control panel** for [toolconnector](https://github.com/toolrator/Toolrator/tree/main/packages/toolconnector) and [Toolhub](https://github.com/toolrator/Toolrator/tree/main/packages/toolhub). Part of [**Toolrator**](https://github.com/toolrator/Toolrator) ([toolrator.org](https://toolrator.org)). Point your toolconnector's `TOOLPANEL_URL` at Toolpanel, and your local AI agent reads its discovery configuration from here instead of a remote service.
 
 Toolpanel is intentionally **lightweight**: a single Node process, Hono HTTP server, server-rendered HTML with vanilla client islands, zero database, and zero frontend bundler besides `tsc`. It mirrors the communication surface toolconnector consumes (`verify-key`, `config/auto`, the canonical search schema, and the search proxy) plus a search & index admin UI for Toolhub.
 
@@ -24,7 +24,7 @@ npm start
 # → http://127.0.0.1:7800
 ```
 
-Start a local [Toolhub](../toolhub) in a second terminal:
+Start a local [Toolhub](https://github.com/toolrator/Toolrator/tree/main/packages/toolhub) in a second terminal:
 
 ```bash
 cd packages/toolhub

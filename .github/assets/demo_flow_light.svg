@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 368" width="1200" height="368" role="img" aria-label="Example flow: ask for live Earth events, Toolrator finds earthbrowser.com/mcp, calls it directly from your machine, and returns 3 active events.">
+  <title>Toolrator live example — Search, direct call, live answer</title>
+  <rect width="1200" height="368" rx="16" fill="#f7f6f2" />
+  <rect x="1" y="1" width="1198" height="366" rx="15" fill="none" stroke="rgba(20,20,19,0.12)" stroke-width="1" />
+
+  <!-- Prompt bar -->
+  <rect x="36" y="34" width="1128" height="68" rx="12" fill="#ffffff" stroke="rgba(20,20,19,0.14)" stroke-width="1" />
+  <text x="64" y="76" fill="#235bc2" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="21" font-weight="600">&gt;</text>
+  <text x="90" y="76" fill="#141413" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="21" font-weight="500">"Find a free, no-login MCP site for live Earth events and tell me the top 3 right now."</text>
+
+  <!-- Step 1: Search -->
+  <rect x="36" y="136" width="336" height="196" rx="12" fill="#ffffff" stroke="rgba(20,20,19,0.12)" stroke-width="1" />
+  <circle cx="66" cy="170" r="12" fill="#efede7" stroke="rgba(20,20,19,0.20)" stroke-width="1" />
+  <text x="66" y="175" text-anchor="middle" fill="#141413" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">1</text>
+  <text x="90" y="176" fill="#141413" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="19" font-weight="600">Find a working site</text>
+
+  <line x1="56" y1="198" x2="352" y2="198" stroke="rgba(20,20,19,0.08)" stroke-width="1" />
+
+  <text x="58" y="234" fill="#141413" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="15">"live Earth events"</text>
+  <text x="58" y="268" fill="#235bc2" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="16" font-weight="600">→</text>
+  <text x="80" y="268" fill="#141413" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="17" font-weight="600">earthbrowser.com/mcp</text>
+  <circle cx="64" cy="300" r="4.5" fill="#1e8a55" />
+  <text x="77" y="305" fill="#141413" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15">Healthy · free · no login</text>
+
+  <!-- Connector arrow 1 -> 2 -->
+  <line x1="372" y1="234" x2="424" y2="234" stroke="rgba(20,20,19,0.28)" stroke-width="2" />
+  <polygon points="421,228 432,234 421,240" fill="rgba(20,20,19,0.45)" />
+
+  <!-- Step 2: Direct Call -->
+  <rect x="432" y="136" width="336" height="196" rx="12" fill="#ffffff" stroke="rgba(30,138,85,0.45)" stroke-width="1.2" />
+  <circle cx="462" cy="170" r="12" fill="rgba(30,138,85,0.12)" stroke="rgba(30,138,85,0.48)" stroke-width="1" />
+  <text x="462" y="175" text-anchor="middle" fill="#176e43" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">2</text>
+  <text x="486" y="176" fill="#141413" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="19" font-weight="600">Call it directly</text>
+
+  <line x1="452" y1="198" x2="748" y2="198" stroke="rgba(20,20,19,0.08)" stroke-width="1" />
+
+  <text x="454" y="234" fill="#141413" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15">Your machine → site</text>
+  <text x="454" y="268" fill="#141413" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="17" font-weight="600">get_earth_now(limit: 3)</text>
+  <text x="454" y="305" fill="#176e43" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15" font-weight="500">No cloud proxy</text>
+
+  <!-- Connector arrow 2 -> 3 -->
+  <line x1="768" y1="234" x2="820" y2="234" stroke="rgba(20,20,19,0.28)" stroke-width="2" />
+  <polygon points="817,228 828,234 817,240" fill="rgba(20,20,19,0.45)" />
+
+  <!-- Step 3: Live Answer -->
+  <rect x="828" y="136" width="336" height="196" rx="12" fill="#ffffff" stroke="rgba(20,20,19,0.12)" stroke-width="1" />
+  <circle cx="858" cy="170" r="12" fill="#efede7" stroke="rgba(20,20,19,0.20)" stroke-width="1" />
+  <text x="858" y="175" text-anchor="middle" fill="#141413" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">3</text>
+  <text x="882" y="176" fill="#141413" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="19" font-weight="600">Live answer</text>
+
+  <line x1="848" y1="198" x2="1144" y2="198" stroke="rgba(20,20,19,0.08)" stroke-width="1" />
+
+  <text x="850" y="234" fill="#141413" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="600">Tropical Storm Zita · 35 kt</text>
+  <text x="850" y="269" fill="#141413" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="600">Airport closed · KBGM</text>
+  <text x="850" y="304" fill="#141413" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="600">Sheveluch · ash 33,000 ft</text>
+</svg>

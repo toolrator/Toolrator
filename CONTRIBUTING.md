@@ -52,7 +52,7 @@ with the next tagged release of that package.
 ## Reporting Issues
 
 - **Bug reports**: Open a GitHub issue with reproduction steps and package version.
-- **Security vulnerabilities**: Email security@toolrator.org (do not open a public issue).
+- **Security vulnerabilities**: Email security@toolrator.org (do not open a public issue). See [SECURITY.md](./SECURITY.md) for boundaries and response times.
 
 ## Code of Conduct
 
