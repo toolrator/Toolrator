@@ -1,8 +1,15 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "toolrator",
+  "displayName": "Toolrator",
   "version": "0.5.14",
   "description": "Your agent searches the agent web and connects directly to MCP-enabled sites, without configuring each one first.",
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "Find a free, no-login MCP site for live Earth events and tell me the top 3 happening right now.",
+    "Find a site on the agent web for exchange rates and tell me today's EUR to USD rate.",
+    "Does cloudflare.com expose an MCP endpoint? What can it do?"
+  ],
   "author": {
     "name": "Toolrator",
     "url": "https://toolrator.org"
