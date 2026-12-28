@@ -101,7 +101,29 @@ export async function executeMcpRequest(
     const sessionId = postRes.headers.get("mcp-session-id");
 
     if (!postRes.ok) {
-      const data = (await postRes.json().catch(() => null)) as Record<string, unknown> | null;
+      const rawErr = await postRes.text().catch(() => "");
+      let data: Record<string, unknown> | null = null;
+      if (rawErr) {
+        try {
+          data = JSON.parse(rawErr) as Record<string, unknown>;
+        } catch {
+          const sse = parseSseForMessage(rawErr, rpcMessage.id);
+          if (sse.data) data = sse.data;
+          else {
+            const firstData = rawErr
+              .replace(/\r\n/g, "\n")
+              .split("\n")
+              .find((l) => l.startsWith("data:"));
+            if (firstData) {
+              try {
+                data = JSON.parse(firstData.slice(5).trim()) as Record<string, unknown>;
+              } catch {
+                /* ignore unparseable SSE error line */
+              }
+            }
+          }
+        }
+      }
       bodyDone = true;
       const challenge = postRes.headers.get("www-authenticate");
       return {
@@ -133,7 +155,18 @@ export async function executeMcpRequest(
       }
     }
 
-    const resJson = (await postRes.json()) as Record<string, unknown>;
+    let resJson: Record<string, unknown>;
+    try {
+      resJson = (await postRes.json()) as Record<string, unknown>;
+    } catch (err) {
+      bodyDone = true;
+      return {
+        success: false,
+        status: postRes.status,
+        sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
     bodyDone = true;
     if (
       resJson.jsonrpc !== "2.0" ||

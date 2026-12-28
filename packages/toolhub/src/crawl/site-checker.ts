@@ -218,6 +218,8 @@ export class SiteChecker {
     listChanged: boolean,
     opts: SiteCheckOptions,
     now: Date,
+    protocolVersion: string | null = null,
+    sessionId: string | null = null,
   ): Promise<number> {
     const existing = this.store.getToolChecks(site.name);
     const byTool = new Map(existing.map((r) => [r.toolName, r]));
@@ -252,9 +254,38 @@ export class SiteChecker {
       allowLoopback: opts.allowLoopback ?? this.defaults.allowLoopback,
       fetcher: opts.fetcher,
     };
-    let legacySessionId: string | null | undefined = undefined;
+    let useLegacy = protocolVersion === "2025-11-25";
+    let legacySessionId: string | null | undefined = sessionId ?? undefined;
 
     const callTool = async (toolName: string, args: Record<string, unknown>) => {
+      if (useLegacy) {
+        let res = await executeMcpRequest(
+          checkUrl,
+          {
+            jsonrpc: "2.0",
+            id: `check-call-legacy-${Date.now()}`,
+            method: "tools/call",
+            params: { name: toolName, arguments: args },
+          },
+          legacySessionId ? { ...reqOpts, sessionId: legacySessionId } : reqOpts,
+        );
+        if (needsLegacySession(res) && legacySessionId === undefined) {
+          legacySessionId = await initializeLegacySession(checkUrl, reqOpts);
+          if (legacySessionId) {
+            res = await executeMcpRequest(
+              checkUrl,
+              {
+                jsonrpc: "2.0",
+                id: `check-call-legacy-sess-${Date.now()}`,
+                method: "tools/call",
+                params: { name: toolName, arguments: args },
+              },
+              { ...reqOpts, sessionId: legacySessionId },
+            );
+          }
+        }
+        return res;
+      }
       let res = await executeMcpRequest(
         checkUrl,
         {
@@ -266,6 +297,7 @@ export class SiteChecker {
         reqOpts,
       );
       if (rejectsModernProtocol(res) || needsLegacySession(res)) {
+        useLegacy = true;
         if (needsLegacySession(res) && legacySessionId === undefined) {
           legacySessionId = await initializeLegacySession(checkUrl, reqOpts);
         }
@@ -366,11 +398,11 @@ export class SiteChecker {
     }
 
     // 2. tools/list (one retry on transient failure)
-    let { outcome, protocolVersion } = await this.listTools(checkUrl, opts);
+    let { outcome, protocolVersion, sessionId } = await this.listTools(checkUrl, opts);
     if (outcome.kind === "failed") {
       const pause = opts.retryPauseMs ?? DEFAULT_RETRY_PAUSE_MS;
       if (pause > 0) await sleep(pause);
-      ({ outcome, protocolVersion } = await this.listTools(checkUrl, opts));
+      ({ outcome, protocolVersion, sessionId } = await this.listTools(checkUrl, opts));
     }
 
     if (outcome.kind === "throttled") {
@@ -576,7 +608,16 @@ export class SiteChecker {
 
     let toolsProbed = 0;
     if (probeTools && tools.length > 0) {
-      toolsProbed = await this.probeToolsForSite(site, checkUrl, tools, listChanged, opts, now);
+      toolsProbed = await this.probeToolsForSite(
+        site,
+        checkUrl,
+        tools,
+        listChanged,
+        opts,
+        now,
+        protocolVersion,
+        sessionId ?? null,
+      );
       if (stats) stats.toolsProbed += toolsProbed;
     }
 

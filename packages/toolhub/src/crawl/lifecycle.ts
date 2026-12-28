@@ -168,8 +168,10 @@ export function classifyListResponse(res: McpRpcResult): ListOutcome {
 export function rejectsModernProtocol(res: McpRpcResult): boolean {
   const e = rpcErrorOf(res);
   if (e?.code === -32022) return true;
-  const message = `${e?.message ?? ""} ${res.error ?? ""}`;
-  return /unsupported protocol version|protocol version .*not supported|start with initialize/i.test(
+  const rawError = typeof res.data?.error === "string" ? res.data.error : "";
+  const detail = typeof res.data?.detail === "string" ? res.data.detail : "";
+  const message = `${e?.message ?? ""} ${rawError} ${detail} ${res.error ?? ""}`;
+  return /unsupported[ _-]+(?:mcp[ _-]+)?protocol[ _-]+version|protocol[ _-]+version .*not supported|mcp-protocol-version|start with initialize/i.test(
     message,
   );
 }
@@ -241,9 +243,9 @@ export type ProbeOutcome =
 const PAYMENT_TEXT =
   /\b402\b|payment[ _-]?required|x402|insufficient (?:funds|balance|credits)|requires? (?:a )?payment|pay(?:ment)? (?:to|before) (?:call|use)|PAYMENT-REQUIRED|out of credits|no credits/i;
 const AUTH_TEXT =
-  /\b401\b|\b403\b|unauthori[sz]ed|forbidden|authentication_required|api[ _-]?key (?:is )?(?:required|missing|invalid|not (?:set|provided))|no (?:[\w-]+\s+)?(?:api[ _-]?key|agent key|bearer token|access token|token)|missing (?:api[ _-]?key|agent key|auth|token|credentials)|needs? (?:a |an )?(?:[\w-]+\s+)?(?:api[ _-]?key|key|token)|sign up with|claim a free key|free anonymous calls are used up|free (?:tier|quota|limit) (?:exceeded|exhausted|used up)|authentication required|login required|sign[ -]?in required|invalid (?:token|credentials)|not authenticated/i;
+  /\b401\b|\b403\b|unauthori[sz]ed|forbidden|authentication_required|session[ _-]+required|requires? (?:an? )?authentication|authentication (?:is )?required|requires? (?:an? )?(?:[\w-]+\s+){0,2}(?:api[ _-]?key|bearer token|access token|account)|api[ _-]?key (?:is )?(?:required|missing|invalid|not (?:set|provided))|no (?:[\w-]+\s+){0,2}(?:api[ _-]?key|agent key|bearer token|access token|token)|no [\w-]+ key (?:available|provided|configured|present|set|found)|missing (?:api[ _-]?key|agent key|auth|token|credentials)|connect (?:a|an|your) (?:[\w-]+\s+){0,2}account|needs? (?:a |an )?(?:[\w-]+\s+){0,2}(?:api[ _-]?key|key|token|account)|sign up with|claim a free key|free anonymous calls are used up|free (?:tier|quota|limit) (?:exceeded|exhausted|used up)|authentication required|login required|sign[ -]?in required|sign[ -]?in to (?:open|use|access|continue|view)|"error"\s*:\s*"sign_in"|invalid (?:token|credentials)|not authenticated/i;
 const VALIDATION_TEXT =
-  /invalid (?:arguments?|params?|input|request)|invalid_request|validation(?: error)?|required (?:property|parameter|field|argument)|missing (?:required )?(?:property|parameter|field|argument)|is required|must (?:be|have|not be)|not a valid\b|is not valid\b|expected .* (?:received|got)|bad request|malformed|-32602/i;
+  /invalid (?:arguments?|params?|input|request)|invalid_request|validation(?: error)?|required (?:property|parameter|field|argument)|missing (?:required )?(?:property|parameter|field|argument)|is required|must (?:be|have|not be)|not a valid\b|is not valid\b|expected .* (?:received|got)|bad request|malformed|unknown (?:component|type|category|option|format|method|model|field|param|parameter|argument|command|action|mode|status|key|code|tool|metric)|-32602/i;
 // Clear signs of a real server failure. Anything else that answers with an
 // error we cannot read is "unclear": the tool refused, but nothing says it broke.
 const SERVER_FAILURE_TEXT =
@@ -300,7 +302,15 @@ export function classifyProbeResponse(
     return { outcome: "unclear", message: msg };
   }
   const result = res.data?.result as ToolResult | undefined;
-  if (!res.success || !result) {
+  const hasHttpResult =
+    res.status !== undefined && res.status >= 400 && res.status < 500 && !!result && typeof result === "object";
+  if ((!res.success && !hasHttpResult) || !result) {
+    if (res.status === 404 && res.data && typeof res.data === "object") {
+      const errCode = typeof res.data.error === "string" ? res.data.error : typeof res.data.code === "string" ? res.data.code : "";
+      if (/^not[ _-]?found$/i.test(errCode)) {
+        return { outcome: "empty", message: text.slice(0, 500) };
+      }
+    }
     if (res.status && res.status >= 400 && res.status < 500 && res.status !== 404) {
       return { outcome: "unclear", message: text.slice(0, 500) || `HTTP ${res.status}` };
     }
