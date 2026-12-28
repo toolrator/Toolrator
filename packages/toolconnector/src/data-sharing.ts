@@ -5,11 +5,12 @@
 //   - "config":        TOOLRATOR_TELEMETRY in the MCP client config (on/off).
 //                      Always wins, never stored.
 //   - "host_form":     the question box the AI app showed (MCP elicitation).
-//   - "agent_relayed": the agent asked the user in chat and passed the answer
-//                      on (manage_auth action "data_sharing").
+//   - "agent_relayed": only allowed for opting OUT ("no"). An agent cannot
+//                      enable usage reporting via manage_auth.
 // Stored answers live in <configDir>/data-sharing.json. Until there is one,
-// the connector asks on the first search of a session, in at most
-// MAX_ASK_SESSIONS sessions; search never waits for or depends on the answer.
+// the connector asks on the first search of a session when the host can show a
+// popup form, in at most MAX_ASK_SESSIONS sessions; search never waits for or
+// depends on the answer.
 // ---------------------------------------------------------------------------
 
 import fs from "node:fs";
@@ -63,11 +64,13 @@ export class DataSharing {
     return answerFromEnv(this.options.envValue);
   }
 
-  /** The answer in force, if any. A stored answer to an older policy no longer counts. */
+  /** The answer in force, if any. A stored answer to an older policy or an agent-relayed "yes" no longer counts. */
   get answer(): SharingAnswer | undefined {
     if (this.envAnswer) return this.envAnswer;
     const s = this.stored;
-    if ((s.answer === "yes" || s.answer === "no") && s.policy === SHARING_POLICY_VERSION) return s.answer;
+    if (s.policy !== SHARING_POLICY_VERSION) return undefined;
+    if (s.answer === "no") return "no";
+    if (s.answer === "yes" && s.via === "host_form") return "yes";
     return undefined;
   }
 
@@ -87,6 +90,9 @@ export class DataSharing {
   }
 
   record(answer: SharingAnswer, via: Exclude<SharingVia, "config">): void {
+    if (answer === "yes" && via !== "host_form") {
+      throw new Error("Usage reporting can only be enabled by a host popup prompt or TOOLRATOR_TELEMETRY=on.");
+    }
     this.stored = { ...this.stored, answer, via, at: new Date().toISOString(), policy: SHARING_POLICY_VERSION };
     this.save();
   }
@@ -121,7 +127,7 @@ export class DataSharing {
       ...(this.via ? { via: this.via } : {}),
       change_with: this.fixedByConfig
         ? "TOOLRATOR_TELEMETRY in the MCP client config (on or off) decides; change it there"
-        : "manage_auth { action: \"data_sharing\", answer: \"yes\" | \"no\" } with the user's own answer, or TOOLRATOR_TELEMETRY=on/off in the MCP client config",
+        : "TOOLRATOR_TELEMETRY=on/off in the MCP client config, or the app's popup prompt when shown (manage_auth { action: \"data_sharing\", answer: \"no\" } turns it off)",
     };
   }
 

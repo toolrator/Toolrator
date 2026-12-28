@@ -4,6 +4,7 @@ import { TOOLCONNECTOR_VERSION } from "./config.js";
 import { OAuthStore, maskToken } from "./oauth-store.js";
 import { buildSdkProvider } from "./oauth-client.js";
 import { HostKeyStore } from "./host-keys.js";
+import { isBlockedPrivateTarget } from "./public-target.js";
 import { z } from "zod";
 
 /**
@@ -223,19 +224,35 @@ export interface McpConnectOptions {
    * header (x-api-key, …) on to whatever host a redirect names.
    */
   sameOriginRedirectsOnly?: boolean;
+  /**
+   * Refuse connections and redirects to localhost, private, link-local,
+   * unspecified, multicast, or CGNAT addresses.
+   */
+  blockPrivateTargets?: boolean;
 }
 
-/** fetch that follows redirects only inside the first request's origin. */
-export function sameOriginFetch(base: typeof fetch = fetch): typeof fetch {
+/** fetch that follows redirects with optional same-origin and public-target checks. */
+export function sameOriginFetch(
+  base: typeof fetch = fetch,
+  opts: { sameOriginOnly?: boolean; blockPrivateTargets?: boolean } = { sameOriginOnly: true },
+): typeof fetch {
+  const sameOriginOnly = opts.sameOriginOnly ?? true;
+  const blockPrivate = opts.blockPrivateTargets ?? false;
   return (async (input: any, init?: any) => {
     let url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
     const origin = url.origin;
+    if (blockPrivate && await isBlockedPrivateTarget(url.href)) {
+      throw new Error(`Blocked target (${url.host}): private or local addresses are not allowed`);
+    }
     for (let hop = 0; hop <= 5; hop++) {
       const res = await base(url.href, { ...init, redirect: "manual" });
       if (res.status < 300 || res.status >= 400 || !res.headers.get("location")) return res;
       const next = new URL(res.headers.get("location")!, url);
-      if (next.origin !== origin) {
+      if (sameOriginOnly && next.origin !== origin) {
         throw new Error(`Redirect to another host (${next.host}) refused: headers for ${url.host}, such as a saved key, are never sent elsewhere`);
+      }
+      if (blockPrivate && await isBlockedPrivateTarget(next.href)) {
+        throw new Error(`Redirect to private or local address (${next.host}) refused`);
       }
       url = next;
       // 303 (and 301/302 for a POST, as browsers do) switch to GET without a body.
@@ -282,8 +299,16 @@ export async function connectMcpClient(
   opts: McpConnectOptions = {},
 ): Promise<ConnectedMcpClient> {
   const parsed = validateUrl(url);
+  if (opts.blockPrivateTargets && await isBlockedPrivateTarget(parsed.href)) {
+    throw new Error(`Blocked target (${parsed.host}): private or local addresses are not allowed`);
+  }
 
-  const baseFetch = opts.sameOriginRedirectsOnly ? sameOriginFetch() : fetch;
+  const baseFetch = (opts.sameOriginRedirectsOnly || opts.blockPrivateTargets)
+    ? sameOriginFetch(fetch, {
+      sameOriginOnly: Boolean(opts.sameOriginRedirectsOnly),
+      blockPrivateTargets: Boolean(opts.blockPrivateTargets),
+    })
+    : fetch;
   const fetchImpl = opts.onResponseHeaders
     ? // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (async (input: any, init?: any) => {
@@ -295,7 +320,7 @@ export async function connectMcpClient(
         }
         return res;
       })
-    : opts.sameOriginRedirectsOnly ? baseFetch : undefined;
+    : (opts.sameOriginRedirectsOnly || opts.blockPrivateTargets) ? baseFetch : undefined;
 
   const requestInit = opts.headers ? { headers: opts.headers } : undefined;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -399,6 +424,7 @@ export class ExternalMcpClient {
   private readonly logger: Logger;
   private readonly oauthStore: OAuthStore | null;
   private readonly hostKeys: HostKeyStore | null;
+  private readonly blockPrivateTargets: boolean;
 
   // Retry-After of the latest exchange with a server: the SDK's errors do not carry it.
   private readonly retryAfterByUrl = new Map<string, string>();
@@ -408,12 +434,13 @@ export class ExternalMcpClient {
     return this.retryAfterByUrl.get(url);
   }
 
-  constructor(logger: Logger, configDir?: string) {
+  constructor(logger: Logger, configDir?: string, options?: { blockPrivateTargets?: boolean }) {
     this.logger = logger;
     // OAuth store is optional: when no configDir is provided (tests), the
     // OAuth path is inert and behavior matches pre-OAuth versions.
     this.oauthStore = configDir ? new OAuthStore(configDir) : null;
     this.hostKeys = configDir ? new HostKeyStore(configDir) : null;
+    this.blockPrivateTargets = Boolean(options?.blockPrivateTargets);
   }
 
   /** The header a saved key would be sent in for this URL (never the value). */
@@ -459,6 +486,7 @@ export class ExternalMcpClient {
     this.retryAfterByUrl.delete(url);
     return {
       ...opts,
+      ...(this.blockPrivateTargets ? { blockPrivateTargets: true } : {}),
       onResponseHeaders: (res) => {
         const wait = res.get("retry-after");
         if (wait) this.retryAfterByUrl.set(url, wait);

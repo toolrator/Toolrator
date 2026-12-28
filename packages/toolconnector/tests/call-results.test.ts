@@ -96,7 +96,7 @@ describe("answers after a call", () => {
     registry.register(createSearchEngine({ id: DEFAULT_ENGINE_ID, label: "mock", transport: "http", endpoint: BASE, timeoutMs: 5000, enabled: true } as any, DEFAULT_SCHEMA, logger));
     const [clientT, serverT] = InMemoryTransport.createLinkedPair();
     server = new McpServer({ name: "tc-results", version: "0.0.0" });
-    registerAllTools(server, state, registry, new ExternalMcpClient(logger), dir, logger, undefined, async () => false, async () => true);
+    registerAllTools(server, state, registry, new ExternalMcpClient(logger), dir, logger, undefined, async () => false, async () => true, undefined, undefined, undefined, { allowPrivateTargets: true });
     await server.connect(serverT);
     client = new Client({ name: "tc-results-client", version: "0.0.0" });
     await client.connect(clientT);

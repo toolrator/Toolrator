@@ -48,15 +48,20 @@ describe("the stored answer", () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  test("a yes is kept with where it came from; an answer to an older policy no longer counts", () => {
+  test("a yes is kept only from host_form; agent_relayed yes is refused and ignored on read", () => {
     const dir = tmp();
     try {
-      new DataSharing({ configDir: dir }).record("yes", "agent_relayed");
+      assert.throws(() => new DataSharing({ configDir: dir }).record("yes", "agent_relayed"));
+      const file = path.join(dir, "data-sharing.json");
+      writeFileSync(file, JSON.stringify({ answer: "yes", via: "agent_relayed", policy: SHARING_POLICY_VERSION }));
+      assert.equal(new DataSharing({ configDir: dir }).enabled, false, "stored agent_relayed yes must stay off");
+      assert.equal(new DataSharing({ configDir: dir }).answer, undefined);
+
+      new DataSharing({ configDir: dir }).record("yes", "host_form");
       const again = new DataSharing({ configDir: dir });
       assert.equal(again.enabled, true);
-      assert.equal(again.via, "agent_relayed");
+      assert.equal(again.via, "host_form");
       assert.equal(again.shouldAsk(), false);
-      const file = path.join(dir, "data-sharing.json");
       const stored = JSON.parse(readFileSync(file, "utf8"));
       assert.equal(stored.policy, SHARING_POLICY_VERSION);
       writeFileSync(file, JSON.stringify({ ...stored, policy: SHARING_POLICY_VERSION - 1 }));
@@ -80,7 +85,7 @@ describe("the stored answer", () => {
     const dir = tmp();
     try {
       const off = new DataSharing({ configDir: dir, envValue: "off" });
-      off.record("yes", "agent_relayed");
+      off.record("yes", "host_form");
       assert.equal(off.enabled, false);
       assert.equal(off.via, "config");
       assert.equal(off.shouldAsk(), false);
@@ -193,13 +198,14 @@ describe("the app can show a box", () => {
     } finally { await c.close(); }
   });
 
-  test("2025-11-25 app whose box fails or times out: the search still answers, the agent is asked instead", async () => {
+  test("2025-11-25 app whose box fails or times out: the search still answers, nothing is shared", async () => {
     const c = await connect({ box: "throw", legacy: true });
     try {
       const body = await c.search();
       assert.ok(JSON.stringify(body).includes("met.example"));
-      assert.ok(body.question_for_user, "falls back to the agent");
+      assert.equal(body.question_for_user, undefined, "no agent-relayed opt-in prompt");
       assert.equal(c.sharing.answer, undefined);
+      assert.equal(c.sharing.enabled, false);
     } finally { await c.close(); }
   });
 
@@ -222,25 +228,23 @@ describe("the app can show a box", () => {
   });
 });
 
-describe("the app cannot show a box: the agent passes the question on", () => {
-  test("the first search carries the question, later ones do not; the relayed yes is stored", async () => {
+describe("the app cannot show a box: sharing stays off and cannot be turned on by the agent", () => {
+  test("no chat prompt is added; manage_auth refuses yes but still allows turning off with no", async () => {
     const c = await connect({ box: null });
     try {
       const first = await c.search();
-      assert.ok(first.question_for_user, "question attached");
-      assert.match(first.question_for_user.how, /Never answer for them/);
-      assert.equal(Object.keys(first)[0], "question_for_user", "first thing the agent reads");
+      assert.equal(first.question_for_user, undefined, "no chat prompt asking agent to relay yes");
       assert.ok(JSON.stringify(first).includes("met.example"), "the search result is there too");
-      assert.equal((await c.search()).question_for_user, undefined);
-      assert.equal(c.sharing.enabled, false, "nothing shared before the answer");
+      assert.equal(c.sharing.enabled, false, "nothing shared");
 
       const status = await c.auth({ action: "data_sharing" });
       assert.equal(status.data_sharing.answer, "not_asked_yet");
-      const saved = await c.auth({ action: "data_sharing", answer: "yes" });
-      assert.equal(saved.data_sharing.answer, "yes");
-      assert.equal(saved.data_sharing.via, "agent_relayed");
-      assert.equal(c.sharing.enabled, true);
-      assert.equal((await c.auth({ action: "data_sharing", answer: "no" })).data_sharing.answer, "no", "can change any time");
+      const refused = await c.auth({ action: "data_sharing", answer: "yes" });
+      assert.equal(refused.error_code, "invalid_arguments");
+      assert.equal(c.sharing.enabled, false, "agent cannot enable sharing");
+      const off = await c.auth({ action: "data_sharing", answer: "no" });
+      assert.equal(off.data_sharing.answer, "no");
+      assert.equal(off.data_sharing.via, "agent_relayed");
     } finally { await c.close(); }
   });
 
@@ -265,7 +269,9 @@ describe("manage_auth names wrong input instead of dropping it", () => {
       const misplaced = await c.auth({ action: "status", answer: "yes" });
       assert.match(misplaced.mistakes.join(" "), /"status" does not use "answer"/);
       const wrong = await c.auth({ action: "data_sharing", answer: "sure" });
-      assert.match(wrong.mistakes.join(" "), /"yes" or "no"/);
+      assert.match(wrong.mistakes.join(" "), /cannot be turned on by the agent/);
+      const yes = await c.auth({ action: "data_sharing", answer: "yes" });
+      assert.equal(yes.error_code, "invalid_arguments");
       assert.equal(c.sharing.answer, undefined, "nothing was stored");
       const noRedirect = await c.auth({ action: "complete_oauth" });
       assert.match(noRedirect.mistakes.join(" "), /needs "redirect_url"/);

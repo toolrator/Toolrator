@@ -432,7 +432,11 @@ describe("MCP Feature Compliance Test Suite", () => {
       async () => false,
       // onOAuthLogin: the post-login config re-pull. Simulated success so the
       // device-grant E2E below can assert the full "login = configured" path.
-      async () => true
+      async () => true,
+      undefined,
+      undefined,
+      undefined,
+      { allowPrivateTargets: true }
     );
 
     await toolconnectorServer.connect(serverTransport);

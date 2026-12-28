@@ -146,7 +146,7 @@ describe("mcp_server with mistakes", () => {
     await state.init(dir, "");
     const [clientT, serverT] = InMemoryTransport.createLinkedPair();
     server = new McpServer({ name: "tc-call", version: "0.0.0" });
-    registerAllTools(server, state, new SearchRegistry(), new ExternalMcpClient(logger), dir, logger, undefined, async () => false, async () => true);
+    registerAllTools(server, state, new SearchRegistry(), new ExternalMcpClient(logger), dir, logger, undefined, async () => false, async () => true, undefined, undefined, undefined, { allowPrivateTargets: true });
     await server.connect(serverT);
     client = new Client({ name: "tc-call-client", version: "0.0.0" });
     await client.connect(clientT);

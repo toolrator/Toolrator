@@ -4,7 +4,7 @@ Toolrator lets your agent search the agent web, resolve websites by domain, and 
 
 ## What it runs
 
-The plugin starts the connector with `npx -y @toolrator/toolconnector@0.5.13`. npx downloads that pinned
+The plugin starts the connector with `npx -y @toolrator/toolconnector@0.5.14`. npx downloads that pinned
 release from the public npm registry and runs it on your machine (Node.js 20 or newer). Source code:
 [packages/toolconnector](https://github.com/toolrator/Toolrator/tree/main/packages/toolconnector),
 Apache-2.0.
@@ -19,9 +19,10 @@ Apache-2.0.
   toolrator.org which MCP endpoint that domain publishes via `.well-known`.
 - **Sign-ins** to a server (OAuth in your browser, or a key you save) stay on your machine and are only
   ever sent to the server they belong to.
-- **Call reports, only with your yes:** on its first search the connector asks you once whether it may
-  report how calls to servers found through search went (server address, tool name, whether it worked,
-  and the search words, reduced on your device). Nothing is sent before you answer, and a no keeps it off.
+- **Call reports, only with your yes:** when the host app supports popup prompts, the connector asks
+  you once whether it may report how calls to servers found through search went (server address,
+  tool name, whether it worked, and the search words, reduced on your device). Without a popup
+  prompt, reporting stays off unless you set `TOOLRATOR_TELEMETRY=on`. An agent cannot turn it on.
 - **Your Toolrator account, only if you sign in to it:** the connector then loads your search settings
   from that account.
 - **Local Toolpanel:** at start, the connector checks whether a Toolpanel runs on your own machine

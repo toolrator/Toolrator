@@ -123,7 +123,7 @@ async function main(): Promise<void> {
   // 3. Create the external MCP client — the only long-lived client object the
   // connector owns. Auth and search-config traffic uses bare `fetch` against
   // the resolved upstream (see `pullRemoteConfig`).
-  const externalClient = new ExternalMcpClient(logger, config.configDir);
+  const externalClient = new ExternalMcpClient(logger, config.configDir, { blockPrivateTargets: true });
 
   const initialState = stateManager.getState();
 

@@ -45,6 +45,16 @@ Package versions are independent; each version heading identifies its package an
 - Toolhub bounds search/cache work and concurrent index mutations, improves service-name matching, and isolates custom catalogs' tool indexes and embedding metadata.
 - Contributor setup commands, branch links, and user-facing npm commands now use the current public layout and `@latest` where appropriate.
 
+## [`@toolrator/toolconnector` 0.5.14](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.5.14) - 2026-12-28
+
+Blocks local and private network targets on direct calls, OAuth logins, and redirects, and prevents agents from enabling usage reporting via `manage_auth`.
+
+### Security
+
+- **Toolconnector:** applied local/private/link-local/CGNAT/unspecified/multicast/IPv4-mapped IPv6 and DNS-resolved private-address blocking to direct `mcp_server` targets, non-upstream `manage_auth start_oauth` targets, and HTTP redirects (not only `.well-known` domain lookups).
+- **Toolconnector:** disallowed enabling usage reporting (`data_sharing`) via agent-supplied `manage_auth` answers (`"yes"` is refused; `"no"` still disables it). Stored `"agent_relayed"` `"yes"` records are ignored on read, and chat-only hosts no longer emit a prompt asking the agent to relay `"yes"`. Enabling requires a host popup prompt or `TOOLRATOR_TELEMETRY=on`.
+- **Plugins:** bumped pinned plugin MCP configs and manifests to `@toolrator/toolconnector@0.5.14`.
+
 ## [`@toolrator/toolconnector` 0.5.13](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.5.13) - 2026-12-23
 
 Hardens write-call confirmations to fail closed without a host dialog, declares Hermes `untrusted` server posture in the plugin manifest, and pins plugin MCP configs to `0.5.13`.

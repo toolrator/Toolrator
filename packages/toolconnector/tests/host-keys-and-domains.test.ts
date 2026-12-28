@@ -100,7 +100,7 @@ async function connect(dir: string, opts: { confirm?: boolean | ConfirmMode; box
   registry.register(createSearchEngine({ id: DEFAULT_ENGINE_ID, label: "mock", transport: "http", endpoint: base, timeoutMs: 2000, enabled: true } as any, DEFAULT_SCHEMA, logger));
   const server = new McpServer({ name: "tc-keys", version: "0.0.0" });
   registerAllTools(server, state, registry, new ExternalMcpClient(logger, dir), dir, logger, { authUrl: base }, async () => false, async () => true,
-    undefined, undefined, undefined, { confirmWrites: opts.confirm });
+    undefined, undefined, undefined, { confirmWrites: opts.confirm, allowPrivateTargets: true });
   const [clientT, serverT] = InMemoryTransport.createLinkedPair();
   const stdio = serveStdio(() => server, { transport: serverT });
   installInitializeNegotiation(serverT, { name: "toolconnector", version: "0.0.0-test" });

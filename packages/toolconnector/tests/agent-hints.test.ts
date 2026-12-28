@@ -101,7 +101,7 @@ before(async () => {
   });
   const [clientT, serverT] = InMemoryTransport.createLinkedPair();
   server = new McpServer({ name: "tc-hints", version: "0.0.0" });
-  registerAllTools(server, state, registry, new ExternalMcpClient(logger), dir, logger, undefined, async () => false, async () => true, undefined, usage);
+  registerAllTools(server, state, registry, new ExternalMcpClient(logger), dir, logger, undefined, async () => false, async () => true, undefined, usage, undefined, { allowPrivateTargets: true });
   await server.connect(serverT);
   client = new Client({ name: "tc-hints-client", version: "0.0.0" });
   await client.connect(clientT);

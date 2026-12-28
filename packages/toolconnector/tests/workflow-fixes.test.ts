@@ -90,7 +90,7 @@ describe("answers found wrong by the workflow walk-through", () => {
     registry.register(createSearchEngine({ id: DEFAULT_ENGINE_ID, label: "mock", transport: "http", endpoint: BASE, timeoutMs: 5000, enabled: true } as any, DEFAULT_SCHEMA, logger));
     const [clientT, serverT] = InMemoryTransport.createLinkedPair();
     server = new McpServer({ name: "tc-wf", version: "0.0.0" });
-    registerAllTools(server, state, registry, new ExternalMcpClient(logger, dir), dir, logger, undefined, async () => false, async () => true);
+    registerAllTools(server, state, registry, new ExternalMcpClient(logger, dir), dir, logger, undefined, async () => false, async () => true, undefined, undefined, undefined, { allowPrivateTargets: true });
     await server.connect(serverT);
     // An app without question boxes.
     client = new Client({ name: "tc-wf-client", version: "0.0.0" });

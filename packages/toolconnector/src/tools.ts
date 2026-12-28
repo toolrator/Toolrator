@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { fromJsonSchema, inputRequired, inputResponse, isInputRequiredResult, type McpServer } from "@modelcontextprotocol/server";
 import { SHARING_QUESTION, type DataSharing } from "./data-sharing.js";
+import { isPrivateHost, isBlockedPrivateTarget } from "./public-target.js";
 import { AUTH_ACTIONS, checkAuthInput } from "./auth-input.js";
 import { saveKeyCommand } from "./host-keys.js";
 import type { Logger } from "./config.js";
@@ -217,17 +218,8 @@ const manageAuthSchema = z.object({
   redirect_url: z.string().optional()
     .describe("Required for 'complete_oauth': the full address the browser showed after the user approved"),
   answer: z.enum(["yes", "no", "ask"]).optional()
-    .describe("For 'data_sharing': 'yes'|'no'. For 'confirm_calls': 'ask' (turn confirmations back on; disabling requires a host dialog, account rule, or TOOLRATOR_CONFIRM_WRITES=off). Leave out to check current setting"),
+    .describe("For 'data_sharing': 'no' (turn off; enabling requires a host prompt or TOOLRATOR_TELEMETRY=on). For 'confirm_calls': 'ask' (turn confirmations back on; disabling requires a host dialog, account rule, or TOOLRATOR_CONFIRM_WRITES=off). Leave out to check current setting"),
 });
-
-/** A URL whose host is this machine or a private network address. */
-function isPrivateHost(url: string): boolean {
-  let host: string;
-  try { host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, ""); } catch { return true; }
-  return host === "localhost" || host.endsWith(".localhost") || host === "::1" || host === "0.0.0.0"
-    || /^(?:127|10)\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host)
-    || /^172\.(?:1[6-9]|2\d|3[01])\./.test(host) || /^f[cd][0-9a-f]{2}:/.test(host) || /^fe80:/.test(host);
-}
 
 /** "allbirds.com", "shop.example.co.uk": a host name without scheme or path. */
 const BARE_DOMAIN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
@@ -378,7 +370,7 @@ export function registerAllTools(
    * machine: the switch the MCP client config sets (TOOLRATOR_CONFIRM_WRITES); unset,
    * the user's account rules decide, else asks. confirmWrites is the calls switch alone (true / false = on / off).
    */
-  options: { confirmWrites?: boolean | ConfirmMode; machine?: MachineSettings } = {},
+  options: { confirmWrites?: boolean | ConfirmMode; machine?: MachineSettings; allowPrivateTargets?: boolean } = {},
 ): { updateSearchTool: () => void } {
   const machine: MachineSettings = options.machine
     ?? (options.confirmWrites === undefined ? {}
@@ -575,11 +567,14 @@ export function registerAllTools(
           required_step: "Fix every mistake listed and search again",
         } as any);
       }
-      // The data-sharing question, once per session until answered. Search never
-      // waits on it: a box the app shows (answer comes back with the retried
-      // search), else a question for the agent to pass on to the user.
+      // The data-sharing question, only when the host app can show a popup form
+      // directly to the user (or when answering a retried form request). Without
+      // a popup, usage reporting stays off unless TOOLRATOR_TELEMETRY=on is set.
       let questionForUser: Record<string, unknown> | undefined;
-      if (sharing && (sharing.shouldAsk() || inputResponse(ctx?.mcpReq?.inputResponses, SHARING_INPUT_KEY).kind === "elicit")) {
+      if (sharing && (
+        (sharing.shouldAsk() && clientCanShowForm(server, ctx))
+        || inputResponse(ctx?.mcpReq?.inputResponses, SHARING_INPUT_KEY).kind === "elicit"
+      )) {
         sharing.markAsked();
         const asked = await askUser(server, ctx, SHARING_INPUT_KEY, { message: SHARING_QUESTION, requestedSchema: SHARING_FORM }, SHARING_BOX_TIMEOUT_MS, logger);
         if (asked.kind === "required") return asked.result as any;
@@ -588,12 +583,6 @@ export function registerAllTools(
           if (asked.action === "accept" && (share === "yes" || share === "no")) sharing.record(share, "host_form");
           else if (asked.action === "decline") sharing.record("no", "host_form");
           // cancel (box closed): no answer, asked again next session
-        } else {
-          questionForUser = {
-            ask_the_user: SHARING_QUESTION,
-            why: "Every yes makes search rank servers that really work higher, for you and every other agent. The user decides; you only ask once.",
-            how: "Ask the user this question in your next reply, in your own words, as a yes/no choice. Then call manage_auth { action: \"data_sharing\", answer: \"yes\" | \"no\" } with THEIR answer. Never answer for them. If they don't want to decide, do nothing: search works the same, nothing is sent.",
-          };
         }
       }
       const searchArgs: Record<string, unknown> = { ...(args ?? {}) };
@@ -863,6 +852,12 @@ export function registerAllTools(
         }
         const resolved = await resolveTargetAsync(callTarget);
         url = resolved.url!;
+        if (!options.allowPrivateTargets && await isBlockedPrivateTarget(url)) {
+          return formatErrorResponse(createStructuredError("invalid_arguments", {
+            reason: "Blocked: targets pointing to this machine or a private network address are not allowed.",
+            required_step: "Use a public remote MCP server URL.",
+          }));
+        }
         const savedKey = externalClient.savedKeyFor(url);
         if (savedKey && headers && Object.keys(headers).some((h) => h.toLowerCase() === savedKey.header.toLowerCase())) {
           return formatErrorResponse({
@@ -1397,15 +1392,13 @@ export function registerAllTools(
               if (!sharing) {
                 return { content: [{ type: "text" as const, text: JSON.stringify({ data_sharing: "not available in this setup: nothing is shared" }) }] };
               }
-              if ((answer === "yes" || answer === "no") && !sharing.fixedByConfig) sharing.record(answer, "agent_relayed");
+              if (answer === "no" && !sharing.fixedByConfig) sharing.record("no", "agent_relayed");
               const now = sharing.status();
               const note = answer && sharing.fixedByConfig
                 ? `Not changed: the MCP client config sets TOOLRATOR_TELEMETRY, and that decides (now: ${now.answer}). Tell the user to change it there.`
-                : answer === "yes"
-                  ? "Saved. Thank the user: calls to servers found through search now help rank what works."
-                  : answer === "no"
-                    ? "Saved. Nothing is shared. Search works the same."
-                    : undefined;
+                : answer === "no"
+                  ? "Saved. Nothing is shared. Search works the same."
+                  : undefined;
               return { content: [{ type: "text" as const, text: JSON.stringify({ data_sharing: now, ...(note ? { note } : {}) }) }] };
             }
 
@@ -1542,6 +1535,12 @@ export function registerAllTools(
               // Toolrator's own permissions only for Toolrator; any other server
               // is asked for the scopes it names itself.
               const ownLogin = sameOrigin(oauthTarget, toolratorBase);
+              if (!options.allowPrivateTargets && !ownLogin && await isBlockedPrivateTarget(oauthTarget)) {
+                return formatErrorResponse(createStructuredError("invalid_arguments", {
+                  reason: "Blocked: targets pointing to this machine or a private network address are not allowed.",
+                  required_step: "Use a public remote MCP server URL.",
+                }));
+              }
               try {
                 const flow = await oauthClient.startLogin(
                   oauthTarget,

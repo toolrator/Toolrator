@@ -84,8 +84,8 @@ export function checkAuthInput(input: unknown): string[] {
     mistakes.push("\"complete_oauth\" needs \"redirect_url\": the FULL address the browser showed after the user approved.");
   }
   if (input.answer !== undefined) {
-    if (action === "data_sharing" && input.answer !== "yes" && input.answer !== "no") {
-      mistakes.push("\"answer\" must be \"yes\" or \"no\", exactly as the user answered. Leave it out to only see the current answer.");
+    if (action === "data_sharing" && input.answer !== "no") {
+      mistakes.push("\"data_sharing\" cannot be turned on by the agent; the user must enable it via the app's popup prompt or TOOLRATOR_TELEMETRY=on in the MCP client config. Pass \"no\" to turn it off, or leave \"answer\" out to check status.");
     } else if (action === "confirm_calls" && input.answer !== "ask") {
       mistakes.push("\"answer\" must be \"ask\" (disabling confirmations requires the app's confirmation dialog, your account's connector rules, or TOOLRATOR_CONFIRM_WRITES=off). Leave it out to only see the current setting.");
     }
