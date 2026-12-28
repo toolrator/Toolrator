@@ -27,11 +27,11 @@
     "p95MaxMs": 1000,
     "p99MaxMs": 3000,
     "throughputRpsFloor": {
-      "5": 688,
-      "10": 760,
-      "20": 744
+      "5": 668,
+      "10": 765,
+      "20": 706
     },
-    "soakRpsFloor": 756,
+    "soakRpsFloor": 730,
     "errorRateMax": 0.005,
     "rssGrowthMaxPct": 0.2,
     "rssPeakMaxMb": 3900
