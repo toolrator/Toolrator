@@ -270,7 +270,7 @@ export class MemorySearchAdapter implements SearchAdapter, LabelStore {
       _rank: offset + idx + 1,
     }));
 
-    return { hits, total, offset, limit, processingTimeMs: performance.now() - t0 };
+    return { hits, total, offset, limit, processingTimeMs: performance.now() - t0, lexicalTotal: total };
   }
 
   async getToolDocumentCount(): Promise<number> {

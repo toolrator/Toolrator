@@ -42,6 +42,7 @@ Full guide for every app at **[toolrator.org/install](https://toolrator.org/inst
 | **VS Code** | [**Install in VS Code**](https://insiders.vscode.dev/redirect/mcp/install?name=toolrator&config=%7B%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40toolrator%2Ftoolconnector%40latest%22%5D%7D) &nbsp;&middot;&nbsp; [**Insiders**](https://insiders.vscode.dev/redirect/mcp/install?name=toolrator&config=%7B%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40toolrator%2Ftoolconnector%40latest%22%5D%7D&quality=insiders) |
 | **Claude Desktop** *(no Node needed)* | Download [**`toolrator.mcpb`**](https://toolrator.org/install/toolrator.mcpb) &rarr; **Settings &rarr; Desktop app &rarr; Extensions &rarr; Manage** and drag it in |
 | **Kiro** | [**Install in Kiro**](https://kiro.dev/launch/mcp/add?name=toolrator&config=%7B%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40toolrator%2Ftoolconnector%40latest%22%5D%7D) |
+| **OpenCode** | `opencode mcp add toolrator --global -- npx -y @toolrator/toolconnector@latest` |
 
 **Any stdio MCP client (Node.js &ge; 20):**
 
@@ -55,6 +56,26 @@ Full guide for every app at **[toolrator.org/install](https://toolrator.org/inst
   }
 }
 ```
+
+<details>
+<summary><b>OpenCode manual config (<code>opencode.json</code>)</b></summary>
+<br />
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "toolrator": {
+        "type": "local",
+        "command": ["npx", "-y", "@toolrator/toolconnector@latest"]
+      }
+    }
+  }
+}
+```
+
+</details>
 
 ### Try this right after installing
 
@@ -121,13 +142,13 @@ Check any domain at **[toolrator.org/research/mcp-web](https://toolrator.org/res
 
 ## Research & Open Data
 
-Live measurements at **[toolrator.org/research](https://toolrator.org/research)** (updated 25 December 2026):
+Live measurements at **[toolrator.org/research](https://toolrator.org/research)** (updated 28 December 2026):
 
-- **[Public tool probe](https://toolrator.org/research/report)** — Health, login wall, paywall, and error rates across 321,373 called read-only tools on 73,743 servers.
+- **[Public tool probe](https://toolrator.org/research/report)** — Health, login wall, paywall, and error rates across 336,553 called read-only tools on 76,361 active servers.
 - **[Remote MCP search comparison](https://toolrator.org/research/remote-mcp-search)** — 16 remote MCP search engines compared side by side. Toolrator ranked highest at 7.5/10 (and also returned unrelated results on the fake-search test — tracked for fixing).
 - **[Browser vs. direct](https://toolrator.org/research/browser-vs-direct)** — **11.6× fewer tokens** (30.7M vs. 2.65M) and **3.9× faster** across 11 live tasks.
-- **[MCP on the web](https://toolrator.org/research/mcp-web)** — Weekly tracker: **19 of 1,461** (1.30%) top reachable websites speak MCP.
-- **[Tool labels & protocols](https://toolrator.org/research/catalog)** — 612,316 indexed tools across 73,743 active sites (cost, login, and protocol breakdown).
+- **[MCP on the web](https://toolrator.org/research/mcp-web)** — Weekly tracker: **20 of 1,467** (1.36%) top reachable websites speak MCP.
+- **[Tool labels & protocols](https://toolrator.org/research/catalog)** — 633,867 indexed tools across 76,361 active sites (cost, login, and protocol breakdown).
 - **[Search index export](https://toolrator.org/docs/search/search-index-dump)** — Downloadable ZIP archive containing `servers.json` (free account required).
 
 ---

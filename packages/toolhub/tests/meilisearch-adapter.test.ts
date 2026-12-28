@@ -425,4 +425,59 @@ test("cleanupStaleStagingIndexes deletes only old orphaned staging indexes", asy
   assert.deepEqual(deleted, ["mcp_servers_stage_old"]);
 });
 
+test("searchTools reports lexicalTotal for hybrid and non-hybrid queries and fails open", async () => {
+  const calls: Array<Record<string, unknown>> = [];
+  let failLexical = false;
+  const adapter = new MeiliSearchAdapter({
+    url: "http://localhost:7700",
+    searchKey: "",
+    adminKey: "",
+    indexName: "mcp_servers",
+    toolIndexName: "mcp_tools",
+  });
+  Object.assign(adapter, {
+    searchClient: {
+      index: () => ({
+        search: async (_q: unknown, params: Record<string, unknown>) => {
+          calls.push(params);
+          if (params.limit === 0) {
+            if (failLexical) throw Object.assign(new Error("boom"), { httpStatus: 400 });
+            return { hits: [], estimatedTotalHits: 0, processingTimeMs: 1 };
+          }
+          return {
+            hits: [{ id: "t1", server_mcp_name: "s/a", tool_name: "foo" }],
+            estimatedTotalHits: 999,
+            processingTimeMs: 5,
+          };
+        },
+      }),
+    },
+  });
+
+  // Hybrid query: runs parallel/follow-up limit=0 lexical query with same filter
+  const hybridRes = await adapter.searchTools("zzqxj blorpt", {
+    vector: [0.1, 0.2],
+    tags: ["web"],
+    limit: 5,
+  });
+  assert.equal(hybridRes.lexicalTotal, 0);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].limit, 0);
+  assert.equal(calls[1].filter, 'tags = "web"');
+  assert.equal(calls[1].hybrid, undefined);
+
+  // Non-hybrid query: reuses estimatedTotalHits without an extra request
+  calls.length = 0;
+  const lexRes = await adapter.searchTools("foo", { limit: 5 });
+  assert.equal(lexRes.lexicalTotal, 999);
+  assert.equal(calls.length, 1);
+
+  // Lexical count failure: leaves lexicalTotal undefined so callers fail open
+  calls.length = 0;
+  failLexical = true;
+  const failOpenRes = await adapter.searchTools("foo", { vector: [0.1, 0.2], limit: 5 });
+  assert.equal(failOpenRes.lexicalTotal, undefined);
+});
+
+
 

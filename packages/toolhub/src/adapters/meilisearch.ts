@@ -861,6 +861,21 @@ export class MeiliSearchAdapter implements SearchAdapter, LabelStore {
       }
     }
 
+    let lexicalTotal: number | undefined;
+    if (searchParams.hybrid) {
+      try {
+        const lexical = await this.searchWithRetry(index, query || null, {
+          limit: 0,
+          ...(searchParams.filter ? { filter: searchParams.filter } : {}),
+        });
+        lexicalTotal = lexical.estimatedTotalHits ?? 0;
+      } catch {
+        // Leave undefined so callers fail open if the lexical count fails.
+      }
+    } else {
+      lexicalTotal = response.estimatedTotalHits ?? response.hits.length;
+    }
+
     const hits: ToolDocumentHit[] = response.hits.map((hit, idx) => ({
       ...hit,
       _rank: offset + idx + 1,
@@ -872,6 +887,7 @@ export class MeiliSearchAdapter implements SearchAdapter, LabelStore {
       offset,
       limit,
       processingTimeMs: response.processingTimeMs ?? 0,
+      ...(lexicalTotal !== undefined ? { lexicalTotal } : {}),
     };
   }
 

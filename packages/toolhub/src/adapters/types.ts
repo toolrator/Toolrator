@@ -425,6 +425,8 @@ export interface SearchResult {
     filteredOut?: number;
     /** True when `total` counts only the retrieved candidate window (so deeper pages or stricter pool filters can shift it). */
     totalIsLowerBound?: boolean;
+    /** True when neither the server nor the tool index matched any query term lexically (hybrid vector-only guesses suppressed). */
+    noLexicalMatch?: boolean;
   };
 }
 
@@ -474,6 +476,8 @@ export interface ToolSearchResult {
   offset: number;
   limit: number;
   processingTimeMs: number;
+  /** Exact engine-side keyword match count (before hybrid semantic union). */
+  lexicalTotal?: number;
 }
 
 /**

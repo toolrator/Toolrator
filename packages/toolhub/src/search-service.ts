@@ -548,6 +548,38 @@ export class SearchService {
     if (identityResult) serverResult.hits = withIdentity(backendHits);
     toolResult = searchedTools;
 
+    // Suppress pure-vector nearest neighbors when neither index matched a
+    // single term lexically (small E5 embeddings place nonsense tightly near
+    // corpus hub vectors with 0.90+ raw hybrid scores). Fail open whenever
+    // either lexical count is unavailable (undefined).
+    if (
+      useToolIndex &&
+      serverResult.lexicalTotal === 0 &&
+      toolResult?.lexicalTotal === 0 &&
+      identity.length === 0
+    ) {
+      const includeFacets = sanitizedOptions.view !== "summary" || sanitizedOptions.includeFacets === true;
+      const emptyResult: SearchResult = {
+        hits: [],
+        toolHits: [],
+        total: 0,
+        offset,
+        limit,
+        processingTimeMs: Math.max(serverResult.processingTimeMs, toolResult.processingTimeMs ?? 0),
+        ...(includeFacets ? { facets: {} } : {}),
+        intent: this.config.intentFallback,
+        intentConfidence: 0,
+        diagnostics: {
+          serverHits: 0,
+          toolHits: 0,
+          usedToolIndex: true,
+          noLexicalMatch: true,
+        },
+      };
+      if (!capacityFallback && cacheGeneration === this.cacheGeneration) this.resultCache.set(cacheKey, emptyResult);
+      return emptyResult;
+    }
+
     // 3. Intent classification (server-first heuristic, D7)
     const intent = this.classifyIntent({
       query,

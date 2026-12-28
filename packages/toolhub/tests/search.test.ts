@@ -2034,6 +2034,68 @@ describe("count parity across pages and filter modes", () => {
     assert.strictEqual(res.diagnostics?.totalIsLowerBound, true);
   });
 
+  test("suppresses vector-only results when both server and tool indexes have zero lexical matches", async () => {
+    const { adapter, service } = makeService({
+      TOOLHUB_TOOL_INDEX_ENABLED: "true",
+      TOOLHUB_SEARCH_SERVER_TOP_K: "20",
+      TOOLHUB_SEARCH_TOOL_TOP_K: "50",
+      SEARCH_MAX_LIMIT: "20",
+    });
+    await service.indexer.indexBatch(
+      [
+        {
+          mcp_name: "hub/unrelated",
+          display_name: "Unrelated Hub Server",
+          description: "Affiliate link helper",
+          tags: [],
+          auth_status: "open",
+          health_status: "healthy",
+          capabilities: { tools: [{ name: "make_link", description: "Create a link" }] },
+        },
+      ],
+      true,
+    );
+    const origSearch = adapter.search.bind(adapter);
+    const origSearchTools = adapter.searchTools.bind(adapter);
+    // Simulate hybrid search returning a hub hit even though lexicalTotal is 0 on both indexes.
+    adapter.search = async (q, opts) => {
+      if (opts?.identityOnly) return { hits: [], total: 0, offset: 0, limit: 20, processingTimeMs: 1 };
+      const all = await origSearch("", { limit: 10 });
+      return { ...all, lexicalTotal: 0 };
+    };
+    adapter.searchTools = async (_q, opts) => {
+      const all = await origSearchTools("", { limit: opts?.limit ?? 10 });
+      return { ...all, lexicalTotal: 0 };
+    };
+
+    const fakeRes = await service.search("zzqxj non-existent fictional mars toaster service", { limit: 5 });
+    assert.deepStrictEqual(fakeRes.hits, []);
+    assert.deepStrictEqual(fakeRes.toolHits, []);
+    assert.strictEqual(fakeRes.total, 0);
+    assert.strictEqual(fakeRes.diagnostics?.noLexicalMatch, true);
+    assert.strictEqual(fakeRes.diagnostics?.totalIsLowerBound, undefined);
+
+    // Fails open if tool lexicalTotal is unavailable (undefined).
+    service.clearCache();
+    adapter.searchTools = async (_q, opts) => {
+      const all = await origSearchTools("", { limit: opts?.limit ?? 10 });
+      return { ...all, lexicalTotal: undefined };
+    };
+    const failOpenRes = await service.search("zzqxj non-existent fictional mars toaster service", { limit: 5 });
+    assert.ok(failOpenRes.hits.length > 0, "must fail open when tool lexicalTotal is unavailable");
+    assert.strictEqual(failOpenRes.diagnostics?.noLexicalMatch, undefined);
+
+    // Keeps results when at least one index has a lexical match.
+    service.clearCache();
+    adapter.searchTools = async (_q, opts) => {
+      const all = await origSearchTools("", { limit: opts?.limit ?? 10 });
+      return { ...all, lexicalTotal: 1 };
+    };
+    const toolMatchRes = await service.search("affiliate link", { limit: 5 });
+    assert.ok(toolMatchRes.hits.length > 0, "must keep results when tools match lexically");
+    assert.strictEqual(toolMatchRes.diagnostics?.noLexicalMatch, undefined);
+  });
+
   test("empty deep page with zero matches reports total 0 instead of offset", async () => {
     const { service } = makeService({
       TOOLHUB_TOOL_INDEX_ENABLED: "true",
