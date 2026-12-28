@@ -20,11 +20,10 @@
 ---
 
 <div align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./.github/assets/demo_flow_dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="./.github/assets/demo_flow_light.svg" />
-    <img src="./.github/assets/demo_flow_light.svg" alt="Example flow: ask for live Earth events, Toolrator finds earthbrowser.com/mcp, calls it directly from your machine, and returns 3 active events." width="100%" />
-  </picture>
+  <a href="https://toolrator.org/research/browser-vs-direct">
+    <img src="./.github/assets/browser-vs-direct-15s.gif" alt="Side-by-side comparison: browser agent takes 5:22 to check London Marriott hotel prices, while Toolconnector finishes in 0:35 via direct MCP calls." width="100%" />
+  </a>
+  <p><strong>Browser: 5:22</strong> &nbsp;&middot;&nbsp; <strong>Direct (Toolconnector): 0:35</strong> &nbsp;&middot;&nbsp; <a href="https://toolrator.org/research/browser-vs-direct">Full benchmark</a></p>
 </div>
 
 ---
@@ -66,6 +65,14 @@ Find a free, no-login MCP site for live Earth events and tell me the top 3 notab
 ```
 
 It finds [**EarthBrowser**](https://earthbrowser.com/mcp) (free, no login, 11 read-only tools) and calls it straight from your machine — zero configuration.
+
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./.github/assets/demo_flow_dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./.github/assets/demo_flow_light.svg" />
+    <img src="./.github/assets/demo_flow_light.svg" alt="Example flow: ask for live Earth events, Toolrator finds earthbrowser.com/mcp, calls it directly from your machine, and returns 3 active events." width="100%" />
+  </picture>
+</div>
 
 ### Built to stay out of the way
 
