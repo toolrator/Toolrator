@@ -45,6 +45,16 @@ Package versions are independent; each version heading identifies its package an
 - Toolhub bounds search/cache work and concurrent index mutations, improves service-name matching, and isolates custom catalogs' tool indexes and embedding metadata.
 - Contributor setup commands, branch links, and user-facing npm commands now use the current public layout and `@latest` where appropriate.
 
+## [`@toolrator/toolconnector` 0.6.0](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.6.0) - 2026-12-29
+
+Adds one-shot CLI subcommands to `@toolrator/toolconnector` and four agent skills under `skills/` for searching, inspecting, calling remote MCP sites, discovering APIs, and checking domain readiness.
+
+### Added
+
+- **Toolconnector CLI:** added `search`, `tools`, `call`, `rpc`, `discover`, `help`/`--help`/`-h`, and `--version`/`-v` subcommands, reusing the same tool handlers and safety checks as stdio MCP mode (private/local target blocking, host-bound saved keys, fail-closed write confirmation, argument validation, origin tags, error classification, and binary media omission). Data commands print one JSON object to stdout and keep logs on stderr; `call` and `rpc` accept `-` to read JSON arguments from stdin (1 MiB cap). No-argument stdio MCP mode, `key`, and `oauth-app` remain unchanged.
+- **Agent skills (`skills/`):** added `mcp-search`, `remote-mcp`, `api-discovery`, and `domain-check` (`SKILL.md`).
+- **Plugins:** bumped pinned plugin MCP configs and manifests to `@toolrator/toolconnector@0.6.0`.
+
 ## [`@toolrator/toolconnector` 0.5.14](https://github.com/toolrator/Toolrator/releases/tag/toolconnector-v0.5.14) - 2026-12-28
 
 Blocks local and private network targets on direct calls, OAuth logins, and redirects, and prevents agents from enabling usage reporting via `manage_auth`.

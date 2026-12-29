@@ -487,6 +487,11 @@ export function isDirectEntry(
 
 const isDirectRun = isDirectEntry(import.meta.url, process.argv[1]);
 
+const CLI_COMMANDS = new Set([
+  "search", "tools", "call", "rpc", "discover",
+  "help", "--help", "-h", "--version", "-v",
+]);
+
 if (isDirectRun && process.argv[2] === "key") {
   // `toolconnector key set <host>`: the user saves a key in a terminal (key-cli.ts).
   import("./key-cli.js")
@@ -500,6 +505,23 @@ if (isDirectRun && process.argv[2] === "key") {
   // `toolconnector oauth-app set <server-url> <client-id>`: the user's own app for a login (oauth-app-cli.ts).
   import("./oauth-app-cli.js")
     .then(({ runOauthAppCli }) => runOauthAppCli(process.argv.slice(3), loadConfig().configDir))
+    .then((code) => process.exit(code))
+    .catch((err) => {
+      console.error("[toolconnector:fatal]", err);
+      process.exit(1);
+    });
+} else if (isDirectRun && CLI_COMMANDS.has(process.argv[2])) {
+  // One-shot CLI mode: `toolconnector search|tools|call|rpc|discover|help|--version` (cli.ts).
+  import("./cli.js")
+    .then(({ runCli }) => runCli(process.argv.slice(2), {
+      createServer: createConnectorServer,
+      pickRemoteBaseUrl,
+      applySearchConfig,
+      pullRemoteConfig,
+      fallbackBase,
+      withDeadline,
+      bootDeadlineMs: BOOT_REMOTE_DEADLINE_MS,
+    }))
     .then((code) => process.exit(code))
     .catch((err) => {
       console.error("[toolconnector:fatal]", err);
@@ -568,7 +590,7 @@ export function adoptRemoteEngines(
 }
 
 /** The server the connector uses when none answered: in toolpanel mode never the hosted upstream. */
-function fallbackBase(config: ToolconnectorConfig): string {
+export function fallbackBase(config: ToolconnectorConfig): string {
   return config.searchConfigMode === "toolpanel" && config.toolpanelUrl ? config.toolpanelUrl : config.authUrl;
 }
 
@@ -577,7 +599,7 @@ function fallbackBase(config: ToolconnectorConfig): string {
  * Mutates `registry` directly rather than replacing it, because tool handlers
  * hold a reference to the same instance.
  */
-async function applySearchConfig(
+export async function applySearchConfig(
   cfg: EffectiveSearchConfig,
   registry: SearchRegistry,
   config: ToolconnectorConfig,
@@ -634,7 +656,7 @@ async function applySearchConfig(
 const VERIFY_KEY_MAX_RETRIES = 2;
 const VERIFY_KEY_RETRY_DELAY_MS = 400;
 
-async function pullRemoteConfig(
+export async function pullRemoteConfig(
   apiKey: string,
   config: ToolconnectorConfig,
   stateManager: ConnectorStateManager,

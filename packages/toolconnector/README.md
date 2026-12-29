@@ -207,6 +207,24 @@ A tool answer that asks for a key or login carries a `login_needed` block instea
 
 Since `toolconnector` is a standard stdio MCP server, it can be added to any compliant host.
 
+### One-shot CLI (0.6.0+)
+
+You can also run single commands directly from a terminal or agent skill without registering a stdio MCP server (every data command prints one JSON object to stdout and logs to stderr; exit code `0` on success, `1` on error):
+
+```bash
+npx -y @toolrator/toolconnector@latest search "weather forecast" --login none --exclude-paid --limit 5
+npx -y @toolrator/toolconnector@latest tools cloudflare.com --match "dns"
+npx -y @toolrator/toolconnector@latest call https://earthbrowser.com/mcp get_earth_now '{"limit":3}'
+echo '{"limit":3}' | npx -y @toolrator/toolconnector@latest call https://earthbrowser.com/mcp get_earth_now -
+npx -y @toolrator/toolconnector@latest rpc https://example.com/mcp resources/list
+npx -y @toolrator/toolconnector@latest discover cloudflare.com
+npx -y @toolrator/toolconnector@latest --help
+```
+
+CLI mode reuses the same safety checks as MCP mode (private-target blocking, host-bound saved keys, argument checks, origin tags, and error classification). Non-read-only calls using saved keys or logins fail closed with `not_confirmed` in CLI mode unless allowed by `TOOLRATOR_CONFIRM_WRITES=off` or your account's connector rules.
+
+Run with no arguments to start the stdio MCP server (default). `key` and `oauth-app` subcommands remain unchanged.
+
 ### ⚙️ Environment Configuration
 
 You can configure `toolconnector` via plain environment variables. There is no `.env` loader — set the variables in your MCP client config (most clients support an `env` block per server, e.g. the `env` object next to `command`/`args` in Claude Desktop's `mcpServers` entry) or export them in the shell that launches the connector. `.env.example` documents every knob as a reference.

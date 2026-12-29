@@ -145,7 +145,7 @@ Check any domain at **[toolrator.org/research/mcp-web](https://toolrator.org/res
 Live measurements at **[toolrator.org/research](https://toolrator.org/research)** (updated 28 December 2026):
 
 - **[Public tool probe](https://toolrator.org/research/report)** — Health, login wall, paywall, and error rates across 336,553 called read-only tools on 76,361 active servers.
-- **[Remote MCP search comparison](https://toolrator.org/research/remote-mcp-search)** — 16 remote MCP search engines compared side by side. Toolrator ranked highest at 7.5/10 (and also returned unrelated results on the fake-search test — tracked for fixing).
+- **[Remote MCP search comparison](https://toolrator.org/research/remote-mcp-search)** — 16 remote MCP search engines compared side by side. Toolrator ranked highest at 7.5/10 (returned unrelated results on the fake-search test on 24 December 2026; fixed for zero-word-match queries on 28 December 2026).
 - **[Browser vs. direct](https://toolrator.org/research/browser-vs-direct)** — **11.6× fewer tokens** (30.7M vs. 2.65M) and **3.9× faster** across 11 live tasks.
 - **[MCP on the web](https://toolrator.org/research/mcp-web)** — Weekly tracker: **20 of 1,467** (1.36%) top reachable websites speak MCP.
 - **[Tool labels & protocols](https://toolrator.org/research/catalog)** — 633,867 indexed tools across 76,361 active sites (cost, login, and protocol breakdown).
