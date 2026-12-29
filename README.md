@@ -13,9 +13,19 @@
     <a href="https://github.com/toolrator/Toolrator/actions"><img src="https://img.shields.io/github/actions/workflow/status/toolrator/Toolrator/.github/workflows/toolconnector-ci.yml?style=flat-square&label=CI" alt="CI status" /></a>
     <a href="https://toolrator.org/research/mcp-web?domain=toolrator.org"><img src="https://toolrator.org/api/badge/toolrator.org.svg" alt="agent web: ready" /></a>
   </p>
+
+  <p>
+    <strong>English</strong> &middot;
+    <a href="./README.zh-CN.md">简体中文</a> &middot;
+    <a href="./README.ja.md">日本語</a> &middot;
+    <a href="./README.ko.md">한국어</a> &middot;
+    <a href="./README.de.md">Deutsch</a>
+  </p>
 </div>
 
-**Toolrator is an open-source search engine for the agent web.** Give your AI agent one local connector, and it can find working remote MCP sites and call them straight from your machine — **no cloud proxy, no lock-in, no manual setup for every site.**
+## Skip the browser. Call the site directly.
+
+**Toolrator is an open-source search engine for the agent web.** Give your AI agent one local connector to find 76,000+ live remote MCP sites and call them straight from your machine: no cloud proxy, no lock-in, no per-site setup.
 
 ---
 
@@ -87,7 +97,7 @@ Paste this prompt into your agent:
 Find a free, no-login MCP site for live Earth events and tell me the top 3 notable events happening right now (storms, earthquakes, or volcanoes).
 ```
 
-It finds [**EarthBrowser**](https://earthbrowser.com/mcp) (free, no login, 11 read-only tools) and calls it straight from your machine — zero configuration.
+It finds [**EarthBrowser**](https://earthbrowser.com/mcp) (free, no login, read-only tools) and calls it straight from your machine — zero configuration.
 
 <div align="center">
   <picture>
@@ -120,7 +130,7 @@ Your agent gets **3 tools** instead of hundreds of unused schemas: `search_mcp_e
 
 | Package | Registry | What it does |
 | :--- | :--- | :--- |
-| [**`packages/toolconnector`**](./packages/toolconnector/README.md) | [`@toolrator/toolconnector`](https://www.npmjs.com/package/@toolrator/toolconnector) | Local stdio MCP client that searches the agent web, resolves domains, and calls remote endpoints directly. |
+| [**`packages/toolconnector`**](./packages/toolconnector/README.md) | [`@toolrator/toolconnector`](https://www.npmjs.com/package/@toolrator/toolconnector) | Local stdio MCP client that searches the agent web, resolves domains, and calls remote endpoints directly (`0.6.0+` also supports one-shot CLI commands). |
 | [**`packages/toolhub`**](./packages/toolhub/README.md) | Source / Docker | Self-contained search engine and crawler with embedded SQLite catalog, `.well-known` discovery, and health/auth probing. |
 | [**`packages/toolpanel`**](./packages/toolpanel/README.md) | [`@toolrator/toolpanel`](https://www.npmjs.com/package/@toolrator/toolpanel) | Local web UI for managing search backends and administering a self-hosted Toolhub index (loopback only). |
 
