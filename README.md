@@ -3,7 +3,7 @@
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="./.github/assets/hero_banner_dark.svg" />
       <source media="(prefers-color-scheme: light)" srcset="./.github/assets/hero_banner_light.svg" />
-      <img src="./.github/assets/hero_banner_light.svg" alt="Toolrator — Find and call any MCP server directly." width="100%" />
+      <img src="./.github/assets/hero_banner_light.svg" alt="Toolrator: Search engine for the agent web." width="100%" />
     </picture>
   </a>
 

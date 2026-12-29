@@ -1,9 +1,9 @@
 <div align="center">
   <a href="https://toolrator.org">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="./.github/assets/hero_banner_dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="./.github/assets/hero_banner_light.svg" />
-      <img src="./.github/assets/hero_banner_light.svg" alt="Toolrator: MCP 対応サイトを見つけて直接呼び出す。" width="100%" />
+      <source media="(prefers-color-scheme: dark)" srcset="./.github/assets/hero_banner_dark.ja.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="./.github/assets/hero_banner_light.ja.svg" />
+      <img src="./.github/assets/hero_banner_light.ja.svg" alt="Toolrator：エージェント Web の検索エンジン。" width="100%" />
     </picture>
   </a>
 
@@ -101,9 +101,9 @@ Find a free, no-login MCP site for live Earth events and tell me the top 3 notab
 
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./.github/assets/demo_flow_dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="./.github/assets/demo_flow_light.svg" />
-    <img src="./.github/assets/demo_flow_light.svg" alt="動作例: リアルタイムの地球イベントを尋ねると、Toolrator が earthbrowser.com/mcp を見つけて直接呼び出し、3 件のイベントを返します。" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="./.github/assets/demo_flow_dark.ja.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./.github/assets/demo_flow_light.ja.svg" />
+    <img src="./.github/assets/demo_flow_light.ja.svg" alt="動作例: リアルタイムの地球イベントを尋ねると、Toolrator が earthbrowser.com/mcp を見つけて直接呼び出し、3 件のイベントを返します。" width="100%" />
   </picture>
 </div>
 

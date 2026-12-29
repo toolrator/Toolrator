@@ -1,9 +1,9 @@
 <div align="center">
   <a href="https://toolrator.org">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="./.github/assets/hero_banner_dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="./.github/assets/hero_banner_light.svg" />
-      <img src="./.github/assets/hero_banner_light.svg" alt="Toolrator：直接查找并调用任何 MCP 网站。" width="100%" />
+      <source media="(prefers-color-scheme: dark)" srcset="./.github/assets/hero_banner_dark.zh-CN.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="./.github/assets/hero_banner_light.zh-CN.svg" />
+      <img src="./.github/assets/hero_banner_light.zh-CN.svg" alt="Toolrator：面向 Agent Web 的搜索引擎。" width="100%" />
     </picture>
   </a>
 
@@ -101,9 +101,9 @@ Find a free, no-login MCP site for live Earth events and tell me the top 3 notab
 
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./.github/assets/demo_flow_dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="./.github/assets/demo_flow_light.svg" />
-    <img src="./.github/assets/demo_flow_light.svg" alt="示例流程：询问实时地球事件，Toolrator 找到 earthbrowser.com/mcp，直接从本地调用并返回 3 个活跃事件。" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="./.github/assets/demo_flow_dark.zh-CN.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./.github/assets/demo_flow_light.zh-CN.svg" />
+    <img src="./.github/assets/demo_flow_light.zh-CN.svg" alt="示例流程：询问实时地球事件，Toolrator 找到 earthbrowser.com/mcp，直接从本地调用并返回 3 个活跃事件。" width="100%" />
   </picture>
 </div>
 

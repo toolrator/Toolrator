@@ -1,9 +1,9 @@
 <div align="center">
   <a href="https://toolrator.org">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="./.github/assets/hero_banner_dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="./.github/assets/hero_banner_light.svg" />
-      <img src="./.github/assets/hero_banner_light.svg" alt="Toolrator: MCP-Websites finden und direkt aufrufen." width="100%" />
+      <source media="(prefers-color-scheme: dark)" srcset="./.github/assets/hero_banner_dark.de.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="./.github/assets/hero_banner_light.de.svg" />
+      <img src="./.github/assets/hero_banner_light.de.svg" alt="Toolrator: Suchmaschine fürs Agenten-Web." width="100%" />
     </picture>
   </a>
 
@@ -101,9 +101,9 @@ Er findet [**EarthBrowser**](https://earthbrowser.com/mcp) (kostenlos, ohne Logi
 
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./.github/assets/demo_flow_dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="./.github/assets/demo_flow_light.svg" />
-    <img src="./.github/assets/demo_flow_light.svg" alt="Ablauf: Du fragst nach aktuellen Erd-Ereignissen, Toolrator findet earthbrowser.com/mcp, ruft es direkt auf und liefert 3 Ergebnisse." width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="./.github/assets/demo_flow_dark.de.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./.github/assets/demo_flow_light.de.svg" />
+    <img src="./.github/assets/demo_flow_light.de.svg" alt="Ablauf: Du fragst nach aktuellen Erd-Ereignissen, Toolrator findet earthbrowser.com/mcp, ruft es direkt auf und liefert 3 Ergebnisse." width="100%" />
   </picture>
 </div>
 

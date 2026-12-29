@@ -1,9 +1,9 @@
 <div align="center">
   <a href="https://toolrator.org">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="./.github/assets/hero_banner_dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="./.github/assets/hero_banner_light.svg" />
-      <img src="./.github/assets/hero_banner_light.svg" alt="Toolrator: MCP 사이트를 찾고 바로 호출하세요." width="100%" />
+      <source media="(prefers-color-scheme: dark)" srcset="./.github/assets/hero_banner_dark.ko.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="./.github/assets/hero_banner_light.ko.svg" />
+      <img src="./.github/assets/hero_banner_light.ko.svg" alt="Toolrator: 에이전트 웹을 위한 검색 엔진." width="100%" />
     </picture>
   </a>
 
@@ -101,9 +101,9 @@ Find a free, no-login MCP site for live Earth events and tell me the top 3 notab
 
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./.github/assets/demo_flow_dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="./.github/assets/demo_flow_light.svg" />
-    <img src="./.github/assets/demo_flow_light.svg" alt="동작 예시: 실시간 지구 이벤트를 물으면 Toolrator가 earthbrowser.com/mcp를 찾아 직접 호출하고 3개 이벤트를 반환합니다." width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="./.github/assets/demo_flow_dark.ko.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./.github/assets/demo_flow_light.ko.svg" />
+    <img src="./.github/assets/demo_flow_light.ko.svg" alt="동작 예시: 실시간 지구 이벤트를 물으면 Toolrator가 earthbrowser.com/mcp를 찾아 직접 호출하고 3개 이벤트를 반환합니다." width="100%" />
   </picture>
 </div>
 
