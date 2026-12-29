@@ -77,6 +77,8 @@ Full guide for every app at **[toolrator.org/install](https://toolrator.org/inst
 
 </details>
 
+**Agent skills (CLI, no MCP setup):** `npx skills add toolrator/Toolrator` (adds `mcp-search`, `remote-mcp`, `api-discovery`, and `domain-check`).
+
 ### Try this right after installing
 
 Paste this prompt into your agent:
