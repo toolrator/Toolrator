@@ -1903,11 +1903,13 @@ export class CatalogStore {
    */
   getCatalogStats(options: { bypassCache?: boolean; cacheMs?: number } = {}): CatalogOverviewStats {
     const now = Date.now();
-    const cacheMs = options.cacheMs ?? 60_000;
+    const cacheMs = options.cacheMs ?? 5 * 60_000;
     if (!options.bypassCache && this.statsCache && now < this.statsCache.expiresAt) {
       return this.statsCache.value;
     }
 
+    // Single pass over `sites` for status, health, auth, protocol, popularity,
+    // and unknown-reason counts (replaces 5 separate full scans).
     const sRow = this.db
       .prepare(
         `SELECT
@@ -1924,11 +1926,25 @@ export class CatalogStore {
            SUM(CASE WHEN status = 'active' AND COALESCE(auth_detected_level, auth_level, 'unknown') NOT IN ('open', 'none', 'partial', 'required') THEN 1 ELSE 0 END) AS auth_unknown,
            SUM(CASE WHEN status = 'active' AND tools_crawl_status IN ('ok', 'listed') THEN 1 ELSE 0 END) AS tools_crawl_listed,
            SUM(CASE WHEN status = 'active' AND tools_crawl_status = 'auth_required' THEN 1 ELSE 0 END) AS tools_crawl_auth_required,
-           SUM(CASE WHEN status = 'active' AND tools_crawl_status = 'payment_required' THEN 1 ELSE 0 END) AS tools_crawl_payment_required
+           SUM(CASE WHEN status = 'active' AND tools_crawl_status = 'payment_required' THEN 1 ELSE 0 END) AS tools_crawl_payment_required,
+           SUM(CASE WHEN status = 'active' AND popularity > 0 THEN 1 ELSE 0 END) AS with_pop,
+           COALESCE(SUM(CASE WHEN status = 'active' THEN popularity ELSE 0 END), 0) AS total_score,
+           SUM(CASE WHEN status = 'active' AND protocol_version = '2026-07-28' THEN 1 ELSE 0 END) AS proto_v2026,
+           SUM(CASE WHEN status = 'active' AND protocol_version = '2025-11-25' THEN 1 ELSE 0 END) AS proto_v2025,
+           SUM(CASE WHEN status = 'active' AND protocol_version IS NOT NULL AND protocol_version != '' AND protocol_version NOT IN ('2026-07-28', '2025-11-25') THEN 1 ELSE 0 END) AS proto_other,
+           SUM(CASE WHEN status = 'active' AND (protocol_version IS NULL OR protocol_version = '') THEN 1 ELSE 0 END) AS proto_unknown,
+           SUM(CASE WHEN status = 'active' AND COALESCE(auth_detected_level, auth_level, 'unknown') NOT IN ('open', 'none', 'partial', 'required') AND health_status = 'unhealthy' THEN 1 ELSE 0 END) AS auth_unk_unhealthy,
+           SUM(CASE WHEN status = 'active' AND COALESCE(auth_detected_level, auth_level, 'unknown') NOT IN ('open', 'none', 'partial', 'required') AND health_status = 'needs_address' THEN 1 ELSE 0 END) AS auth_unk_needs_address,
+           SUM(CASE WHEN status = 'active' AND COALESCE(auth_detected_level, auth_level, 'unknown') NOT IN ('open', 'none', 'partial', 'required') AND health_status NOT IN ('unhealthy', 'needs_address') THEN 1 ELSE 0 END) AS auth_unk_other,
+           SUM(CASE WHEN status = 'active' AND (protocol_version IS NULL OR protocol_version = '') AND health_status = 'unhealthy' THEN 1 ELSE 0 END) AS proto_unk_unhealthy,
+           SUM(CASE WHEN status = 'active' AND (protocol_version IS NULL OR protocol_version = '') AND health_status = 'needs_address' THEN 1 ELSE 0 END) AS proto_unk_needs_address,
+           SUM(CASE WHEN status = 'active' AND (protocol_version IS NULL OR protocol_version = '') AND health_status NOT IN ('unhealthy', 'needs_address') THEN 1 ELSE 0 END) AS proto_unk_healthy_no_version
          FROM sites`,
       )
       .get() as Record<string, number | null>;
 
+    // Single pass over `tool_stats_by_site JOIN sites` for tool totals and
+    // unknown-reason buckets (replaces 3 separate join scans).
     const tRow = this.db
       .prepare(
         `SELECT
@@ -1962,7 +1978,21 @@ export class CatalogStore {
            COALESCE(SUM(t.unlabeled_both), 0) AS unlabeled_both,
            COALESCE(SUM(t.open_for_model), 0) AS open_for_model,
            COALESCE(SUM(t.decided_by_model), 0) AS decided_by_model,
-           COALESCE(SUM(t.unreadable_for_model), 0) AS unreadable_for_model
+           COALESCE(SUM(t.unreadable_for_model), 0) AS unreadable_for_model,
+           SUM(CASE WHEN t.cost_unknown > 0 AND (s.health_status IN ('unhealthy', 'needs_address') OR COALESCE(s.tools_crawl_status, '') = 'failed') THEN 1 ELSE 0 END) AS cost_down_sites,
+           COALESCE(SUM(CASE WHEN t.cost_unknown > 0 AND (s.health_status IN ('unhealthy', 'needs_address') OR COALESCE(s.tools_crawl_status, '') = 'failed') THEN t.cost_unknown ELSE 0 END), 0) AS cost_down_tools,
+           SUM(CASE WHEN t.cost_unknown > 0 AND NOT (s.health_status IN ('unhealthy', 'needs_address') OR COALESCE(s.tools_crawl_status, '') = 'failed') AND (COALESCE(s.auth_detected_level, '') = 'required' OR COALESCE(s.tools_crawl_status, '') = 'auth_required') THEN 1 ELSE 0 END) AS cost_login_wall_sites,
+           COALESCE(SUM(CASE WHEN t.cost_unknown > 0 AND NOT (s.health_status IN ('unhealthy', 'needs_address') OR COALESCE(s.tools_crawl_status, '') = 'failed') AND (COALESCE(s.auth_detected_level, '') = 'required' OR COALESCE(s.tools_crawl_status, '') = 'auth_required') THEN t.cost_unknown ELSE 0 END), 0) AS cost_login_wall_tools,
+           SUM(CASE WHEN t.cost_unknown > 0 AND NOT (s.health_status IN ('unhealthy', 'needs_address') OR COALESCE(s.tools_crawl_status, '') = 'failed') AND NOT (COALESCE(s.auth_detected_level, '') = 'required' OR COALESCE(s.tools_crawl_status, '') = 'auth_required') AND COALESCE(s.auth_detected_level, '') = 'partial' THEN 1 ELSE 0 END) AS cost_partial_sites,
+           COALESCE(SUM(CASE WHEN t.cost_unknown > 0 AND NOT (s.health_status IN ('unhealthy', 'needs_address') OR COALESCE(s.tools_crawl_status, '') = 'failed') AND NOT (COALESCE(s.auth_detected_level, '') = 'required' OR COALESCE(s.tools_crawl_status, '') = 'auth_required') AND COALESCE(s.auth_detected_level, '') = 'partial' THEN t.cost_unknown ELSE 0 END), 0) AS cost_partial_tools,
+           SUM(CASE WHEN t.cost_unknown > 0 AND NOT (s.health_status IN ('unhealthy', 'needs_address') OR COALESCE(s.tools_crawl_status, '') = 'failed') AND NOT (COALESCE(s.auth_detected_level, '') = 'required' OR COALESCE(s.tools_crawl_status, '') = 'auth_required') AND COALESCE(s.auth_detected_level, '') != 'partial' THEN 1 ELSE 0 END) AS cost_open_sites,
+           COALESCE(SUM(CASE WHEN t.cost_unknown > 0 AND NOT (s.health_status IN ('unhealthy', 'needs_address') OR COALESCE(s.tools_crawl_status, '') = 'failed') AND NOT (COALESCE(s.auth_detected_level, '') = 'required' OR COALESCE(s.tools_crawl_status, '') = 'auth_required') AND COALESCE(s.auth_detected_level, '') != 'partial' THEN t.cost_unknown ELSE 0 END), 0) AS cost_open_tools,
+           SUM(CASE WHEN t.login_unknown > 0 AND (s.health_status IN ('unhealthy', 'needs_address') OR COALESCE(s.tools_crawl_status, '') = 'failed') THEN 1 ELSE 0 END) AS login_down_sites,
+           COALESCE(SUM(CASE WHEN t.login_unknown > 0 AND (s.health_status IN ('unhealthy', 'needs_address') OR COALESCE(s.tools_crawl_status, '') = 'failed') THEN t.login_unknown ELSE 0 END), 0) AS login_down_tools,
+           SUM(CASE WHEN t.login_unknown > 0 AND NOT (s.health_status IN ('unhealthy', 'needs_address') OR COALESCE(s.tools_crawl_status, '') = 'failed') AND COALESCE(s.auth_detected_level, '') = 'partial' THEN 1 ELSE 0 END) AS login_partial_sites,
+           COALESCE(SUM(CASE WHEN t.login_unknown > 0 AND NOT (s.health_status IN ('unhealthy', 'needs_address') OR COALESCE(s.tools_crawl_status, '') = 'failed') AND COALESCE(s.auth_detected_level, '') = 'partial' THEN t.login_unknown ELSE 0 END), 0) AS login_partial_tools,
+           SUM(CASE WHEN t.login_unknown > 0 AND NOT (s.health_status IN ('unhealthy', 'needs_address') OR COALESCE(s.tools_crawl_status, '') = 'failed') AND COALESCE(s.auth_detected_level, '') != 'partial' THEN 1 ELSE 0 END) AS login_other_sites,
+           COALESCE(SUM(CASE WHEN t.login_unknown > 0 AND NOT (s.health_status IN ('unhealthy', 'needs_address') OR COALESCE(s.tools_crawl_status, '') = 'failed') AND COALESCE(s.auth_detected_level, '') != 'partial' THEN t.login_unknown ELSE 0 END), 0) AS login_other_tools
          FROM tool_stats_by_site t
          JOIN sites s ON lower(s.name) = t.site_name
          WHERE s.status = 'active'`,
@@ -1999,15 +2029,7 @@ export class CatalogStore {
       )
       .get() as Record<string, number | null>;
 
-    const popAgg = this.db
-      .prepare(
-        `SELECT
-           SUM(CASE WHEN popularity > 0 THEN 1 ELSE 0 END) AS with_pop,
-           COALESCE(SUM(popularity), 0) AS total_score
-         FROM sites
-         WHERE status = 'active'`,
-      )
-      .get() as { with_pop: number | null; total_score: number | null };
+    const popAgg = { with_pop: sRow.with_pop, total_score: sRow.total_score };
 
     const topSites = this.db
       .prepare(
@@ -2019,98 +2041,48 @@ export class CatalogStore {
       )
       .all() as Array<{ name: string; display_name: string; popularity: number; base_url: string }>;
 
-    const protoRow = this.db
-      .prepare(
-        `SELECT
-           SUM(CASE WHEN protocol_version = '2026-07-28' THEN 1 ELSE 0 END) AS v2026,
-           SUM(CASE WHEN protocol_version = '2025-11-25' THEN 1 ELSE 0 END) AS v2025,
-           SUM(CASE WHEN protocol_version IS NOT NULL AND protocol_version NOT IN ('2026-07-28', '2025-11-25') THEN 1 ELSE 0 END) AS other,
-           SUM(CASE WHEN protocol_version IS NULL OR protocol_version = '' THEN 1 ELSE 0 END) AS unknown
-         FROM sites
-         WHERE status = 'active'`,
-      )
-      .get() as Record<string, number | null>;
+    const protoRow = {
+      v2026: sRow.proto_v2026,
+      v2025: sRow.proto_v2025,
+      other: sRow.proto_other,
+      unknown: sRow.proto_unknown,
+    };
 
     const discRow = this.db
       .prepare(`SELECT COUNT(*) AS domains, COALESCE(SUM(resolve_count), 0) AS resolves FROM domain_discoveries`)
       .get() as { domains: number | null; resolves: number | null };
 
-    const authUnkRow = this.db
-      .prepare(
-        `SELECT
-           SUM(CASE WHEN health_status = 'unhealthy' THEN 1 ELSE 0 END) AS unhealthy,
-           SUM(CASE WHEN health_status = 'needs_address' THEN 1 ELSE 0 END) AS needs_address,
-           SUM(CASE WHEN health_status NOT IN ('unhealthy', 'needs_address') THEN 1 ELSE 0 END) AS other
-         FROM sites
-         WHERE status = 'active'
-           AND COALESCE(auth_detected_level, auth_level, 'unknown') NOT IN ('open', 'none', 'partial', 'required')`,
-      )
-      .get() as Record<string, number | null>;
+    const authUnkRow = {
+      unhealthy: sRow.auth_unk_unhealthy,
+      needs_address: sRow.auth_unk_needs_address,
+      other: sRow.auth_unk_other,
+    };
 
-    const protoUnkRow = this.db
-      .prepare(
-        `SELECT
-           SUM(CASE WHEN health_status = 'unhealthy' THEN 1 ELSE 0 END) AS unhealthy,
-           SUM(CASE WHEN health_status = 'needs_address' THEN 1 ELSE 0 END) AS needs_address,
-           SUM(CASE WHEN health_status NOT IN ('unhealthy', 'needs_address') THEN 1 ELSE 0 END) AS healthy_no_version
-         FROM sites
-         WHERE status = 'active'
-           AND (protocol_version IS NULL OR protocol_version = '')`,
-      )
-      .get() as Record<string, number | null>;
+    const protoUnkRow = {
+      unhealthy: sRow.proto_unk_unhealthy,
+      needs_address: sRow.proto_unk_needs_address,
+      healthy_no_version: sRow.proto_unk_healthy_no_version,
+    };
 
-    const costReasonRow = this.db
-      .prepare(
-        `WITH categorized AS (
-           SELECT
-             t.cost_unknown AS unk,
-             CASE
-               WHEN s.health_status IN ('unhealthy', 'needs_address') OR s.tools_crawl_status = 'failed' THEN 'down'
-               WHEN s.auth_detected_level = 'required' OR s.tools_crawl_status = 'auth_required' THEN 'login_wall'
-               WHEN s.auth_detected_level = 'partial' THEN 'partial'
-               ELSE 'open'
-             END AS reason
-           FROM tool_stats_by_site t
-           JOIN sites s ON lower(s.name) = t.site_name
-           WHERE s.status = 'active' AND t.cost_unknown > 0
-         )
-         SELECT
-           SUM(CASE WHEN reason = 'down' THEN 1 ELSE 0 END) AS down_sites,
-           COALESCE(SUM(CASE WHEN reason = 'down' THEN unk ELSE 0 END), 0) AS down_tools,
-           SUM(CASE WHEN reason = 'login_wall' THEN 1 ELSE 0 END) AS login_wall_sites,
-           COALESCE(SUM(CASE WHEN reason = 'login_wall' THEN unk ELSE 0 END), 0) AS login_wall_tools,
-           SUM(CASE WHEN reason = 'partial' THEN 1 ELSE 0 END) AS partial_sites,
-           COALESCE(SUM(CASE WHEN reason = 'partial' THEN unk ELSE 0 END), 0) AS partial_tools,
-           SUM(CASE WHEN reason = 'open' THEN 1 ELSE 0 END) AS open_sites,
-           COALESCE(SUM(CASE WHEN reason = 'open' THEN unk ELSE 0 END), 0) AS open_tools
-         FROM categorized`,
-      )
-      .get() as Record<string, number | null>;
+    const costReasonRow = {
+      down_sites: tRow.cost_down_sites,
+      down_tools: tRow.cost_down_tools,
+      login_wall_sites: tRow.cost_login_wall_sites,
+      login_wall_tools: tRow.cost_login_wall_tools,
+      partial_sites: tRow.cost_partial_sites,
+      partial_tools: tRow.cost_partial_tools,
+      open_sites: tRow.cost_open_sites,
+      open_tools: tRow.cost_open_tools,
+    };
 
-    const loginReasonRow = this.db
-      .prepare(
-        `WITH categorized AS (
-           SELECT
-             t.login_unknown AS unk,
-             CASE
-               WHEN s.health_status IN ('unhealthy', 'needs_address') OR s.tools_crawl_status = 'failed' THEN 'down'
-               WHEN s.auth_detected_level = 'partial' THEN 'partial'
-               ELSE 'other'
-             END AS reason
-           FROM tool_stats_by_site t
-           JOIN sites s ON lower(s.name) = t.site_name
-           WHERE s.status = 'active' AND t.login_unknown > 0
-         )
-         SELECT
-           SUM(CASE WHEN reason = 'down' THEN 1 ELSE 0 END) AS down_sites,
-           COALESCE(SUM(CASE WHEN reason = 'down' THEN unk ELSE 0 END), 0) AS down_tools,
-           SUM(CASE WHEN reason = 'partial' THEN 1 ELSE 0 END) AS partial_sites,
-           COALESCE(SUM(CASE WHEN reason = 'partial' THEN unk ELSE 0 END), 0) AS partial_tools,
-           SUM(CASE WHEN reason = 'other' THEN 1 ELSE 0 END) AS other_sites,
-           COALESCE(SUM(CASE WHEN reason = 'other' THEN unk ELSE 0 END), 0) AS other_tools
-         FROM categorized`,
-      )
-      .get() as Record<string, number | null>;
+    const loginReasonRow = {
+      down_sites: tRow.login_down_sites,
+      down_tools: tRow.login_down_tools,
+      partial_sites: tRow.login_partial_sites,
+      partial_tools: tRow.login_partial_tools,
+      other_sites: tRow.login_other_sites,
+      other_tools: tRow.login_other_tools,
+    };
 
     const active = Number(sRow.active) || 0;
     const indexedSites = Number(tRow.indexed_sites) || 0;
